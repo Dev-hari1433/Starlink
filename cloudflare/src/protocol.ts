@@ -435,3 +435,139 @@ export function parseClientMessage(raw: string): ParseResult {
       return { ok: false, code: 'INVALID_MESSAGE', message: `Unknown message type: ${data.type}` };
   }
 }
+
+export const DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024;
+export const DEFAULT_STUN_URLS = [
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.l.google.com:19302',
+  'stun:stun1.l.google.com:19302',
+] as const;
+
+const TEXT_ENCODER = new TextEncoder();
+
+export interface CorsEnv {
+  ALLOWED_ORIGINS?: string;
+}
+
+export function parseOrigins(raw?: string): string[] {
+  return (raw ?? '*')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function buildCorsHeaders(
+  request: Request,
+  env: CorsEnv,
+): Record<string, string> {
+  const allowed = parseOrigins(env.ALLOWED_ORIGINS);
+  const origin = request.headers.get('Origin') ?? '';
+  let allowOrigin = '';
+  const wildcard = allowed.length === 0 || allowed.includes('*');
+  if (wildcard) {
+    allowOrigin = '*';
+  } else if (origin && allowed.includes(origin)) {
+    allowOrigin = origin;
+  }
+  const headers: Record<string, string> = {
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+  };
+  if (allowOrigin) {
+    headers['Access-Control-Allow-Origin'] = allowOrigin;
+  }
+  if (!wildcard) {
+    headers['Vary'] = 'Origin';
+  }
+  return headers;
+}
+
+export function isOriginAllowed(request: Request, env: CorsEnv): boolean {
+  const allowed = parseOrigins(env.ALLOWED_ORIGINS);
+  if (allowed.length === 0 || allowed.includes('*')) return true;
+  const origin = request.headers.get('Origin');
+  if (!origin) return true;
+  return allowed.includes(origin);
+}
+
+export function readMaxPayload(env: { MAX_PAYLOAD_BYTES?: string }): number {
+  const parsed = Number.parseInt(env.MAX_PAYLOAD_BYTES ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_PAYLOAD_BYTES;
+}
+
+export function sanitizeIceUrl(rawEntry: string): string | null {
+  const trimmed = rawEntry.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+  const iceMatch = /^(stun|stuns|turn|turns):(.*)$/i.exec(trimmed);
+  if (iceMatch) {
+    const scheme = iceMatch[1]!.toLowerCase();
+    let rest = iceMatch[2]!;
+    if (rest.startsWith('//')) {
+      rest = rest.slice(2);
+    }
+    const hostPort = rest.split('?')[0] ?? '';
+    if (!hostPort || hostPort.includes('/')) return null;
+    return `${scheme}:${rest}`;
+  }
+
+  if (trimmed.includes('://') || trimmed.includes('/')) return null;
+  if (trimmed.includes(':') && !/^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+):\d{1,5}$/i.test(trimmed)) {
+    return null;
+  }
+  return `stun:${trimmed}`;
+}
+
+export function parseStunUrls(raw?: string): string[] {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const part of (raw ?? '').split(',')) {
+    const clean = sanitizeIceUrl(part);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      list.push(clean);
+    }
+  }
+  return list.length > 0 ? list : [...DEFAULT_STUN_URLS];
+}
+
+export function sanitizeTurnIceServers(raw: unknown): Array<Record<string, unknown>> {
+  const entries = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const sanitized: Array<Record<string, unknown>> = [];
+  for (const candidate of entries) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+    const entry = candidate as Record<string, unknown>;
+    let urls: string | string[] | null = null;
+    if (typeof entry.urls === 'string') {
+      const clean = sanitizeIceUrl(entry.urls);
+      if (clean) urls = clean;
+    } else if (Array.isArray(entry.urls)) {
+      const cleanUrls: string[] = [];
+      for (const u of entry.urls) {
+        if (typeof u !== 'string') continue;
+        const clean = sanitizeIceUrl(u);
+        if (clean) cleanUrls.push(clean);
+      }
+      if (cleanUrls.length > 0) urls = cleanUrls;
+    }
+    if (!urls) continue;
+    sanitized.push({
+      urls,
+      ...(typeof entry.username === 'string' ? { username: entry.username } : {}),
+      ...(typeof entry.credential === 'string' ? { credential: entry.credential } : {}),
+    });
+  }
+  return sanitized;
+}
+
+export function safeCloseCode(code: number): number {
+  if (Number.isInteger(code) && code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 && code !== 1015) {
+    return code;
+  }
+  return 1000;
+}
+
+export function utf8ByteLength(text: string): number {
+  return TEXT_ENCODER.encode(text).byteLength;
+}

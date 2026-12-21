@@ -126,6 +126,15 @@ const initialSnapshot: SessionSnapshot = {
   mode: 'wan',
   authMode: 'secret',
   phase: 'idle',
+  transferState: 'idle',
+  lastBatchOutcome: null,
+  canSend: false,
+  canPause: false,
+  canResume: false,
+  canRetry: false,
+  canCancel: false,
+  canEndSession: false,
+  isBatchInFlight: false,
   roomId: null,
   sessionSecret: null,
   shareUrl: null,
@@ -182,6 +191,12 @@ const initialSnapshot: SessionSnapshot = {
     finalizing: false,
     finalizeElapsedMs: null,
     storageFallbackReason: null,
+    iceConnectionState: 'new',
+    connectionState: 'new',
+    candidatePairSummary: null,
+    senderWorkerState: 'idle',
+    receiverWorkerState: 'idle',
+    lastErrorReason: null,
     lanes: [],
   },
   benchmark: {
@@ -425,15 +440,17 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       const items = get().selectedItems;
       if (items.length === 0) return;
       try {
-        await getSession(sync).sendFiles(
+        const outcome = await getSession(sync).sendFiles(
           items.map((item) => ({
             file: item.file,
             kind: item.kind,
             textContent: item.textContent,
           })),
         );
-        revokePreviewUrls(items);
-        set({ selectedItems: [], selectedFiles: [] });
+        if (outcome === 'completed' || outcome === 'cancelled') {
+          revokePreviewUrls(items);
+          set({ selectedItems: [], selectedFiles: [] });
+        }
       } catch (err) {
         set({
           error: err instanceof Error ? err.message : 'Unable to start transfer.',

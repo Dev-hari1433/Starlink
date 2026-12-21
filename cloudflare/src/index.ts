@@ -1,6 +1,13 @@
 import {
   MAX_SIGNAL_LANE,
+  buildCorsHeaders,
+  isOriginAllowed,
   parseClientMessage,
+  parseStunUrls,
+  readMaxPayload,
+  safeCloseCode,
+  sanitizeTurnIceServers,
+  utf8ByteLength,
   type ErrorCode,
   type PeerRole,
   type ServerMessage,
@@ -9,13 +16,6 @@ import {
   DurableRoomStore,
   type DurableRoomRecord,
 } from './room-store.js';
-
-export const DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024;
-export const DEFAULT_STUN_URLS = [
-  'stun:stun.cloudflare.com:3478',
-  'stun:stun.l.google.com:19302',
-  'stun:stun1.l.google.com:19302',
-] as const;
 
 const ROOMS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS rooms (
@@ -58,6 +58,12 @@ declare const WebSocketPair: {
   new (): CfWebSocketPair;
 };
 
+interface CfWebSocketRequestResponsePair {
+  new (request: string, response: string): unknown;
+}
+
+declare const WebSocketRequestResponsePair: CfWebSocketRequestResponsePair | undefined;
+
 interface DurableObjectState {
   storage: {
     sql: {
@@ -68,44 +74,8 @@ interface DurableObjectState {
   };
   acceptWebSocket(ws: WebSocket): void;
   getWebSockets(): CfWebSocket[];
+  setWebSocketAutoResponse?(pair: unknown): void;
   blockConcurrencyWhile<T>(cb: () => Promise<T>): Promise<T>;
-}
-
-function parseOrigins(raw?: string): string[] {
-  return (raw ?? '*')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
-  const allowed = parseOrigins(env.ALLOWED_ORIGINS);
-  const origin = request.headers.get('Origin') ?? '';
-  let allowOrigin = '';
-  if (allowed.includes('*')) {
-    allowOrigin = '*';
-  } else if (origin && allowed.includes(origin)) {
-    allowOrigin = origin;
-  } else if (allowed.length === 1) {
-    allowOrigin = allowed[0]!;
-  }
-  const headers: Record<string, string> = {
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Max-Age': '86400',
-  };
-  if (allowOrigin) {
-    headers['Access-Control-Allow-Origin'] = allowOrigin;
-  }
-  return headers;
-}
-
-function isOriginAllowed(request: Request, env: Env): boolean {
-  const allowed = parseOrigins(env.ALLOWED_ORIGINS);
-  if (allowed.length === 0 || allowed.includes('*')) return true;
-  const origin = request.headers.get('Origin');
-  if (!origin) return true;
-  return allowed.includes(origin);
 }
 
 function sendJson(ws: WebSocket, msg: ServerMessage): void {
@@ -125,22 +95,6 @@ function sendError(ws: WebSocket, code: ErrorCode, message: string, roomId?: str
   });
 }
 
-function readMaxPayload(env: Env): number {
-  const parsed = Number.parseInt(env.MAX_PAYLOAD_BYTES ?? '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_PAYLOAD_BYTES;
-}
-
-function parseStunUrls(raw?: string): string[] {
-  const list = (raw ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((entry) =>
-      /^(stun|stuns|turn|turns):/i.test(entry) ? entry : `stun:${entry}`,
-    );
-  return list.length > 0 ? list : [...DEFAULT_STUN_URLS];
-}
-
 /**
  * SQLite-backed Durable Object signaling hub using the Cloudflare WebSocket
  * Hibernation API (zero cold starts, zero credit card, zero-knowledge relay).
@@ -150,11 +104,18 @@ export class SignalHub {
   private readonly env: Env;
   private readonly store = new DurableRoomStore();
   private readonly startedAt = Date.now();
+  private lastAlarmDue: number | null | undefined = undefined;
   private iceCache: { servers: Array<Record<string, unknown>>; turnEnabled: boolean; expiresAt: number } | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
     this.env = env;
+    if (
+      typeof this.ctx.setWebSocketAutoResponse === 'function' &&
+      typeof WebSocketRequestResponsePair === 'function'
+    ) {
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+    }
     void this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(ROOMS_TABLE_SQL);
       const rows = this.ctx.storage.sql.exec('SELECT snapshot FROM rooms WHERE id = 1').toArray();
@@ -173,17 +134,19 @@ export class SignalHub {
     });
   }
 
-  private persist(): void {
+  private persist(): Promise<void> {
     const json = JSON.stringify(this.store.dumpSnapshot());
     this.ctx.storage.sql.exec(
       'INSERT INTO rooms (id, snapshot) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot',
       json,
     );
-    void this.syncAlarm();
+    return this.syncAlarm();
   }
 
   private async syncAlarm(): Promise<void> {
     const due = this.store.nextAlarmTime();
+    if (this.lastAlarmDue === due) return;
+    this.lastAlarmDue = due;
     if (due === null) {
       await this.ctx.storage.deleteAlarm();
     } else {
@@ -207,6 +170,7 @@ export class SignalHub {
 
   private findPeerSocket(roomId: string, role: PeerRole): CfWebSocket | null {
     for (const sock of this.ctx.getWebSockets()) {
+      if (typeof sock.readyState === 'number' && sock.readyState !== 1) continue;
       const att = this.getAttachment(sock);
       if (att.roomId === roomId && att.role === role) {
         return sock;
@@ -222,55 +186,69 @@ export class SignalHub {
     maxLanes: number;
     ttlSeconds: number;
   }> {
-    const now = Date.now();
-    if (this.iceCache && this.iceCache.expiresAt > now) {
-      return {
-        iceServers: this.iceCache.servers,
-        turnEnabled: this.iceCache.turnEnabled,
-        cloudPipeEnabled: false,
-        maxLanes: MAX_SIGNAL_LANE + 1,
-        ttlSeconds: Math.floor((this.iceCache.expiresAt - now) / 1000),
-      };
-    }
-
-    const iceServers: Array<Record<string, unknown>> = [{ urls: parseStunUrls(this.env.STUN_URLS) }];
-    let turnEnabled = false;
+    const baseServers: Array<Record<string, unknown>> = [{ urls: parseStunUrls(this.env.STUN_URLS) }];
     const keyId = this.env.CLOUDFLARE_TURN_KEY_ID?.trim();
     const apiToken = this.env.CLOUDFLARE_TURN_API_TOKEN?.trim();
 
-    if (keyId && apiToken) {
-      try {
-        const res = await fetch(
-          `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${apiToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ ttl: 3600 }),
-          },
-        );
-        if (res.ok) {
-          const json = (await res.json()) as { iceServers?: Record<string, unknown> };
-          if (json.iceServers) {
-            iceServers.push(json.iceServers);
-            turnEnabled = true;
-          }
-        }
-      } catch {
-        // Fall back to STUN defaults if TURN generation fails.
-      }
+    if (!keyId || !apiToken) {
+      return {
+        iceServers: baseServers,
+        turnEnabled: false,
+        cloudPipeEnabled: false,
+        maxLanes: MAX_SIGNAL_LANE + 1,
+        ttlSeconds: 0,
+      };
     }
 
-    const ttlMs = 30 * 60 * 1000;
-    this.iceCache = { servers: iceServers, turnEnabled, expiresAt: now + ttlMs };
+    const now = Date.now();
+    if (this.iceCache && this.iceCache.turnEnabled && this.iceCache.expiresAt > now) {
+      return {
+        iceServers: this.iceCache.servers,
+        turnEnabled: true,
+        cloudPipeEnabled: false,
+        maxLanes: MAX_SIGNAL_LANE + 1,
+        ttlSeconds: Math.max(0, Math.floor((this.iceCache.expiresAt - now) / 1000)),
+      };
+    }
+
+    try {
+      const res = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 3600 }),
+        },
+      );
+      if (res.ok) {
+        const json = (await res.json()) as { iceServers?: unknown };
+        const turnEntries = sanitizeTurnIceServers(json.iceServers);
+        if (turnEntries.length > 0) {
+          const merged = [...baseServers, ...turnEntries];
+          const ttlMs = 30 * 60 * 1000;
+          this.iceCache = { servers: merged, turnEnabled: true, expiresAt: now + ttlMs };
+          return {
+            iceServers: merged,
+            turnEnabled: true,
+            cloudPipeEnabled: false,
+            maxLanes: MAX_SIGNAL_LANE + 1,
+            ttlSeconds: Math.floor(ttlMs / 1000),
+          };
+        }
+      }
+    } catch {
+      // Do not negatively cache transient TURN failures; fall back to STUN defaults.
+    }
+
     return {
-      iceServers,
-      turnEnabled,
+      iceServers: baseServers,
+      turnEnabled: false,
       cloudPipeEnabled: false,
       maxLanes: MAX_SIGNAL_LANE + 1,
-      ttlSeconds: Math.floor(ttlMs / 1000),
+      ttlSeconds: 0,
     };
   }
 
@@ -343,28 +321,20 @@ export class SignalHub {
   async alarm(): Promise<void> {
     const expired = this.store.cleanupExpired();
     for (const room of expired) {
-      const sender = this.findPeerSocket(room.roomId, 'sender');
-      const receiver = this.findPeerSocket(room.roomId, 'receiver');
-      if (sender) {
-        this.setAttachment(sender, { ...this.getAttachment(sender), roomId: null, role: null });
-        sendError(sender, 'ROOM_NOT_FOUND', 'Room expired.', room.roomId);
+      for (const role of ['sender', 'receiver'] as const) {
+        const peer = this.findPeerSocket(room.roomId, role);
+        if (!peer) continue;
+        this.setAttachment(peer, { ...this.getAttachment(peer), roomId: null, role: null });
+        sendError(peer, 'ROOM_NOT_FOUND', 'Room session expired.', room.roomId);
         try {
-          sender.close(1000, 'ROOM_EXPIRED');
-        } catch {
-          // Ignore.
-        }
-      }
-      if (receiver) {
-        this.setAttachment(receiver, { ...this.getAttachment(receiver), roomId: null, role: null });
-        sendJson(receiver, { type: 'peer-left', roomId: room.roomId, role: 'sender' });
-        try {
-          receiver.close(1000, 'ROOM_EXPIRED');
+          peer.close(4001, 'ROOM_EXPIRED');
         } catch {
           // Ignore.
         }
       }
     }
-    this.persist();
+    this.store.pruneExpiredFailedJoins();
+    await this.persist();
   }
 
   private getActiveRoomAndPeer(
@@ -378,21 +348,30 @@ export class SignalHub {
     }
     const room = this.store.get(att.roomId);
     if (!room) {
+      this.setAttachment(ws, { ...att, roomId: null, role: null });
       sendError(ws, 'ROOM_NOT_FOUND', 'Room not found or expired.', att.roomId);
       return null;
     }
     const peerRole: PeerRole = att.role === 'sender' ? 'receiver' : 'sender';
     const peer = this.findPeerSocket(att.roomId, peerRole);
     if (!peer) {
+      if (att.role === 'receiver' && !room.senderOnline) {
+        sendJson(ws, {
+          type: 'sender-disconnected',
+          roomId: att.roomId,
+          graceMs: Math.max(0, (room.senderGraceUntil ?? Date.now()) - Date.now()),
+        });
+        return null;
+      }
       sendError(ws, 'PEER_NOT_CONNECTED', 'Waiting for the other peer to connect.', att.roomId);
       return null;
     }
     return { roomId: att.roomId, role: att.role, peer };
   }
 
-  private detachPeer(ws: CfWebSocket, explicitLeave: boolean): void {
+  private detachPeer(ws: CfWebSocket, explicitLeave: boolean): Promise<void> {
     const att = this.getAttachment(ws);
-    if (!att.roomId || !att.role) return;
+    if (!att.roomId || !att.role) return Promise.resolve();
     const { roomId, role } = att;
     this.setAttachment(ws, { ...att, roomId: null, role: null });
 
@@ -415,8 +394,7 @@ export class SignalHub {
           });
         }
       }
-      this.persist();
-      return;
+      return this.persist();
     }
 
     const sender = this.findPeerSocket(roomId, 'sender');
@@ -424,7 +402,7 @@ export class SignalHub {
     if (sender) {
       sendJson(sender, { type: 'peer-left', roomId, role: 'receiver' });
     }
-    this.persist();
+    return this.persist();
   }
 
   async webSocketMessage(ws: CfWebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
@@ -432,13 +410,17 @@ export class SignalHub {
       sendError(ws, 'INVALID_MESSAGE', 'Binary frames are not permitted on the signaling channel.');
       return;
     }
-    if (rawMessage.length > readMaxPayload(this.env)) {
+    const maxPayloadBytes = readMaxPayload(this.env);
+    if (rawMessage.length > maxPayloadBytes || utf8ByteLength(rawMessage) > maxPayloadBytes) {
       sendError(ws, 'PAYLOAD_TOO_LARGE', 'Signaling message exceeds maximum size.');
       return;
     }
 
     const parsed = parseClientMessage(rawMessage);
     if (!parsed.ok) {
+      if (parsed.code === 'INVALID_ROOM_ID') {
+        this.store.recordFailedJoin(this.getAttachment(ws).clientIp);
+      }
       sendError(ws, parsed.code, parsed.message);
       return;
     }
@@ -454,7 +436,7 @@ export class SignalHub {
         }
         const room = this.store.create();
         this.setAttachment(ws, { ...att, roomId: room.roomId, role: 'sender' });
-        this.persist();
+        const alarmSync = this.persist();
         sendJson(ws, {
           type: 'create-room',
           roomId: room.roomId,
@@ -462,6 +444,7 @@ export class SignalHub {
           expiresAt: room.expiresAt,
           reconnectToken: room.reconnectToken,
         });
+        await alarmSync;
         return;
       }
 
@@ -492,7 +475,7 @@ export class SignalHub {
           }
         }
         this.setAttachment(ws, { ...att, roomId: result.room.roomId, role: 'sender' });
-        this.persist();
+        const alarmSync = this.persist();
         const receiver = this.findPeerSocket(result.room.roomId, 'receiver');
         sendJson(ws, {
           type: 'resume-room',
@@ -504,6 +487,7 @@ export class SignalHub {
         if (receiver) {
           sendJson(receiver, { type: 'sender-reconnected', roomId: result.room.roomId });
         }
+        await alarmSync;
         return;
       }
 
@@ -533,7 +517,7 @@ export class SignalHub {
           return;
         }
         this.setAttachment(ws, { ...att, roomId: result.room.roomId, role: 'receiver' });
-        this.persist();
+        const alarmSync = this.persist();
 
         const sender = this.findPeerSocket(result.room.roomId, 'sender');
         const senderOnline = result.room.senderOnline && Boolean(sender);
@@ -560,6 +544,7 @@ export class SignalHub {
             graceMs: Math.max(0, (result.room.senderGraceUntil ?? Date.now()) - Date.now()),
           });
         }
+        await alarmSync;
         return;
       }
 
@@ -583,8 +568,9 @@ export class SignalHub {
           return;
         }
         this.store.markSasApproved(ctx.roomId);
-        this.persist();
+        const alarmSync = this.persist();
         sendJson(ctx.peer, { type: 'sas-approve', roomId: ctx.roomId, from: 'sender' });
+        await alarmSync;
         return;
       }
 
@@ -606,13 +592,14 @@ export class SignalHub {
         if (message.verified === true) {
           const verifiedRole: PeerRole = ctx.role === 'sender' ? 'receiver' : 'sender';
           this.store.markVerified(ctx.roomId, verifiedRole);
-          this.persist();
+          const alarmSync = this.persist();
           sendJson(ctx.peer, {
             type: 'auth-response',
             roomId: ctx.roomId,
             from: ctx.role,
             verified: true,
           });
+          await alarmSync;
           return;
         }
         sendJson(ctx.peer, {
@@ -647,39 +634,48 @@ export class SignalHub {
       }
 
       case 'peer-left':
-        this.detachPeer(ws, true);
+        await this.detachPeer(ws, true);
         return;
 
       case 'error': {
         if (att.role === 'sender' && att.roomId && (!message.roomId || message.roomId === att.roomId)) {
-          const receiver = this.findPeerSocket(att.roomId, 'receiver');
-          if (receiver && !this.store.isFullyVerified(att.roomId)) {
+          const room = this.store.get(att.roomId);
+          const receiver = room ? this.findPeerSocket(att.roomId, 'receiver') : null;
+          if (room && receiver && !this.store.isFullyVerified(att.roomId)) {
             this.store.recordFailedJoin(this.getAttachment(receiver).clientIp);
             this.store.clearReceiver(att.roomId);
             this.setAttachment(receiver, { ...this.getAttachment(receiver), roomId: null, role: null });
-            this.persist();
+            const alarmSync = this.persist();
             sendError(receiver, 'AUTH_FAILED', message.message ?? 'Peer authentication failed.', att.roomId);
             try {
               receiver.close(4003, 'AUTH_FAILED');
             } catch {
               // Ignore.
             }
+            await alarmSync;
           }
           return;
         }
         if (att.role === 'receiver') {
-          this.detachPeer(ws, true);
+          await this.detachPeer(ws, true);
         }
       }
     }
   }
 
-  async webSocketClose(ws: CfWebSocket): Promise<void> {
-    this.detachPeer(ws, false);
+  async webSocketClose(ws: CfWebSocket, code = 1000, reason = ''): Promise<void> {
+    await this.detachPeer(ws, false);
+    if (typeof ws.readyState !== 'number' || ws.readyState === 1 || ws.readyState === 2) {
+      try {
+        ws.close(safeCloseCode(code), typeof reason === 'string' ? reason : '');
+      } catch {
+        // Ignore if already closed.
+      }
+    }
   }
 
   async webSocketError(ws: CfWebSocket): Promise<void> {
-    this.detachPeer(ws, false);
+    await this.detachPeer(ws, false);
   }
 }
 

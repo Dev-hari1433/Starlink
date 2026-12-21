@@ -48,11 +48,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<HeaderTab>(initialRoute.tab);
   const autoJoinedRef = useRef(false);
 
-  const phase = useTransferStore((s) => s.phase);
+  const transferState = useTransferStore((s) => s.transferState);
   const role = useTransferStore((s) => s.role);
-  const batchActive = useTransferStore((s) => s.batchActive);
-  const pendingOffer = useTransferStore((s) => s.pendingOffer);
-  const lastCompletedSummary = useTransferStore((s) => s.lastCompletedSummary);
   const connectWithPairingTarget = useTransferStore((s) => s.connectWithPairingTarget);
 
   useEffect(() => {
@@ -124,23 +121,25 @@ export function App() {
   }, []);
 
   const activeStep: FlowStep = useMemo(() => {
-    if (lastCompletedSummary && !batchActive) return 3;
-    if (batchActive || pendingOffer || phase === 'connected' || phase === 'reconnecting') {
-      return 2;
+    switch (transferState) {
+      case 'completed':
+        return 3;
+      case 'ready':
+      case 'offering':
+      case 'transferring':
+      case 'paused':
+      case 'reconnecting':
+      case 'verifying':
+        return 2;
+      case 'pairing':
+      case 'connecting':
+        return 1;
+      case 'cancelled':
+      case 'error':
+      case 'idle':
+        return activeTab === 'receive' && role === null ? 1 : 0;
     }
-    if (
-      phase === 'connecting-signaling' ||
-      phase === 'waiting-for-peer' ||
-      phase === 'authenticating' ||
-      phase === 'connecting-webrtc'
-    ) {
-      return 1;
-    }
-    if (activeTab === 'receive' && role === null) {
-      return 1;
-    }
-    return 0;
-  }, [activeTab, batchActive, lastCompletedSummary, pendingOffer, phase, role]);
+  }, [activeTab, role, transferState]);
 
   const handleTabChange = (tab: HeaderTab) => {
     setActiveTab(tab);
@@ -170,7 +169,7 @@ export function App() {
           onGoHome={handleGoHome}
         />
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-7 sm:px-6 sm:py-10 lg:px-8">
+        <main className="mx-auto w-full min-w-0 max-w-6xl flex-1 scroll-mt-24 px-4 py-7 sm:px-6 sm:py-10 lg:px-8">
           {/* Mobile segmented switcher */}
           <div
             role="tablist"

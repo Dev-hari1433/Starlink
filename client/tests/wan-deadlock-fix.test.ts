@@ -244,7 +244,7 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     // Regression 5: SendPanel shows clear connecting status in post-pairing phases before Send button unlocks.
     assert.match(
       sendPanelSrc,
-      /phase === 'connecting-webrtc'/,
+      /transferState === 'connecting'|phase === 'connecting-webrtc'/,
       'SendPanel must display connecting button state while establishing direct link',
     );
 

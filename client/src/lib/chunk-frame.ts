@@ -8,6 +8,54 @@
 export const CHUNK_HEADER_BYTES = 12;
 export const COMPRESSED_CHUNK_MAGIC = 0xffff_fffd;
 export const COMPRESSED_CHUNK_HEADER_BYTES = 20; // magic(4) + fileIndex(4) + chunkIndex(4) + rawLength(4) + compLength(4)
+export const CHUNK_BATCH_TAG_SHIFT = 28;
+export const CHUNK_FILE_INDEX_MASK = 0x0fff_ffff;
+
+/**
+ * Stamps a 3-bit rolling batch tag (1..7) into the unused top nibble of uint32
+ * `fileIndex` (bits 28..30) in-place so stale SCTP chunks buffered across a
+ * WebRTC cancel cannot collide with the next batch's fileIndex 0.
+ * Leaves reserved high-nibble IDs (e.g., benchmark 0xffff_fffe) untouched.
+ */
+export function stampChunkFrameBatchTag(frame: ArrayBuffer, batchTag: number): void {
+  if (frame.byteLength < CHUNK_HEADER_BYTES) return;
+  const tag = batchTag & 0x07;
+  if (tag === 0) return;
+  const view = new DataView(frame);
+  const offset = isCompressedChunkFrame(frame) ? 4 : 0;
+  if (frame.byteLength < offset + 4) return;
+  const raw = view.getUint32(offset, false);
+  if ((raw >>> CHUNK_BATCH_TAG_SHIFT) === 0x0f) return;
+  view.setUint32(
+    offset,
+    ((tag << CHUNK_BATCH_TAG_SHIFT) | (raw & CHUNK_FILE_INDEX_MASK)) >>> 0,
+    false,
+  );
+}
+
+/**
+ * Validates and strips a 3-bit batch tag in-place. Returns false when the frame
+ * belongs to a previous/cancelled batch and must be dropped before worker IPC.
+ */
+export function stripAndCheckChunkFrameBatchTag(
+  frame: ArrayBuffer,
+  expectedBatchTag: number | null,
+): boolean {
+  if (frame.byteLength < CHUNK_HEADER_BYTES) return true;
+  const view = new DataView(frame);
+  const offset = isCompressedChunkFrame(frame) ? 4 : 0;
+  if (frame.byteLength < offset + 4) return true;
+  const raw = view.getUint32(offset, false);
+  if ((raw >>> CHUNK_BATCH_TAG_SHIFT) === 0x0f) return true;
+  const tag = (raw >>> CHUNK_BATCH_TAG_SHIFT) & 0x07;
+  if (expectedBatchTag !== null && tag !== (expectedBatchTag & 0x07)) {
+    return false;
+  }
+  if (tag !== 0) {
+    view.setUint32(offset, raw & CHUNK_FILE_INDEX_MASK, false);
+  }
+  return true;
+}
 
 export function encodeCompressedChunkFrame(
   fileIndex: number,

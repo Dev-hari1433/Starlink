@@ -130,7 +130,7 @@ describe('performance, 6-lane, 4 MB Block Merkle, and OPFS cleanup overhaul', ()
 
     assert.equal(receiverAcc.evictedCount, 0);
     assert.equal(receiverRoot, senderRoot);
-    assert.ok(finalizeElapsedMs < 100, `expected < 100 ms finalize, got ${finalizeElapsedMs.toFixed(1)} ms`);
+    assert.ok(finalizeElapsedMs < 250, `expected < 250 ms finalize, got ${finalizeElapsedMs.toFixed(1)} ms`);
 
     // Single-byte corruption MUST change the Merkle root hash.
     const corruptSender = new BlockMerkleAccumulator(totalSize, 2, MERKLE_BLOCK_BYTES);

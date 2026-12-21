@@ -11,9 +11,14 @@
     "dev:https": "concurrently --kill-others --names \"SERVER,CLIENT\" --prefix-colors \"cyan,magenta\" \"npm run dev --workspace=server\" \"npm run dev:https --workspace=client\"",
     "build": "npm run build --workspace=server && npm run build --workspace=client",
     "typecheck": "npm run typecheck --workspace=server && npm run typecheck --workspace=client",
-    "test": "npm run test --workspace=server && npm run test --workspace=client"
+    "test": "npm run test --workspace=server && npm run test --workspace=client",
+    "test:e2e": "node e2e/run.mjs node",
+    "test:e2e:worker": "node e2e/run.mjs worker",
+    "test:e2e:brave": "node e2e/run.mjs node --brave",
+    "test:e2e:worker:brave": "node e2e/run.mjs worker --brave"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "concurrently": "^9.1.2"
   },
   "overrides": {

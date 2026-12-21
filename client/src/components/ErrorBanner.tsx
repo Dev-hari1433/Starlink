@@ -20,7 +20,8 @@ export function ErrorBanner({
   return (
     <div
       role="alert"
-      className={`rounded-[26px] border p-5 sm:p-6 ${
+      data-testid="error-banner"
+      className={`scroll-mt-24 rounded-[26px] border p-5 sm:p-6 ${
         isLanTimeout
           ? 'border-warn/30 bg-warn-soft'
           : 'border-danger/30 bg-danger-soft'

@@ -275,6 +275,18 @@ export function parseControlMessage(raw: string): ControlMessage | null {
         if (typeof data.orderedChannels !== 'boolean') return null;
         orderedChannels = data.orderedChannels;
       }
+      let lanBatchTag: number | undefined;
+      if (data.lanBatchTag !== undefined) {
+        if (
+          typeof data.lanBatchTag !== 'number' ||
+          !Number.isInteger(data.lanBatchTag) ||
+          data.lanBatchTag < 0 ||
+          data.lanBatchTag > 7
+        ) {
+          return null;
+        }
+        lanBatchTag = data.lanBatchTag;
+      }
       return {
         type: 'manifest',
         batchId: data.batchId,
@@ -284,6 +296,7 @@ export function parseControlMessage(raw: string): ControlMessage | null {
         ...(sctpMaxMessageSize !== undefined ? { sctpMaxMessageSize } : {}),
         ...(preferredChunkSize !== undefined ? { preferredChunkSize } : {}),
         ...(orderedChannels !== undefined ? { orderedChannels } : {}),
+        ...(lanBatchTag !== undefined ? { lanBatchTag } : {}),
       };
     }
 

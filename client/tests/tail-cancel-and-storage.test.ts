@@ -156,6 +156,7 @@ describe('99% stall, 3.2 GB verification, instant cancel, and >500 MB storage sa
 
     internal.state.role = 'sender';
     internal.state.phase = 'connected';
+    internal.state.transferState = 'transferring';
     internal.state.batchActive = true;
     internal.state.paused = false;
     internal.state.transportEngine = 'lan-tcp';
@@ -481,6 +482,7 @@ describe('99% stall, 3.2 GB verification, instant cancel, and >500 MB storage sa
       };
       try {
         internal2.state.role = 'receiver';
+        internal2.state.transferState = 'offering';
         internal2.state.pendingOffer = {
           batchId: 'b-block',
           files: [

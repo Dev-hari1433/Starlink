@@ -52,8 +52,15 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
   const [localError, setLocalError] = useState<string | null>(null);
 
   const mode = useTransferStore((s) => s.mode);
+  const transferState = useTransferStore((s) => s.transferState);
+  const lastBatchOutcome = useTransferStore((s) => s.lastBatchOutcome);
+  const canPause = useTransferStore((s) => s.canPause);
+  const canResume = useTransferStore((s) => s.canResume);
+  const canRetry = useTransferStore((s) => s.canRetry);
+  const canCancel = useTransferStore((s) => s.canCancel);
+  const canEndSession = useTransferStore((s) => s.canEndSession);
+  const isBatchInFlight = useTransferStore((s) => s.isBatchInFlight);
   const role = useTransferStore((s) => s.role);
-  const phase = useTransferStore((s) => s.phase);
   const localSasCode = useTransferStore((s) => s.localSasCode);
   const senderAway = useTransferStore((s) => s.senderAway);
   const storageBackend = useTransferStore((s) => s.storageBackend);
@@ -65,8 +72,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
   const pendingOffer = useTransferStore((s) => s.pendingOffer);
   const transfers = useTransferStore((s) => s.transfers);
   const receivedClearedAll = useTransferStore((s) => s.receivedClearedAll);
-  const batchActive = useTransferStore((s) => s.batchActive);
-  const paused = useTransferStore((s) => s.paused);
+  const pausedBy = useTransferStore((s) => s.pausedBy);
   const speedUnit = useTransferStore((s) => s.speedUnit);
   const reconnectCountdownSec = useTransferStore((s) => s.reconnectCountdownSec);
   const lastCompletedSummary = useTransferStore((s) => s.lastCompletedSummary);
@@ -99,19 +105,44 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
     }
   }, [initialPairing, setMode]);
 
-  const isReceiverActive =
-    role === 'receiver' &&
-    phase !== 'idle' &&
-    phase !== 'error' &&
-    phase !== 'disconnected';
-
-  const isDone = Boolean(role === 'receiver' && lastCompletedSummary && !batchActive);
-  const offerSummary = pendingOffer ? summarizeOfferByKind(pendingOffer.files) : null;
+  const isReceiverActive = role === 'receiver' && canEndSession && transferState !== 'error';
+  const isDone = Boolean(
+    role === 'receiver' && transferState === 'completed' && lastCompletedSummary,
+  );
+  const showOffer = Boolean(
+    role === 'receiver' && pendingOffer && transferState === 'offering',
+  );
+  const offerSummary = showOffer && pendingOffer ? summarizeOfferByKind(pendingOffer.files) : null;
   const showDashboard = Boolean(
     role === 'receiver' &&
-      (phase === 'connected' || phase === 'reconnecting') &&
-      (batchActive || transfers.length > 0 || benchmark.status !== 'idle'),
+      !showOffer &&
+      (isBatchInFlight || (transferState === 'ready' && benchmark.status !== 'idle')),
   );
+  const showReconnectingBanner = Boolean(
+    role === 'receiver' && transferState === 'reconnecting' && canRetry,
+  );
+  const showErrorBanner = Boolean(error && transferState === 'error');
+  const visibleTransfers = transfers.filter((item) => {
+    if (
+      (transferState === 'paused' ||
+        transferState === 'reconnecting' ||
+        transferState === 'transferring' ||
+        transferState === 'ready' ||
+        transferState === 'cancelled') &&
+      (item.status === 'cancelled' || item.status === 'declined')
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const cancelledReadyState =
+    role === 'receiver' &&
+    lastBatchOutcome === 'cancelled' &&
+    (transferState === 'ready' || transferState === 'cancelled');
+  const displayNotice =
+    !showErrorBanner && !showReconnectingBanner && !isDone
+      ? notice ?? (cancelledReadyState ? 'Transfer cancelled — waiting for sender.' : null)
+      : null;
 
   const isInsecure = typeof window !== 'undefined' && !isBrowserSecureContext();
   const canStreamToDisk =
@@ -184,6 +215,8 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
 
   return (
     <motion.div
+      data-testid="receive-panel"
+      data-transfer-state={transferState}
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.22, ease: 'easeOut' }}
@@ -200,7 +233,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
             onToggleSpeedUnit={toggleSpeedUnit}
             onSendMore={reset}
           />
-        ) : pendingOffer ? (
+        ) : showOffer && pendingOffer ? (
           <motion.div
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
@@ -229,7 +262,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {pendingOffer.turboLanes > 1 && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-3 py-1 text-xs font-semibold text-accent">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-3 py-1 text-xs font-semibold text-accent-text">
                       <Zap className="h-3.5 w-3.5" />
                       {pendingOffer.turboLanes} lanes
                     </span>
@@ -325,7 +358,14 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
             routeKind={security.routeKind}
             role="receiver"
             mode={mode}
-            paused={paused}
+            transferState={transferState}
+            pausedBy={pausedBy}
+            canPause={canPause}
+            canResume={canResume}
+            canCancel={canCancel}
+            onPause={pauseTransfer}
+            onResume={() => void resumeTransfer()}
+            onCancel={cancelTransfer}
             speedUnit={speedUnit}
             onToggleSpeedUnit={toggleSpeedUnit}
             storageBackend={storageBackend}
@@ -382,7 +422,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
           </div>
         ) : (
           <div className="fd-stage-shadow flex min-h-[260px] flex-col items-center justify-center rounded-3xl border border-line bg-surface p-8 text-center">
-            <span className="inline-flex items-center gap-2 rounded-full bg-accent-soft px-3.5 py-1.5 text-xs font-semibold text-accent">
+            <span className="inline-flex items-center gap-2 rounded-full bg-accent-soft px-3.5 py-1.5 text-xs font-semibold text-accent-text">
               {senderAway ? (
                 <Clock className="h-3.5 w-3.5 text-warn" />
               ) : (
@@ -393,13 +433,13 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
               )}
               {senderAway
                 ? 'Waiting for sender to return…'
-                : localSasCode && phase === 'authenticating'
+                : localSasCode && (transferState === 'pairing' || transferState === 'connecting')
                   ? 'Confirm code on sender screen'
-                  : phase === 'connected'
+                  : transferState === 'ready' || transferState === 'cancelled'
                     ? 'Connected — waiting for files'
                     : 'Connecting securely…'}
             </span>
-            {localSasCode && phase === 'authenticating' ? (
+            {localSasCode && (transferState === 'pairing' || transferState === 'connecting') ? (
               <>
                 <p className="tabular-nums mt-5 font-mono text-5xl font-semibold tracking-[0.22em] text-ink">
                   {localSasCode}
@@ -416,7 +456,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
                 <p className="mt-2 max-w-sm text-sm text-ink-secondary">
                   {senderAway
                     ? 'The sender temporarily switched apps or lost signal. Keeping this room open for up to 60 seconds.'
-                    : phase === 'connected'
+                    : transferState === 'ready' || transferState === 'cancelled'
                       ? 'As soon as the sender starts the transfer, you will confirm before anything saves.'
                       : 'Establishing your private device-to-device link.'}
                 </p>
@@ -425,7 +465,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
           </div>
         )}
 
-        {error && !hideDuplicateErrorBanner && (
+        {showErrorBanner && error && !hideDuplicateErrorBanner && (
           <ErrorBanner
             message={error}
             errorKind={errorKind}
@@ -434,14 +474,19 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
           />
         )}
 
-        {phase === 'reconnecting' && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/30 bg-warn-soft px-5 py-4 text-sm text-ink">
+        {showReconnectingBanner && (
+          <div
+            data-testid="reconnecting-banner"
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/30 bg-warn-soft px-5 py-4 text-sm text-ink"
+          >
             <span className="font-medium">
               Connection interrupted — attempting to resume automatically
               {reconnectCountdownSec !== null ? ` (${reconnectCountdownSec}s)` : '…'}
             </span>
             <button
               type="button"
+              data-testid="retry-now-btn"
               onClick={retryReconnect}
               className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl bg-warn px-4 text-xs font-semibold text-white transition-opacity hover:opacity-90 dark:text-canvas"
             >
@@ -451,9 +496,12 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
           </div>
         )}
 
-        {notice && !error && phase !== 'reconnecting' && !isDone && !isReceiverActive && (
-          <div className="rounded-xl border border-line bg-surface-inset px-4 py-3 text-sm text-ink-secondary">
-            {notice}
+        {displayNotice && (
+          <div
+            role="status"
+            className="rounded-xl border border-line bg-surface-inset px-4 py-3 text-sm text-ink-secondary"
+          >
+            {displayNotice}
           </div>
         )}
 
@@ -468,13 +516,17 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
           </div>
         )}
 
-        {role === 'receiver' && (transfers.length > 0 || receivedClearedAll) && (
+        {role === 'receiver' && (visibleTransfers.length > 0 || receivedClearedAll) && (
           <TransferList
-            items={transfers}
+            items={visibleTransfers}
             role="receiver"
             showClearedEmpty={receivedClearedAll}
-            batchActive={batchActive}
-            paused={paused}
+            transferState={transferState}
+            batchActive={isBatchInFlight}
+            canPause={canPause}
+            canResume={canResume}
+            canCancel={canCancel}
+            showBatchControls={!showDashboard}
             speedUnit={speedUnit}
             onPause={pauseTransfer}
             onResume={() => void resumeTransfer()}
@@ -580,11 +632,12 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
 
             <button
               type="button"
+              data-testid="end-session-btn"
               onClick={disconnect}
               className="flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-line bg-surface-inset px-4 text-sm font-medium text-ink-secondary transition-colors hover:border-danger/40 hover:bg-danger-soft hover:text-danger"
             >
               <XCircle className="h-4 w-4" />
-              Disconnect
+              End Session
             </button>
           </div>
         )}

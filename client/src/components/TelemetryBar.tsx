@@ -7,7 +7,10 @@ import {
   Gauge,
   HardDrive,
   Layers,
+  Pause,
+  Play,
   Square,
+  X,
 } from 'lucide-react';
 import { formatBytes, formatSpeed } from '../lib/format.js';
 import { formatEta, formatMbps, formatRouteLabel } from '../lib/telemetry.js';
@@ -22,8 +25,10 @@ import type {
   BenchmarkState,
   LaneTelemetry,
   LiveTelemetry,
+  PauseOrigin,
   RouteKind,
   StorageBackendKind,
+  TransferState,
 } from '../types/transfer.js';
 import { ProgressRing } from './ProgressRing.js';
 import { SignalBridge } from './SignalBridge.js';
@@ -33,8 +38,16 @@ interface TelemetryBarProps {
   routeKind: RouteKind;
   role: 'sender' | 'receiver';
   mode?: NetworkMode;
+  transferState?: TransferState;
+  pausedBy?: PauseOrigin | null;
   paused?: boolean;
   completed?: boolean;
+  canPause?: boolean;
+  canResume?: boolean;
+  canCancel?: boolean;
+  onPause?: () => void;
+  onResume?: () => void;
+  onCancel?: () => void;
   speedUnit: SpeedUnit;
   onToggleSpeedUnit: () => void;
   storageBackend?: StorageBackendKind;
@@ -58,8 +71,8 @@ interface TelemetryBarProps {
 
 const ROUTE_PILL_STYLES: Record<RouteKind, string> = {
   'lan-direct': 'bg-ok-soft text-ok',
-  'p2p-direct': 'bg-accent-soft text-accent',
-  'cloud-pipe': 'bg-accent-soft text-accent',
+  'p2p-direct': 'bg-accent-soft text-accent-text',
+  'cloud-pipe': 'bg-accent-soft text-accent-text',
   'turn-relay': 'bg-warn-soft text-warn',
   unknown: 'bg-surface-subtle text-ink-secondary',
 };
@@ -71,7 +84,7 @@ function getLaneStateStyle(state: string): string {
     case 'open':
       return 'bg-ok-soft text-ok';
     case 'connecting':
-      return 'bg-accent-soft text-accent';
+      return 'bg-accent-soft text-accent-text';
     case 'closing':
       return 'bg-warn-soft text-warn';
     case 'failed':
@@ -135,8 +148,16 @@ export function TelemetryBar({
   routeKind,
   role,
   mode,
+  transferState,
+  pausedBy = null,
   paused = false,
   completed = false,
+  canPause = false,
+  canResume = false,
+  canCancel = false,
+  onPause,
+  onResume,
+  onCancel,
   speedUnit,
   onToggleSpeedUnit,
   storageBackend,
@@ -162,9 +183,28 @@ export function TelemetryBar({
   );
   const statsPanelId = useId();
 
+  const effectiveState: TransferState =
+    transferState ?? (completed ? 'completed' : paused ? 'paused' : 'transferring');
+  const isCompleted = effectiveState === 'completed';
+  const isPaused = effectiveState === 'paused';
+  const isReconnecting = effectiveState === 'reconnecting';
+  const isVerifying = effectiveState === 'verifying';
+  const isOffering = effectiveState === 'offering';
+  const isCancelled = effectiveState === 'cancelled';
+  const isTransferring = effectiveState === 'transferring';
+  const zeroSpeedState =
+    isPaused || isReconnecting || isOffering || isCancelled || isCompleted;
+
+  const displayedSpeedBytesPerSec = zeroSpeedState ? 0 : telemetry.speedBytesPerSec;
+  const displayedSpeedMbps = zeroSpeedState ? 0 : telemetry.speedMbps;
+
+  const showControlBar = Boolean(
+    (canPause && onPause) || (canResume && onResume) || (canCancel && onCancel),
+  );
+
   const percent =
     telemetry.totalBytes === 0
-      ? completed
+      ? isCompleted
         ? 100
         : 0
       : Math.min(100, (telemetry.bytesTransferred / telemetry.totalBytes) * 100);
@@ -181,40 +221,67 @@ export function TelemetryBar({
       ? Math.min(100, (benchmark.bytesTransferred / benchmark.totalBytes) * 100)
       : 0;
 
+  const statusText = isPaused
+    ? pausedBy === 'remote'
+      ? 'Paused by other device'
+      : 'Transfer paused'
+    : isReconnecting
+      ? 'Waiting to resume…'
+      : isVerifying
+        ? 'Verifying integrity…'
+        : isOffering
+          ? 'Waiting for approval…'
+          : isCancelled
+            ? 'Transfer cancelled'
+            : isCompleted
+              ? 'Transfer complete'
+              : 'Transfer in progress';
+
+  const workerStateLabel =
+    role === 'sender'
+      ? `Sender: ${telemetry.senderWorkerState}`
+      : `Receiver: ${telemetry.receiverWorkerState}`;
+
   return (
-    <div className="fd-stage-shadow overflow-hidden rounded-[28px] border border-line bg-surface">
-      <div className="p-6 sm:p-8">
+    <div
+      data-testid="telemetry-bar"
+      data-transfer-state={effectiveState}
+      className="fd-stage-shadow scroll-mt-24 overflow-hidden rounded-[28px] border border-line bg-surface"
+    >
+      <div className="p-5 sm:p-8">
         <SignalBridge
           routeKind={routeKind}
           transportEngine={telemetry.transportEngine}
-          active={!paused && !completed}
-          paused={paused}
-          completed={completed}
+          transferState={effectiveState}
+          active={isTransferring || isVerifying}
+          paused={isPaused}
+          completed={isCompleted}
           role={role}
         />
 
-        <div className="mt-7 flex flex-col items-center gap-6 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-5">
+        <div className="mt-6 flex flex-col items-center gap-5 sm:mt-7 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+          <div className="flex items-center gap-4 sm:gap-5">
             <ProgressRing
               percent={percent}
               size={96}
               strokeWidth={6}
-              paused={paused}
-              completed={completed}
+              paused={isPaused || isReconnecting}
+              completed={isCompleted}
             />
-            <div>
+            <div className="min-w-0">
               <button
                 type="button"
                 onClick={onToggleSpeedUnit}
                 title="Click to switch between MB/s and Mbps"
+                data-testid="telemetry-speed-btn"
                 className="group flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl py-1 text-left transition-opacity hover:opacity-80"
               >
                 <span className="tabular-nums font-mono text-3xl font-semibold tracking-[-0.03em] text-ink sm:text-4xl">
                   {speedUnit === 'MBps'
-                    ? formatSpeed(telemetry.speedBytesPerSec)
-                    : formatMbps(telemetry.speedMbps)}
+                    ? formatSpeed(displayedSpeedBytesPerSec)
+                    : formatMbps(displayedSpeedMbps)}
                 </span>
-                <ArrowLeftRight className="h-4 w-4 text-ink-muted transition-transform group-hover:scale-110" />
+                <ArrowLeftRight className="h-4 w-4 shrink-0 text-ink-muted transition-transform group-hover:scale-110" />
               </button>
               <p className="tabular-nums mt-0.5 font-mono text-xs text-ink-muted">
                 {formatBytes(telemetry.bytesTransferred)} of {formatBytes(telemetry.totalBytes)}
@@ -224,14 +291,16 @@ export function TelemetryBar({
 
           <div className="flex flex-wrap items-center justify-center gap-2 sm:flex-col sm:items-end">
             <span
+              data-testid="telemetry-route-pill"
               className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-semibold ${ROUTE_PILL_STYLES[routeKind]}`}
             >
               {formatRouteLabel(routeKind, telemetry.transportEngine)}
             </span>
             <span
+              data-testid="telemetry-lanes-pill"
               className={`tabular-nums inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold ${
                 telemetry.activeLanes > 1
-                  ? 'bg-accent-soft text-accent'
+                  ? 'bg-accent-soft text-accent-text'
                   : 'bg-surface-subtle text-ink-secondary'
               }`}
             >
@@ -240,6 +309,57 @@ export function TelemetryBar({
             </span>
           </div>
         </div>
+
+        {showControlBar && (
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+            <span
+              className={`text-xs font-medium ${
+                isPaused || isReconnecting
+                  ? 'text-warn'
+                  : isVerifying
+                    ? 'text-accent-text'
+                    : 'text-ink-secondary'
+              }`}
+            >
+              {statusText}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {canResume && onResume && (
+                <button
+                  type="button"
+                  data-testid="resume-transfer-btn"
+                  onClick={onResume}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full bg-ok-soft px-4 text-xs font-semibold text-ok transition-opacity hover:opacity-85"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Resume
+                </button>
+              )}
+              {canPause && onPause && (
+                <button
+                  type="button"
+                  data-testid="pause-transfer-btn"
+                  onClick={onPause}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full bg-warn-soft px-4 text-xs font-semibold text-warn transition-opacity hover:opacity-85"
+                >
+                  <Pause className="h-3.5 w-3.5" />
+                  Pause
+                </button>
+              )}
+              {canCancel && onCancel && (
+                <button
+                  type="button"
+                  data-testid="cancel-transfer-btn"
+                  onClick={onCancel}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-line bg-surface px-4 text-xs font-semibold text-ink-secondary transition-colors hover:border-danger/40 hover:bg-danger-soft hover:text-danger"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Cancel
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Flat hairline-divided footer readout — zero nested boxes */}
@@ -247,11 +367,19 @@ export function TelemetryBar({
         <div className="px-5 py-3.5">
           <div className="text-[11px] font-medium text-ink-muted">Time left</div>
           <div className="tabular-nums mt-0.5 font-mono text-sm font-semibold text-ink">
-            {completed
+            {isCompleted
               ? '0s'
-              : telemetry.finalizing
-                ? 'Finalizing…'
-                : formatEta(telemetry.etaSec)}
+              : isPaused
+                ? 'Paused'
+                : isReconnecting
+                  ? 'Reconnecting…'
+                  : isOffering
+                    ? 'Waiting…'
+                    : isCancelled
+                      ? '—'
+                      : isVerifying || telemetry.finalizing
+                        ? 'Finalizing…'
+                        : formatEta(telemetry.etaSec)}
           </div>
         </div>
 
@@ -287,6 +415,7 @@ export function TelemetryBar({
       <div className="border-t border-line bg-surface">
         <button
           type="button"
+          data-testid="transfer-stats-toggle"
           aria-expanded={statsOpen}
           aria-controls={statsPanelId}
           onClick={() => setStatsOpen((prev) => !prev)}
@@ -312,6 +441,7 @@ export function TelemetryBar({
           {statsOpen && (
             <motion.div
               id={statsPanelId}
+              data-testid="transfer-stats-drawer"
               initial={{ height: 0, opacity: 0 }}
               animate={{ height: 'auto', opacity: 1 }}
               exit={{ height: 0, opacity: 0 }}
@@ -370,6 +500,44 @@ export function TelemetryBar({
                     </dd>
                   </div>
 
+                  <div>
+                    <dt className="text-[11px] font-medium text-ink-muted">ICE state</dt>
+                    <dd className="mt-0.5 font-mono text-xs font-semibold text-ink">
+                      {telemetry.iceConnectionState || '—'}
+                      {telemetry.connectionState &&
+                      telemetry.connectionState !== 'n/a' &&
+                      telemetry.connectionState !== telemetry.iceConnectionState
+                        ? ` (${telemetry.connectionState})`
+                        : ''}
+                    </dd>
+                  </div>
+
+                  <div>
+                    <dt className="text-[11px] font-medium text-ink-muted">Candidate pair</dt>
+                    <dd className="mt-0.5 break-words font-mono text-xs font-semibold text-ink">
+                      {telemetry.candidatePairSummary ?? '—'}
+                    </dd>
+                  </div>
+
+                  <div>
+                    <dt className="text-[11px] font-medium text-ink-muted">Worker state</dt>
+                    <dd
+                      title={`Sender: ${telemetry.senderWorkerState} · Receiver: ${telemetry.receiverWorkerState}`}
+                      className="mt-0.5 font-mono text-xs font-semibold text-ink"
+                    >
+                      {workerStateLabel}
+                    </dd>
+                  </div>
+
+                  <div>
+                    <dt className="text-[11px] font-medium text-ink-muted">Storage backend</dt>
+                    <dd className="mt-0.5 text-xs font-semibold text-ink">
+                      {storageBackend
+                        ? `${friendlyStorageLabel(storageBackend)} (${storageBackend})`
+                        : '—'}
+                    </dd>
+                  </div>
+
                   {telemetry.packetLossPct !== null && telemetry.packetLossPct !== undefined && (
                     <div>
                       <dt className="text-[11px] font-medium text-ink-muted">Packet loss</dt>
@@ -412,7 +580,7 @@ export function TelemetryBar({
                     telemetry.recycledLanesCount > 0 && (
                       <div>
                         <dt className="text-[11px] font-medium text-ink-muted">Recycled lanes</dt>
-                        <dd className="tabular-nums mt-0.5 font-mono text-xs font-semibold text-accent">
+                        <dd className="tabular-nums mt-0.5 font-mono text-xs font-semibold text-accent-text">
                           {telemetry.recycledLanesCount}
                         </dd>
                       </div>
@@ -489,6 +657,15 @@ export function TelemetryBar({
                         </dd>
                       </div>
                     )}
+
+                  {telemetry.lastErrorReason && (
+                    <div className="col-span-2 sm:col-span-3">
+                      <dt className="text-[11px] font-medium text-ink-muted">Last error</dt>
+                      <dd className="mt-0.5 break-words text-xs font-medium text-danger">
+                        {telemetry.lastErrorReason}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
 
                 {telemetry.bottleneckStatus && (
@@ -551,7 +728,7 @@ export function TelemetryBar({
                             onClick={() => onChangeChunkSize(pref)}
                             className={`tabular-nums min-h-[44px] cursor-pointer whitespace-nowrap rounded-lg px-2 font-mono text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                               active
-                                ? 'bg-surface text-accent shadow-xs'
+                                ? 'bg-surface text-accent-text shadow-xs'
                                 : 'text-ink-muted hover:text-ink'
                             }`}
                           >
@@ -597,7 +774,7 @@ export function TelemetryBar({
                               onClick={() => onToggleOrderedChannels(option.value)}
                               className={`min-h-[44px] cursor-pointer whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                                 active
-                                  ? 'bg-surface text-accent shadow-xs'
+                                  ? 'bg-surface text-accent-text shadow-xs'
                                   : 'text-ink-muted hover:text-ink'
                               }`}
                             >

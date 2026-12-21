@@ -157,6 +157,42 @@ function extractClientIp(req: IncomingMessage): string {
   return req.socket?.remoteAddress ?? 'unknown';
 }
 
+function sanitizeIceUrl(rawEntry: string): string | null {
+  const trimmed = rawEntry.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+  const iceMatch = /^(stun|stuns|turn|turns):(.*)$/i.exec(trimmed);
+  if (iceMatch) {
+    const scheme = iceMatch[1]!.toLowerCase();
+    let rest = iceMatch[2]!;
+    if (rest.startsWith('//')) {
+      rest = rest.slice(2);
+    }
+    const hostPort = rest.split('?')[0] ?? '';
+    if (!hostPort || hostPort.includes('/')) return null;
+    return `${scheme}:${rest}`;
+  }
+
+  if (trimmed.includes('://') || trimmed.includes('/')) return null;
+  if (trimmed.includes(':') && !/^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+):\d{1,5}$/i.test(trimmed)) {
+    return null;
+  }
+  return `stun:${trimmed}`;
+}
+
+function sanitizeStunUrls(entries?: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of entries ?? []) {
+    const clean = sanitizeIceUrl(raw);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      result.push(clean);
+    }
+  }
+  return result.length > 0 ? result : [...DEFAULT_SERVER_STUN_URLS];
+}
+
 export function createSignalingServer(
   options: SignalingServerOptions = {},
 ): SignalingServerInstance {
@@ -173,10 +209,7 @@ export function createSignalingServer(
     .map((origin) => origin.trim())
     .filter(Boolean);
   const enableCloudPipe = options.enableCloudPipe ?? true;
-  const defaultStunUrls =
-    options.defaultStunUrls && options.defaultStunUrls.length > 0
-      ? options.defaultStunUrls
-      : [...DEFAULT_SERVER_STUN_URLS];
+  const defaultStunUrls = sanitizeStunUrls(options.defaultStunUrls);
   const cloudflareTurnKeyId = options.cloudflareTurnKeyId?.trim() || '';
   const cloudflareTurnApiToken = options.cloudflareTurnApiToken?.trim() || '';
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -261,9 +294,32 @@ export function createSignalingServer(
   };
 
   const isOriginAllowed = (req: IncomingMessage): boolean => {
-    if (allowedOrigins.length === 0) return true;
+    if (allowedOrigins.length === 0 || allowedOrigins.includes('*')) return true;
     const origin = req.headers.origin ?? '';
     return allowedOrigins.includes(origin);
+  };
+
+  const buildCorsHeaders = (req: IncomingMessage): Record<string, string> => {
+    const origin = req.headers.origin ?? '';
+    const wildcard = allowedOrigins.length === 0 || allowedOrigins.includes('*');
+    let allowOrigin = '';
+    if (wildcard) {
+      allowOrigin = '*';
+    } else if (origin && allowedOrigins.includes(origin)) {
+      allowOrigin = origin;
+    }
+    const headers: Record<string, string> = {
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Max-Age': '86400',
+    };
+    if (allowOrigin) {
+      headers['Access-Control-Allow-Origin'] = allowOrigin;
+    }
+    if (!wildcard) {
+      headers['Vary'] = 'Origin';
+    }
+    return headers;
   };
 
   const resolveIceServers = async (): Promise<{ iceServers: IceServerEntry[]; turnEnabled: boolean }> => {
@@ -302,8 +358,20 @@ export function createSignalingServer(
       const sanitized: IceServerEntry[] = [];
       for (const entry of rawEntries) {
         if (!entry || !entry.urls) continue;
+        let urls: string | string[] | null = null;
+        if (typeof entry.urls === 'string') {
+          const clean = sanitizeIceUrl(entry.urls);
+          if (clean) urls = clean;
+        } else if (Array.isArray(entry.urls)) {
+          const cleanUrls = entry.urls
+            .filter((u): u is string => typeof u === 'string')
+            .map((u) => sanitizeIceUrl(u))
+            .filter((u): u is string => u !== null);
+          if (cleanUrls.length > 0) urls = cleanUrls;
+        }
+        if (!urls) continue;
         sanitized.push({
-          urls: entry.urls,
+          urls,
           ...(typeof entry.username === 'string' ? { username: entry.username } : {}),
           ...(typeof entry.credential === 'string' ? { credential: entry.credential } : {}),
         });
@@ -322,11 +390,18 @@ export function createSignalingServer(
 
   const handleHttpRequest = (req: IncomingMessage, res: ServerResponse): void => {
     const urlPath = (req.url ?? '/').split('?')[0];
+    const cors = buildCorsHeaders(req);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
     if (req.method === 'GET' && urlPath === '/api/ice-config') {
       void resolveIceServers().then(({ iceServers, turnEnabled }) => {
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
+          ...cors,
         });
         res.end(
           JSON.stringify({
@@ -355,6 +430,7 @@ export function createSignalingServer(
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
+        ...cors,
       });
       res.end(JSON.stringify({ ip: ips[0] ?? null, ips }));
       return;
@@ -364,6 +440,7 @@ export function createSignalingServer(
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
+        ...cors,
       });
       res.end(
         JSON.stringify({
@@ -378,7 +455,7 @@ export function createSignalingServer(
       return;
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', ...cors });
     res.end(JSON.stringify({ error: 'Not Found' }));
   };
 

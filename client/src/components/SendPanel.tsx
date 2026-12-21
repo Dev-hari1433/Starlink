@@ -96,7 +96,15 @@ export function SendPanel() {
   });
 
   const mode = useTransferStore((s) => s.mode);
-  const phase = useTransferStore((s) => s.phase);
+  const transferState = useTransferStore((s) => s.transferState);
+  const lastBatchOutcome = useTransferStore((s) => s.lastBatchOutcome);
+  const canSend = useTransferStore((s) => s.canSend);
+  const canPause = useTransferStore((s) => s.canPause);
+  const canResume = useTransferStore((s) => s.canResume);
+  const canRetry = useTransferStore((s) => s.canRetry);
+  const canCancel = useTransferStore((s) => s.canCancel);
+  const canEndSession = useTransferStore((s) => s.canEndSession);
+  const isBatchInFlight = useTransferStore((s) => s.isBatchInFlight);
   const role = useTransferStore((s) => s.role);
   const roomId = useTransferStore((s) => s.roomId);
   const shareUrl = useTransferStore((s) => s.shareUrl);
@@ -114,12 +122,12 @@ export function SendPanel() {
   const cloudPipeSuggested = useTransferStore((s) => s.cloudPipeSuggested);
   const preferredWanEngine = useTransferStore((s) => s.preferredWanEngine);
   const verifyIntegrity = useTransferStore((s) => s.verifyIntegrity);
+  const storageBackend = useTransferStore((s) => s.storageBackend);
   const benchmark = useTransferStore((s) => s.benchmark);
   const security = useTransferStore((s) => s.security);
   const telemetry = useTransferStore((s) => s.telemetry);
   const transfers = useTransferStore((s) => s.transfers);
-  const batchActive = useTransferStore((s) => s.batchActive);
-  const paused = useTransferStore((s) => s.paused);
+  const pausedBy = useTransferStore((s) => s.pausedBy);
   const speedUnit = useTransferStore((s) => s.speedUnit);
   const reconnectCountdownSec = useTransferStore((s) => s.reconnectCountdownSec);
   const lastCompletedSummary = useTransferStore((s) => s.lastCompletedSummary);
@@ -170,7 +178,7 @@ export function SendPanel() {
   // Global Ctrl+V / Cmd+V capture on Send screen (ignoring typing inside inputs/textareas).
   useEffect(() => {
     const onGlobalPaste = (event: globalThis.ClipboardEvent) => {
-      if (batchActive) return;
+      if (isBatchInFlight) return;
       if (isEditableElement(event.target)) return;
       const entries = parseClipboardData(event.clipboardData, noteCounter + 1);
       if (entries.length === 0) return;
@@ -188,7 +196,7 @@ export function SendPanel() {
     };
     window.addEventListener('paste', onGlobalPaste);
     return () => window.removeEventListener('paste', onGlobalPaste);
-  }, [addClipboardEntries, batchActive, noteCounter]);
+  }, [addClipboardEntries, isBatchInFlight, noteCounter]);
 
   useEffect(() => {
     if (composerOpen) {
@@ -220,29 +228,49 @@ export function SendPanel() {
     };
   }, []);
 
-  const isSenderActive =
-    role === 'sender' &&
-    phase !== 'idle' &&
-    phase !== 'error' &&
-    phase !== 'disconnected';
-
-  const canSendNow =
-    role === 'sender' &&
-    phase === 'connected' &&
-    selectedItems.length > 0 &&
-    !batchActive;
-
-  const isDone = Boolean(role === 'sender' && lastCompletedSummary && !batchActive);
+  const isSenderActive = role === 'sender' && canEndSession && transferState !== 'error';
+  const canSendNow = role === 'sender' && canSend && selectedItems.length > 0;
+  const isDone = Boolean(
+    role === 'sender' && transferState === 'completed' && lastCompletedSummary,
+  );
+  const showApproval = Boolean(
+    pendingApproval &&
+      role === 'sender' &&
+      (transferState === 'pairing' || transferState === 'connecting'),
+  );
   const showPairing = Boolean(
-    role === 'sender' && roomId && shareUrl && phase === 'waiting-for-peer',
+    role === 'sender' && roomId && shareUrl && transferState === 'pairing' && !showApproval,
   );
   const showDashboard = Boolean(
     role === 'sender' &&
-      (phase === 'connected' || phase === 'reconnecting') &&
-      (batchActive || transfers.length > 0 || benchmark.status !== 'idle'),
+      (isBatchInFlight || (transferState === 'ready' && benchmark.status !== 'idle')),
   );
-  const canRunBenchmark =
-    role === 'sender' && phase === 'connected' && !batchActive;
+  const showReconnectingBanner = Boolean(
+    role === 'sender' && transferState === 'reconnecting' && canRetry,
+  );
+  const showErrorBanner = Boolean(error && transferState === 'error');
+  const canRunBenchmark = role === 'sender' && transferState === 'ready';
+  const visibleTransfers = transfers.filter((item) => {
+    if (
+      (transferState === 'paused' ||
+        transferState === 'reconnecting' ||
+        transferState === 'transferring' ||
+        transferState === 'ready' ||
+        transferState === 'cancelled') &&
+      (item.status === 'cancelled' || item.status === 'declined')
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const cancelledReadyState =
+    role === 'sender' &&
+    lastBatchOutcome === 'cancelled' &&
+    (transferState === 'ready' || transferState === 'cancelled');
+  const displayNotice =
+    !showErrorBanner && !showReconnectingBanner && !isDone
+      ? error ?? notice ?? (cancelledReadyState ? 'Transfer cancelled — ready to send again.' : null)
+      : null;
 
   const totalSelectedSize = selectedItems.reduce((sum, item) => sum + item.file.size, 0);
 
@@ -331,6 +359,8 @@ export function SendPanel() {
 
   return (
     <motion.div
+      data-testid="send-panel"
+      data-transfer-state={transferState}
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.22, ease: 'easeOut' }}
@@ -409,11 +439,11 @@ export function SendPanel() {
               speedUnit={speedUnit}
               onToggleSpeedUnit={toggleSpeedUnit}
               onSendMore={reset}
-              secondaryLabel={phase === 'connected' ? 'New QR Session' : undefined}
+              secondaryLabel={canSend ? 'New QR Session' : undefined}
             />
 
             {/* Keep connected session alive for instant clipboard beaming / additional files */}
-            {phase === 'connected' && (
+            {canSend && (
               <div className="rounded-3xl border border-line bg-surface p-5 sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -439,7 +469,7 @@ export function SendPanel() {
                     onClick={() => void handlePasteButtonClick()}
                     className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-line bg-surface-inset px-4 text-xs font-semibold text-ink transition-colors hover:border-line-strong hover:bg-surface-subtle"
                   >
-                    <ClipboardPaste className="h-4 w-4 text-accent" />
+                    <ClipboardPaste className="h-4 w-4 text-accent-text" />
                     Paste Clipboard
                   </button>
                   <button
@@ -454,9 +484,9 @@ export function SendPanel() {
               </div>
             )}
           </div>
-        ) : pendingApproval && role === 'sender' ? (
+        ) : showApproval && pendingApproval ? (
           <div className="fd-stage-shadow overflow-hidden rounded-3xl border border-accent/30 bg-surface p-6 text-center sm:p-10">
-            <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-accent-soft text-accent">
+            <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-accent-soft text-accent-text">
               <ShieldCheck className="h-7 w-7" strokeWidth={1.8} />
             </span>
             <h2 className="mt-5 text-2xl font-semibold tracking-[-0.025em] text-ink">
@@ -499,7 +529,15 @@ export function SendPanel() {
             routeKind={security.routeKind}
             role="sender"
             mode={mode}
-            paused={paused}
+            transferState={transferState}
+            pausedBy={pausedBy}
+            canPause={canPause}
+            canResume={canResume}
+            canCancel={canCancel}
+            onPause={pauseTransfer}
+            onResume={() => void resumeTransfer()}
+            onCancel={cancelTransfer}
+            storageBackend={storageBackend}
             speedUnit={speedUnit}
             onToggleSpeedUnit={toggleSpeedUnit}
             benchmark={benchmark}
@@ -513,10 +551,10 @@ export function SendPanel() {
             preferredChunkSize={preferredChunkSize}
             adaptiveChunkNotice={adaptiveChunkNotice}
             onChangeChunkSize={setPreferredChunkSize}
-            chunkSizeDisabled={batchActive || benchmark.status === 'running'}
+            chunkSizeDisabled={isBatchInFlight || benchmark.status === 'running'}
             orderedChannels={orderedChannels}
             onToggleOrderedChannels={setOrderedChannels}
-            orderedDisabled={batchActive || benchmark.status === 'running'}
+            orderedDisabled={isBatchInFlight || benchmark.status === 'running'}
           />
         ) : (
           <div
@@ -626,7 +664,7 @@ export function SendPanel() {
         )}
 
         {/* Mobile inline clipboard fallback (shown when browser blocks async clipboard read) */}
-        {pasteFallbackOpen && !batchActive && (
+        {pasteFallbackOpen && !isBatchInFlight && (
           <div className="rounded-2xl border border-accent/30 bg-surface p-4 shadow-sm">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-ink">
@@ -660,7 +698,7 @@ export function SendPanel() {
         )}
 
         {/* Compact expandable text / note composer */}
-        {composerOpen && !batchActive && (
+        {composerOpen && !isBatchInFlight && (
           <div className="rounded-2xl border border-line bg-surface p-4 shadow-sm">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-ink">
@@ -721,7 +759,7 @@ export function SendPanel() {
           </div>
         )}
 
-        {error && (
+        {showErrorBanner && error && (
           <ErrorBanner
             message={error}
             errorKind={errorKind}
@@ -730,14 +768,19 @@ export function SendPanel() {
           />
         )}
 
-        {phase === 'reconnecting' && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/30 bg-warn-soft px-5 py-4 text-sm text-ink">
+        {showReconnectingBanner && (
+          <div
+            data-testid="reconnecting-banner"
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/30 bg-warn-soft px-5 py-4 text-sm text-ink"
+          >
             <span className="font-medium">
               Connection interrupted — attempting to resume automatically
               {reconnectCountdownSec !== null ? ` (${reconnectCountdownSec}s)` : '…'}
             </span>
             <button
               type="button"
+              data-testid="retry-now-btn"
               onClick={retryReconnect}
               className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl bg-warn px-4 text-xs font-semibold text-white transition-opacity hover:opacity-90 dark:text-canvas"
             >
@@ -747,18 +790,25 @@ export function SendPanel() {
           </div>
         )}
 
-        {notice && !error && phase !== 'reconnecting' && !isDone && (
-          <div className="rounded-xl border border-line bg-surface-inset px-4 py-3 text-sm text-ink-secondary">
-            {notice}
+        {displayNotice && (
+          <div
+            role="status"
+            className="rounded-xl border border-line bg-surface-inset px-4 py-3 text-sm text-ink-secondary"
+          >
+            {displayNotice}
           </div>
         )}
 
-        {role === 'sender' && transfers.length > 0 && (
+        {role === 'sender' && visibleTransfers.length > 0 && (
           <TransferList
-            items={transfers}
+            items={visibleTransfers}
             role="sender"
-            batchActive={batchActive}
-            paused={paused}
+            transferState={transferState}
+            batchActive={isBatchInFlight}
+            canPause={canPause}
+            canResume={canResume}
+            canCancel={canCancel}
+            showBatchControls={!showDashboard}
             speedUnit={speedUnit}
             onPause={pauseTransfer}
             onResume={() => void resumeTransfer()}
@@ -783,7 +833,7 @@ export function SendPanel() {
           cloudPipeAvailable={cloudPipeAvailable}
           preferredWanEngine={preferredWanEngine}
           verifyIntegrity={verifyIntegrity}
-          disabled={batchActive || benchmark.status === 'running'}
+          disabled={isBatchInFlight || benchmark.status === 'running'}
           sessionActive={isSenderActive}
           onChange={setTurboLanes}
           onChangeChunkSize={setPreferredChunkSize}
@@ -808,31 +858,44 @@ export function SendPanel() {
         {/* Selected items queue */}
         <div className="space-y-3 border-t border-line pt-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="tabular-nums text-xs font-semibold text-ink-muted">
-              {selectedItems.length > 0
-                ? `${selectedItems.length} ready (${formatBytes(totalSelectedSize)})`
-                : 'Ready to send'}
-            </span>
-            {selectedItems.length > 0 && (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={triggerFilePicker}
-                  disabled={batchActive}
-                  className="min-h-[36px] cursor-pointer rounded-lg px-2 text-xs font-medium text-accent transition-colors hover:bg-accent-soft disabled:opacity-50"
+                <span
+                  data-testid="send-queue-label"
+                  className="tabular-nums text-xs font-semibold text-ink-muted"
                 >
-                  Add more
-                </button>
-                <button
-                  type="button"
-                  onClick={clearSelectedFiles}
-                  disabled={batchActive}
-                  className="min-h-[36px] cursor-pointer rounded-lg px-2 text-xs font-medium text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
-                >
-                  Clear
-                </button>
-              </div>
-            )}
+                  {isBatchInFlight
+                    ? transferState === 'paused'
+                      ? `Paused (${selectedItems.length} in queue)`
+                      : transferState === 'reconnecting'
+                        ? 'Reconnecting…'
+                        : transferState === 'verifying'
+                          ? 'Verifying integrity…'
+                          : transferState === 'offering'
+                            ? 'Waiting for receiver approval…'
+                            : `Sending ${selectedItems.length > 0 ? selectedItems.length : transfers.length} item${(selectedItems.length || transfers.length) === 1 ? '' : 's'}…`
+                    : selectedItems.length > 0
+                      ? `${selectedItems.length} ready (${formatBytes(totalSelectedSize)})`
+                      : 'Ready to send'}
+                </span>
+                {selectedItems.length > 0 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={triggerFilePicker}
+                      disabled={isBatchInFlight}
+                      className="min-h-[36px] cursor-pointer rounded-lg px-2 text-xs font-medium text-accent-text transition-colors hover:bg-accent-soft disabled:opacity-50"
+                    >
+                      Add more
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearSelectedFiles}
+                      disabled={isBatchInFlight}
+                      className="min-h-[36px] cursor-pointer rounded-lg px-2 text-xs font-medium text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
           </div>
 
           {selectedItems.length === 0 ? (
@@ -912,7 +975,7 @@ export function SendPanel() {
                         <button
                           type="button"
                           onClick={() => openEditComposer(entry.id, entry.textContent ?? '')}
-                          disabled={batchActive}
+                          disabled={isBatchInFlight}
                           aria-label={`Edit ${entry.file.name}`}
                           className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-40"
                         >
@@ -922,7 +985,7 @@ export function SendPanel() {
                       <button
                         type="button"
                         onClick={() => removeQueueItem(entry.id)}
-                        disabled={batchActive}
+                        disabled={isBatchInFlight}
                         aria-label={`Remove ${entry.file.name}`}
                         className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger disabled:opacity-40"
                       >
@@ -951,9 +1014,10 @@ export function SendPanel() {
             </button>
           ) : (
             <>
-              {(phase === 'connected' || phase === 'reconnecting') && (!isDone || selectedItems.length > 0) && (
+              {canSend && (!isDone || selectedItems.length > 0) && (
                 <button
                   type="button"
+                  data-testid="send-items-btn"
                   disabled={!canSendNow}
                   onClick={() => void sendSelectedFiles()}
                   className="fd-btn-cobalt flex min-h-[54px] w-full cursor-pointer items-center justify-center gap-2 px-5 text-[15px] font-medium disabled:cursor-not-allowed disabled:bg-surface-subtle disabled:text-ink-muted disabled:shadow-none"
@@ -961,16 +1025,18 @@ export function SendPanel() {
                   <Send className="h-4 w-4" />
                   {selectedItems.length === 0
                     ? 'Add files, images, or text'
-                    : `Send ${selectedItems.length} Item${selectedItems.length === 1 ? '' : 's'}`}
+                    : cancelledReadyState
+                      ? `Send Again (${selectedItems.length} Item${selectedItems.length === 1 ? '' : 's'})`
+                      : `Send ${selectedItems.length} Item${selectedItems.length === 1 ? '' : 's'}`}
                 </button>
               )}
-              {(phase === 'connecting-signaling' || phase === 'authenticating' || phase === 'connecting-webrtc') && (
+              {(transferState === 'pairing' || transferState === 'connecting') && (
                 <button
                   type="button"
                   disabled
                   className="flex min-h-[54px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-full border border-line bg-surface-subtle px-5 text-[14px] font-medium text-ink-muted"
                 >
-                  <RefreshCw className="h-4 w-4 animate-spin text-accent" />
+                  <RefreshCw className="h-4 w-4 animate-spin text-accent-text" />
                   {selectedItems.length > 0
                     ? `Connecting… (${selectedItems.length} queued)`
                     : 'Connecting securely…'}
@@ -978,6 +1044,7 @@ export function SendPanel() {
               )}
               <button
                 type="button"
+                data-testid="end-session-btn"
                 onClick={reset}
                 className="flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-line bg-surface-inset px-4 text-sm font-medium text-ink-secondary transition-colors hover:border-danger/40 hover:bg-danger-soft hover:text-danger"
               >

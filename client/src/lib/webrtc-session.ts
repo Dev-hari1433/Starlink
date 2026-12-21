@@ -8,18 +8,31 @@ import type {
   TransferItemKind,
 } from '../types/protocol.js';
 import type {
+  BatchOutcome,
   BatchSummary,
   BenchmarkState,
   LaneTelemetry,
   LiveTelemetry,
+  PauseOrigin,
   PendingOffer,
   SecurityTelemetry,
   SessionErrorKind,
   SessionPhase,
   SessionSnapshot,
   TransferItem,
+  TransferState,
+  WorkerLifecycleState,
 } from '../types/transfer.js';
-import { encodeChunkFrame } from './chunk-frame.js';
+import {
+  deriveTransferFlags,
+  resolveTransferStateForPhase,
+  sanitizeSnapshotWithFsm,
+} from './transfer-fsm.js';
+import {
+  encodeChunkFrame,
+  stampChunkFrameBatchTag,
+  stripAndCheckChunkFrameBatchTag,
+} from './chunk-frame.js';
 import { ChunkTracker } from './chunk-tracker.js';
 import {
   computeAuthMac,
@@ -192,6 +205,7 @@ type ReceiverFileStatus = Extract<ReceiverWorkerEvent, { type: 'file-status' }>;
 
 interface ActiveBatchContext {
   batchId: string;
+  lanBatchTag?: number;
   files: FileManifestItem[];
   sourceFiles?: File[];
   fsaHandles?: FileSystemFileHandle[];
@@ -265,7 +279,7 @@ const SAVE_ALL_SPACING_MS = 250;
 const AUX_LANE_CONNECT_TIMEOUT_MS = 15_000;
 const AUX_LANE_STAGGER_MS = 350;
 const WAN_AUX_LANE_STAGGER_MS = 250;
-const WAN_AUX_LANE_ANSWER_WAIT_MS = 800;
+const WAN_AUX_LANE_ANSWER_WAIT_MS = 1500;
 const AUX_LANE_PREWARM_WAIT_MS = 350;
 const AUX_LANE_DISCONNECT_GRACE_MS = 2000;
 const LAN_CONNECT_TIMEOUT_MS = 6000;
@@ -352,6 +366,12 @@ function emptyTelemetry(
     finalizing: false,
     finalizeElapsedMs: null,
     storageFallbackReason: null,
+    iceConnectionState: transportEngine === 'webrtc' ? 'new' : 'n/a',
+    connectionState: transportEngine === 'webrtc' ? 'new' : 'n/a',
+    candidatePairSummary: transportEngine === 'webrtc' ? null : transportEngine,
+    senderWorkerState: 'idle',
+    receiverWorkerState: 'idle',
+    lastErrorReason: null,
     lanes: [],
   };
 }
@@ -454,6 +474,8 @@ export class WebRTCSession {
   private lanReadyResolver: ((openLanes: number) => void) | null = null;
   private lanDrainTickTimer: number | null = null;
   private lanTcpAttempted = false;
+  private nextLanBatchTag = 1;
+  private streamSwitchReadyWaiters = new Map<string, () => void>();
   private serverIceServers: RTCIceServer[] | null = null;
   private cloudPipeAvailable = false;
   private slowLaneRecycler = new SlowLaneRecycler();
@@ -517,6 +539,12 @@ export class WebRTCSession {
   private signalingReconnectAttempt = 0;
   private signalingReconnecting = false;
   private visibilityBound = false;
+  private preReconnectPausedBy: 'local' | 'remote' | null = null;
+  private activeBatchAbortReason: 'user-cancel' | 'peer-cancel' | 'error' | null = null;
+  private senderWorkerTerminated = false;
+  private receiverWorkerTerminated = false;
+  private lastAuxRetryMs = 0;
+  private lastErrorReason: string | null = null;
   private ecdhKeyPair: CryptoKeyPair | null = null;
   private ecdhPublicKeySent = false;
   private sasApprovedBySender = false;
@@ -533,6 +561,31 @@ export class WebRTCSession {
       !this.signaling?.isOpen
     ) {
       this.scheduleSignalingReconnect(this.sessionEpoch, 0);
+    }
+  };
+
+  private readonly onOffline = () => {
+    if (
+      this.batch &&
+      this.state.transferState !== 'idle' &&
+      this.state.transferState !== 'cancelled' &&
+      this.state.transferState !== 'completed' &&
+      this.state.transferState !== 'error'
+    ) {
+      this.triggerAutoResume(this.sessionEpoch);
+    }
+  };
+
+  private readonly onOnline = () => {
+    if (this.shouldKeepSignalingAlive() && !this.signaling?.isOpen) {
+      this.scheduleSignalingReconnect(this.sessionEpoch, 0);
+    } else if (
+      this.state.role === 'receiver' &&
+      this.state.transferState === 'reconnecting' &&
+      !this.signaling?.isOpen &&
+      this.state.roomId
+    ) {
+      void this.attemptReceiverRoomReconnect(this.sessionEpoch);
     }
   };
 
@@ -559,6 +612,8 @@ export class WebRTCSession {
       mode: 'wan',
       authMode: 'secret',
       phase: 'idle',
+      lastBatchOutcome: null,
+      ...deriveTransferFlags('idle'),
       roomId: null,
       sessionSecret: null,
       shareUrl: null,
@@ -680,6 +735,7 @@ export class WebRTCSession {
         // Ignore.
       }
       this.senderWorker = null;
+      this.senderWorkerTerminated = true;
     }
     if (this.receiverWorker) {
       try {
@@ -690,7 +746,32 @@ export class WebRTCSession {
         // Ignore.
       }
       this.receiverWorker = null;
+      this.receiverWorkerTerminated = true;
     }
+  }
+
+  private getWorkerStates(): {
+    senderWorkerState: WorkerLifecycleState;
+    receiverWorkerState: WorkerLifecycleState;
+  } {
+    return this.getWorkerStatesFor(this.state.transferState);
+  }
+
+  private isPrimaryTransportOpen(): boolean {
+    if (this.isLanTcpActive()) {
+      const lane0 = this.lanTcpLaneStates.get(0);
+      return lane0?.state === 'open';
+    }
+    const lane0 = this.lanes.get(0);
+    return (
+      lane0?.controlChannel?.readyState === 'open' &&
+      lane0.dataChannel?.readyState === 'open'
+    );
+  }
+
+  private abortActiveBatch(reason: 'user-cancel' | 'peer-cancel' | 'error'): void {
+    this.activeBatchAbortReason = reason;
+    this.activeBatchAbort?.abort();
   }
 
   getSnapshot(): SessionSnapshot {
@@ -989,10 +1070,15 @@ export class WebRTCSession {
     });
 
     try {
+      // Never trigger Cloud Pipe switch when not actively transferring.
+      if (this.state.transferState !== 'transferring' || this.state.phase !== 'connected') {
+        return;
+      }
       const epoch = this.sessionEpoch;
       // Pause WebRTC chunk pushing immediately so no more frames pile into deadlocked buffers.
+      // Use pause (not cancel) so we can cleanly resume WebRTC if Cloud Pipe fails to open.
       if (activeBatch && !this.isLanTcpActive()) {
-        this.postSender({ type: 'cancel' });
+        this.postSender({ type: 'pause' });
         this.pendingDispatchQueue = [];
         this.pendingDispatchHead = 0;
         this.pendingDispatchBytes = 0;
@@ -1038,29 +1124,69 @@ export class WebRTCSession {
       }
 
       const targetCloudPipeLanes = CLOUD_PIPE_DEFAULT_LANES;
+      const switchBatchId = activeBatch?.batchId ?? 'idle';
+      const switchReadyPromise = activeBatch
+        ? this.waitForStreamSwitchReady(switchBatchId, 4000)
+        : Promise.resolve(false);
       if (this.lanes.get(0)?.controlChannel?.readyState === 'open') {
         try {
           this.sendControl({
             type: 'stream-switch',
-            batchId: activeBatch?.batchId ?? 'idle',
+            batchId: switchBatchId,
             target: 'cloud-pipe',
             resumeFrom,
             laneCount: targetCloudPipeLanes,
             slabBytes: CLOUD_PIPE_SLAB_BYTES,
           });
         } catch {
-          // Ignore if control DC dropped.
+          this.resolveStreamSwitchReady(switchBatchId);
         }
+      } else {
+        this.resolveStreamSwitchReady(switchBatchId);
       }
 
-      const openLanes = await this.openStreamPipeTransport(
-        epoch,
-        'stream',
-        'cloud-pipe',
-        targetCloudPipeLanes,
-      );
+      const [openLanes] = await Promise.all([
+        this.openStreamPipeTransport(
+          epoch,
+          'stream',
+          'cloud-pipe',
+          targetCloudPipeLanes,
+        ),
+        switchReadyPromise,
+      ]);
+      if (epoch !== this.sessionEpoch) return;
+      if (openLanes === 0) {
+        if (
+          activeBatch &&
+          this.batch?.batchId === activeBatch.batchId &&
+          this.state.transferState === 'transferring' &&
+          !this.isLanTcpActive()
+        ) {
+          this.postSender({ type: 'resume' });
+          this.dispatchQueuedFrames();
+          this.maybePullFromWorker(true);
+        }
+        return;
+      }
+      if (
+        !activeBatch ||
+        !activeBatch.sourceFiles ||
+        this.batch?.batchId !== activeBatch.batchId ||
+        this.state.transferState !== 'transferring'
+      ) {
+        // Batch was cancelled or paused while upgrading — close the unused pipe cleanly.
+        if (this.lanWorkerReady && (this.state.transportEngine as string) === 'cloud-pipe') {
+          this.postSender({ type: 'lan-close' });
+          this.lanWorkerReady = false;
+          this.lanTcpLaneStates.clear();
+          this.patch({ transportEngine: 'webrtc' });
+        }
+        return;
+      }
       if (openLanes > 0 && activeBatch && activeBatch.sourceFiles && this.batch?.batchId === activeBatch.batchId) {
+        this.postSender({ type: 'cancel' });
         this.closeAuxiliaryLanes();
+        const alignedStartByFile = new Map<number, number>();
         const resumeFiles = activeBatch.sourceFiles
           .map((file, fileIndex) => {
             if (activeBatch.ackedFiles.has(fileIndex)) return null;
@@ -1069,22 +1195,33 @@ export class WebRTCSession {
             if (entry && entry.nextOffset >= meta.size && (!entry.missingRanges || entry.missingRanges.length === 0)) {
               return null;
             }
+            const rawStart = entry?.nextOffset ?? 0;
+            const alignedStart =
+              rawStart > 0
+                ? Math.floor(rawStart / CLOUD_PIPE_SLAB_BYTES) * CLOUD_PIPE_SLAB_BYTES
+                : 0;
+            alignedStartByFile.set(fileIndex, alignedStart);
             return {
               fileIndex,
               file,
               verifyIntegrity: activeBatch.verifyIntegrity,
               compressionEnabled: this.state.compressionEnabled,
-              startOffset: entry?.nextOffset ?? 0,
+              startOffset: alignedStart,
             };
           })
           .filter((x): x is NonNullable<typeof x> => x !== null);
-        this.postSender({ type: 'lan-enqueue-files', files: resumeFiles });
+        this.postSender({
+          type: 'lan-enqueue-files',
+          batchTag: activeBatch.lanBatchTag,
+          files: resumeFiles,
+        });
         for (const entry of resumeFrom) {
           if (!entry.missingRanges || entry.missingRanges.length === 0) continue;
           const meta = activeBatch.files[entry.fileIndex];
           if (!meta) continue;
+          const alignedStart = alignedStartByFile.get(entry.fileIndex) ?? entry.nextOffset;
           const earlierRanges = entry.missingRanges.filter(
-            ([start]) => start * meta.chunkSize < entry.nextOffset,
+            ([start]) => start * meta.chunkSize < alignedStart,
           );
           if (earlierRanges.length > 0) {
             this.postSender({
@@ -1101,6 +1238,39 @@ export class WebRTCSession {
       }
     } finally {
       this.cloudPipeSwitching = false;
+    }
+  }
+
+  private waitForStreamSwitchReady(batchId: string, timeoutMs: number): Promise<boolean> {
+    this.resolveStreamSwitchReady(batchId);
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (this.streamSwitchReadyWaiters.get(batchId) === done) {
+          this.streamSwitchReadyWaiters.delete(batchId);
+        }
+        resolve(false);
+      }, timeoutMs);
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (this.streamSwitchReadyWaiters.get(batchId) === done) {
+          this.streamSwitchReadyWaiters.delete(batchId);
+        }
+        resolve(true);
+      };
+      this.streamSwitchReadyWaiters.set(batchId, done);
+    });
+  }
+
+  private resolveStreamSwitchReady(batchId: string): void {
+    const done = this.streamSwitchReadyWaiters.get(batchId);
+    if (done) {
+      this.streamSwitchReadyWaiters.delete(batchId);
+      done();
     }
   }
 
@@ -1203,14 +1373,26 @@ export class WebRTCSession {
   }
 
   private bindVisibilityListener(): void {
-    if (this.visibilityBound || typeof document === 'undefined') return;
-    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    if (this.visibilityBound) return;
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('offline', this.onOffline);
+      window.addEventListener('online', this.onOnline);
+    }
     this.visibilityBound = true;
   }
 
   private unbindVisibilityListener(): void {
-    if (!this.visibilityBound || typeof document === 'undefined') return;
-    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    if (!this.visibilityBound) return;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('offline', this.onOffline);
+      window.removeEventListener('online', this.onOnline);
+    }
     this.visibilityBound = false;
   }
 
@@ -1272,7 +1454,44 @@ export class WebRTCSession {
     }
   }
 
+  private async attemptReceiverRoomReconnect(epoch: number): Promise<void> {
+    if (
+      epoch !== this.sessionEpoch ||
+      this.signalingReconnecting ||
+      this.manualSignalingClose ||
+      this.state.role !== 'receiver' ||
+      !this.state.roomId
+    ) {
+      return;
+    }
+    this.signalingReconnecting = true;
+    try {
+      const signaling = this.createSignalingClient(epoch);
+      await signaling.connect();
+      if (epoch !== this.sessionEpoch || this.manualSignalingClose) {
+        signaling.close();
+        return;
+      }
+      this.signalingReconnectAttempt = 0;
+      signaling.send({
+        type: 'join-room',
+        roomId: this.state.roomId,
+        authMode: this.state.authMode,
+      });
+    } catch {
+      // Receiver retry button remains active if still reconnecting.
+    } finally {
+      this.signalingReconnecting = false;
+    }
+  }
+
   private enqueueReceiverFrame(frame: ArrayBuffer): void {
+    if (!this.benchmark) {
+      if (!this.batch) return;
+      if (!stripAndCheckChunkFrameBatchTag(frame, this.batch.lanBatchTag ?? null)) {
+        return;
+      }
+    }
     this.pendingReceiverFrames.push(frame);
     if (this.pendingReceiverFrames.length >= RECEIVER_IPC_BATCH_SIZE) {
       this.flushReceiverFrames();
@@ -1296,13 +1515,12 @@ export class WebRTCSession {
   }
 
   private updateWakeLock(): void {
+    const ts = this.state.transferState;
     const active =
-      this.state.phase === 'waiting-for-peer' ||
-      this.state.phase === 'authenticating' ||
-      this.state.phase === 'connecting-webrtc' ||
-      this.state.phase === 'connected' ||
-      this.state.phase === 'reconnecting' ||
-      this.state.batchActive;
+      ts === 'pairing' ||
+      ts === 'connecting' ||
+      ts === 'ready' ||
+      this.state.isBatchInFlight;
     this.wakeLock.setActive(active);
   }
 
@@ -1514,7 +1732,7 @@ export class WebRTCSession {
 
   async sendFiles(
     input: Array<File | { file: File; kind?: TransferItemKind; textContent?: string }>,
-  ): Promise<void> {
+  ): Promise<BatchOutcome | void> {
     if (input.length === 0) return;
     const normalized = input.map((entry) =>
       entry instanceof File
@@ -1544,7 +1762,7 @@ export class WebRTCSession {
     ) {
       throw new Error('Wait until the encrypted peer connection is open.');
     }
-    if (this.state.batchActive) {
+    if (this.state.isBatchInFlight) {
       throw new Error('A file transfer batch is already in progress.');
     }
 
@@ -1567,11 +1785,16 @@ export class WebRTCSession {
     const maxLanesForBatch = isWebRtcWan ? WEBRTC_WAN_MAX_LANES : MAX_TURBO_LANES;
     const requestedLanes = Math.max(1, Math.min(maxLanesForBatch, this.state.turboLanes));
     const useParallel = shouldOpenParallelLanes(totalBytes, requestedLanes);
+    // Keep targetLanes >= active open lanes on Cloud Pipe / LAN TCP so UI never shows "4 / 1".
+    const openCount = this.countOpenDataLanes();
     const turboLanes = useParallel ? requestedLanes : 1;
+    const effectiveDisplayTargetLanes = lanTcp ? Math.max(turboLanes, openCount) : turboLanes;
     const orderedChannels = this.state.orderedChannels;
     const verifyIntegrity = this.state.verifyIntegrity;
 
     const batchId = randomId();
+    const lanBatchTag = this.nextLanBatchTag;
+    this.nextLanBatchTag = (this.nextLanBatchTag % 7) + 1;
     const manifest: FileManifestItem[] = normalized.map(({ file, kind }) => ({
       id: randomId(),
       name: sanitizeFilename(file.name),
@@ -1584,6 +1807,9 @@ export class WebRTCSession {
 
     const abortController = new AbortController();
     this.activeBatchAbort = abortController;
+    this.activeBatchAbortReason = null;
+    this.preReconnectPausedBy = null;
+    this.lastErrorReason = null;
     this.resetDispatchPipeline();
     this.resetLaneTransferCounters();
     this.laneErrors.clear();
@@ -1606,6 +1832,7 @@ export class WebRTCSession {
     const { hashBatchQueue, receivedBatchQueue } = this.createBatchQueues(batchId);
     const batch: ActiveBatchContext = {
       batchId,
+      lanBatchTag,
       files: manifest,
       sourceFiles: files,
       turboLanes,
@@ -1656,6 +1883,8 @@ export class WebRTCSession {
     }));
 
     this.patch({
+      transferState: 'offering',
+      lastBatchOutcome: null,
       batchActive: true,
       paused: false,
       pausedBy: null,
@@ -1666,9 +1895,9 @@ export class WebRTCSession {
         ...emptyTelemetry(turboLanes, orderedChannels, this.state.transportEngine),
         totalBytes,
         activeLanes: this.countOpenDataLanes(),
-        targetLanes: turboLanes,
+        targetLanes: effectiveDisplayTargetLanes,
         chunkSizeBytes: initialChunkSize,
-        lanes: this.buildLanesTelemetry(turboLanes),
+        lanes: this.buildLanesTelemetry(effectiveDisplayTargetLanes),
       },
       error: null,
       errorKind: null,
@@ -1687,6 +1916,7 @@ export class WebRTCSession {
         verifyIntegrity,
         preferredChunkSize,
         orderedChannels,
+        lanBatchTag,
         ...(localSctpMax !== undefined ? { sctpMaxMessageSize: localSctpMax } : {}),
       });
 
@@ -1701,20 +1931,28 @@ export class WebRTCSession {
 
       if (decision.type === 'decline') {
         this.patch({
+          transferState: 'ready',
+          lastBatchOutcome: 'declined',
           batchActive: false,
+          paused: false,
+          pausedBy: null,
           notice: 'Receiver declined the transfer.',
-          transfers: this.state.transfers.map((item) => ({ ...item, status: 'declined' })),
+          transfers: [],
         });
-        return;
+        return 'declined';
       }
 
       if (decision.type === 'cancel') {
         this.patch({
+          transferState: 'ready',
+          lastBatchOutcome: 'cancelled',
           batchActive: false,
+          paused: false,
+          pausedBy: null,
           notice: 'Transfer cancelled by receiver.',
-          transfers: this.state.transfers.map((item) => ({ ...item, status: 'cancelled' })),
+          transfers: [],
         });
-        return;
+        return 'cancelled';
       }
 
       // Negotiate safe framed chunk size honoring preferredChunkSize and both peer limits.
@@ -1733,7 +1971,9 @@ export class WebRTCSession {
       const effectiveOrderedChannels = isSequentialStream ? true : orderedChannels;
       const effectiveTurboLanes = isSequentialStream
         ? Math.max(1, Math.min(turboLanes, decision.maxLanes ?? (isFirefoxBrowser() ? 2 : 4)))
-        : turboLanes;
+        : lanTcp
+          ? Math.max(turboLanes, this.countOpenDataLanes())
+          : turboLanes;
 
       batch.sequentialStream = isSequentialStream;
       batch.orderedChannels = effectiveOrderedChannels;
@@ -1762,6 +2002,7 @@ export class WebRTCSession {
       this.lastPayloadActivityMs = nowStart;
 
       this.patch({
+        transferState: 'transferring',
         notice: null,
         telemetry: {
           ...this.state.telemetry,
@@ -1807,6 +2048,7 @@ export class WebRTCSession {
         // Direct worker-to-worker 512 KB AES-256-GCM TCP streaming (zero main-thread hops).
         this.postSender({
           type: 'lan-enqueue-files',
+          batchTag: lanBatchTag,
           files: files.map((file, fileIndex) => ({
             fileIndex,
             file,
@@ -1850,7 +2092,7 @@ export class WebRTCSession {
           ]);
         }
 
-        if (!this.state.paused && !abortController.signal.aborted) {
+        if (this.state.transferState === 'transferring' && !abortController.signal.aborted) {
           this.maybePullFromWorker(true);
         }
       }
@@ -1878,7 +2120,24 @@ export class WebRTCSession {
       this.stopStallWatchdog();
       batch.hashBatchQueue.flush();
       const flushed = batch.ledger.flush(this.state.transfers, performance.now(), UI_UPDATE_INTERVAL_MS, true);
-      this.sendControl({ type: 'transfer-complete', batchId });
+      const completeMsg: ControlMessage = { type: 'transfer-complete', batchId };
+      if (this.state.transportEngine === 'cloud-pipe') {
+        try {
+          this.sendControl(completeMsg);
+        } catch {
+          // Ignore if pipe socket already closed; dc0 fallback below delivers it.
+        }
+        const dc0 = this.lanes.get(0)?.controlChannel;
+        if (dc0?.readyState === 'open') {
+          try {
+            dc0.send(JSON.stringify(completeMsg));
+          } catch {
+            // Ignore; receiver safety timer also completes once all files verify.
+          }
+        }
+      } else {
+        this.sendControl(completeMsg);
+      }
       if (!lanTcp) {
         this.closeAuxiliaryLanes();
       }
@@ -1904,6 +2163,8 @@ export class WebRTCSession {
         transportEngine: this.state.transportEngine,
       };
       this.patch({
+        transferState: 'completed',
+        lastBatchOutcome: 'completed',
         batchActive: false,
         paused: false,
         pausedBy: null,
@@ -1935,31 +2196,64 @@ export class WebRTCSession {
           // Ignore.
         }
         this.senderWorker = null;
+        this.senderWorkerTerminated = true;
       }
+      return 'completed';
     } catch (err) {
       // If cancelTransfer() or disconnect() already tore down this batch, do not overwrite UI state.
       if (this.batch !== batch) {
-        return;
+        return this.activeBatchAbortReason === 'peer-cancel' ? 'cancelled' : this.state.lastBatchOutcome ?? undefined;
       }
-      const cancelled = abortController.signal.aborted;
-      const message = err instanceof Error ? err.message : 'Transfer failed.';
+      const abortReason = this.activeBatchAbortReason;
+      const isUserOrPeerCancel = abortReason === 'user-cancel' || abortReason === 'peer-cancel';
+      const fallbackError =
+        this.lastErrorReason ??
+        this.state.error ??
+        (err instanceof Error ? err.message : 'Transfer failed.');
+      const message = fallbackError;
       if (lanTcp) {
         this.postSender({ type: 'lan-cancel' });
       } else {
         this.postSender({ type: 'cancel' });
       }
       this.closeAuxiliaryLanes();
+      const stayConnected = this.isPrimaryTransportOpen();
+      if (isUserOrPeerCancel) {
+        this.patch({
+          transferState: stayConnected ? 'ready' : 'idle',
+          lastBatchOutcome: 'cancelled',
+          batchActive: false,
+          paused: false,
+          pausedBy: null,
+          error: null,
+          errorKind: null,
+          notice: abortReason === 'peer-cancel' ? 'Transfer cancelled by peer.' : 'Transfer cancelled.',
+          telemetry: {
+            ...this.state.telemetry,
+            speedBytesPerSec: 0,
+            speedMbps: 0,
+            activeLanes: this.countOpenDataLanes(),
+            lanes: this.buildLanesTelemetry(turboLanes),
+          },
+          transfers: this.state.transfers.filter((item) => item.status === 'completed'),
+        });
+        return 'cancelled';
+      }
+      this.lastErrorReason = message;
       this.patch({
+        transferState: 'error',
+        lastBatchOutcome: 'error',
         batchActive: false,
         paused: false,
         pausedBy: null,
-        error: cancelled ? null : message,
-        notice: cancelled ? 'Transfer cancelled.' : null,
+        error: message,
+        notice: null,
         telemetry: {
           ...this.state.telemetry,
           speedBytesPerSec: 0,
           speedMbps: 0,
           activeLanes: this.countOpenDataLanes(),
+          lastErrorReason: message,
           lanes: this.buildLanesTelemetry(turboLanes),
         },
         transfers: this.state.transfers.map((item) =>
@@ -1967,20 +2261,22 @@ export class WebRTCSession {
             ? item
             : {
                 ...item,
-                status: cancelled ? 'cancelled' : 'failed',
+                status: 'failed',
                 speedBytesPerSec: 0,
                 speedMbps: 0,
                 etaSec: null,
-                ...(cancelled ? {} : { error: message }),
+                error: message,
               },
         ),
       });
+      return 'error';
     } finally {
       batch.hashBatchQueue.clear();
       batch.receivedBatchQueue.clear();
       batch.ledger.clear();
       this.stopStallWatchdog();
       this.resetDispatchPipeline();
+      this.activeBatchAbortReason = null;
       if (this.activeBatchAbort === abortController) {
         this.activeBatchAbort = null;
       }
@@ -2346,6 +2642,10 @@ export class WebRTCSession {
 
     this.revokeDownloadUrlsAndDeleteOpfs();
     this.ensureReceiverWorker();
+    this.postReceiver({
+      type: 'set-lan-batch-tag',
+      batchTag: offer.lanBatchTag ?? null,
+    });
     this.laneErrors.clear();
     this.batchSpeedTracker.reset();
     this.peakSpeedTracker.reset();
@@ -2367,6 +2667,7 @@ export class WebRTCSession {
     const { hashBatchQueue, receivedBatchQueue } = this.createBatchQueues(offer.batchId);
     this.batch = {
       batchId: offer.batchId,
+      lanBatchTag: offer.lanBatchTag,
       files: negotiatedFiles,
       fsaHandles,
       turboLanes: effectiveMaxLanes,
@@ -2414,6 +2715,7 @@ export class WebRTCSession {
     }));
 
     this.patch({
+      transferState: 'offering',
       pendingOffer: null,
       batchActive: true,
       paused: false,
@@ -2451,10 +2753,17 @@ export class WebRTCSession {
         negotiatedChunkSize,
         ...(sequentialStream ? { sequentialStream: true, maxLanes: effectiveMaxLanes } : {}),
       });
+      this.patch({ transferState: 'transferring' });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to accept transfer.';
+      this.lastErrorReason = msg;
+      this.batch = null;
+      this.stopStallWatchdog();
       this.patch({
+        transferState: 'error',
+        lastBatchOutcome: 'error',
         batchActive: false,
-        error: err instanceof Error ? err.message : 'Unable to accept transfer.',
+        error: msg,
       });
     }
     } finally {
@@ -2466,6 +2775,8 @@ export class WebRTCSession {
     const offer = this.state.pendingOffer;
     if (!offer || this.state.role !== 'receiver') return;
     this.patch({
+      transferState: this.isPrimaryTransportOpen() ? 'ready' : 'idle',
+      lastBatchOutcome: 'declined',
       pendingOffer: null,
       notice: 'Declined incoming file transfer.',
     });
@@ -2477,55 +2788,228 @@ export class WebRTCSession {
   }
 
   pauseTransfer(): void {
-    if (!this.state.batchActive || this.state.paused || !this.batch) return;
+    if (!this.batch || this.state.transferState !== 'transferring') return;
+    const activeBatch = this.batch;
     this.setPausedState('local');
-    if (this.isLanTcpActive() && this.state.role === 'sender') {
-      this.postSender({ type: 'lan-pause' });
-      this.stopLanDrainTick();
+    if (this.state.role === 'sender') {
+      if (this.isLanTcpActive()) {
+        this.postSender({ type: 'lan-pause' });
+        this.stopLanDrainTick();
+      } else {
+        this.postSender({ type: 'pause' });
+      }
     }
     try {
-      this.sendControl({ type: 'pause', batchId: this.batch.batchId, reason: 'Paused by user' });
+      this.sendControl({ type: 'pause', batchId: activeBatch.batchId, reason: 'Paused by user' });
     } catch {
       // Ignore if temporarily disconnected.
     }
   }
 
   async resumeTransfer(): Promise<void> {
-    if (!this.state.batchActive || !this.state.paused || !this.batch) return;
+    if (!this.batch || this.state.transferState !== 'paused') return;
     const activeBatch = this.batch;
+    const epoch = this.sessionEpoch;
+    if (!this.isPrimaryTransportOpen()) {
+      this.preReconnectPausedBy = null;
+      this.triggerAutoResume(epoch);
+      return;
+    }
     try {
+      this.preReconnectPausedBy = null;
+      this.clearPausedState();
+      this.lastPayloadActivityMs = performance.now();
+      this.batchSpeedTracker.reset();
+      this.batchSpeedTracker.record(
+        this.state.role === 'sender'
+          ? activeBatch.drainedBytes
+          : this.computeTotalTransferred(activeBatch),
+        this.lastPayloadActivityMs,
+      );
+      this.sendControl({ type: 'resume', batchId: activeBatch.batchId });
       if (this.state.role === 'receiver') {
-        this.clearPausedState();
-        this.sendControl({ type: 'resume', batchId: activeBatch.batchId });
         await this.sendResumeForUnfinishedFiles(activeBatch);
+      } else if (this.isLanTcpActive()) {
+        this.postSender({ type: 'lan-resume' });
       } else {
-        this.clearPausedState();
-        this.sendControl({ type: 'resume', batchId: activeBatch.batchId });
-        if (this.isLanTcpActive()) {
-          this.postSender({ type: 'lan-resume' });
-        } else {
-          this.dispatchQueuedFrames();
-          this.maybePullFromWorker(true);
-        }
+        this.postSender({ type: 'resume' });
+        this.dispatchQueuedFrames();
+        this.maybePullFromWorker(true);
       }
     } catch (err) {
-      this.patch({
-        error: err instanceof Error ? err.message : 'Unable to resume transfer.',
-      });
+      this.lastErrorReason = err instanceof Error ? err.message : 'Unable to resume transfer.';
+      this.triggerAutoResume(epoch);
     }
   }
 
   cancelTransfer(): void {
-    const batchId = this.batch?.batchId;
+    const batchId = this.batch?.batchId ?? this.state.pendingOffer?.batchId;
     if (batchId) {
-      try {
-        this.sendControl({ type: 'cancel', batchId, reason: 'Cancelled by user' });
-      } catch {
-        // Channel may already be closed.
+      const cancelMsg: ControlMessage = { type: 'cancel', batchId, reason: 'Cancelled by user' };
+      const dc0 = this.lanes.get(0)?.controlChannel;
+      if (this.state.transportEngine === 'cloud-pipe' && dc0?.readyState === 'open') {
+        try {
+          dc0.send(JSON.stringify(cancelMsg));
+        } catch {
+          try {
+            this.sendControl(cancelMsg);
+          } catch {
+            // Channel may already be closed.
+          }
+        }
+      } else {
+        try {
+          this.sendControl(cancelMsg);
+        } catch {
+          // Channel may already be closed.
+        }
       }
     }
 
+    const stayConnected =
+      this.isPrimaryTransportOpen() &&
+      this.state.role !== null &&
+      this.state.transferState !== 'idle';
+
+    if (stayConnected) {
+      this.instantCancelBatchInSession('Transfer cancelled.', 'cancelled');
+      return;
+    }
+
     this.instantAbortAndReset('Transfer cancelled.');
+  }
+
+  private instantCancelBatchInSession(
+    notice: string,
+    outcome: 'cancelled' | 'declined' = 'cancelled',
+  ): void {
+    const opfsSessionId = this.opfsSessionId;
+    const abortCtrl = this.activeBatchAbort;
+    this.activeBatchAbort = null;
+    this.activeBatchAbortReason = 'user-cancel';
+    if (this.batch) {
+      this.batch.hashBatchQueue.clear();
+      this.batch.receivedBatchQueue.clear();
+      this.batch.ledger.clear();
+      this.batch = null;
+    }
+    this.benchmark?.abortController.abort();
+    this.benchmark = null;
+    this.stopStallWatchdog();
+    this.stopBenchmarkQueryTimer();
+    this.stopLanDrainTick();
+    this.clearReconnectTimers();
+    this.preReconnectPausedBy = null;
+    this.reconnectAttempt = 0;
+    this.pendingReceiverFrames.length = 0;
+    this.receiverBatchScheduled = false;
+    this.resetDispatchPipeline();
+    this.lanLastObservedTxBytes = 0;
+    this.lanLastObservedRxBytes = 0;
+    this.lastFinalizingStartMs = null;
+    this.slowLaneRecycler.reset();
+    this.sctpDeadlockBreaker.reset();
+    this.batchSpeedTracker.reset();
+    this.peakSpeedTracker.reset();
+    this.fileSpeedTrackers.clear();
+
+    abortCtrl?.abort();
+
+    const wasCloudPipe = this.state.transportEngine === 'cloud-pipe';
+    const webrtcLane0 = this.lanes.get(0);
+    const hasOpenWebRtcLane0 =
+      webrtcLane0?.controlChannel?.readyState === 'open' &&
+      webrtcLane0?.dataChannel?.readyState === 'open';
+    const canRevertToWebRtc = wasCloudPipe && hasOpenWebRtcLane0;
+    if (canRevertToWebRtc) {
+      // Tear down Port-443 Cloud Pipe relay sockets completely on cancel when WebRTC lane 0
+      // is healthy so zero stale TCP slabs can contaminate a subsequent transfer.
+      if (this.state.role === 'sender') {
+        this.postSender({ type: 'lan-cancel' });
+        this.postSender({ type: 'lan-close' });
+      } else {
+        this.postReceiver({ type: 'abort-all' });
+        this.postReceiver({ type: 'lan-close' });
+      }
+      this.lanWorkerReady = false;
+      this.lanTcpLaneStates.clear();
+      this.closeAuxiliaryLanes();
+    } else if (this.state.role === 'sender' && this.lanTcpLaneStates.size > 0 && this.isLanTcpActive()) {
+      // Keep active LAN TCP / Cloud Pipe sockets open when WebRTC lane 0 is unavailable;
+      // lanBatchEpoch + 3-bit batchTag isolation drops any stale in-flight slabs.
+      this.postSender({ type: 'lan-cancel' });
+    } else if (this.isLanTcpActive()) {
+      this.postReceiver({ type: 'abort-all' });
+    } else {
+      this.hardTerminateWorkers();
+      this.closeAuxiliaryLanes();
+    }
+
+    for (const done of this.streamSwitchReadyWaiters.values()) done();
+    this.streamSwitchReadyWaiters.clear();
+
+    this.abortAllSwStreams('Transfer cancelled.');
+    this.openedSwFiles.clear();
+    this.failedSwFiles.clear();
+    for (const timer of this.opfsDeleteTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.opfsDeleteTimers.clear();
+
+    const retainedTransfers: TransferItem[] = [];
+    for (const item of this.state.transfers) {
+      if (item.status === 'completed') {
+        retainedTransfers.push(item);
+      } else {
+        if (item.downloadUrl) URL.revokeObjectURL(item.downloadUrl);
+        if (item.previewUrl && item.previewUrl !== item.downloadUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+    }
+
+    const activeTargetLanes = this.state.turboLanes;
+    const isPipe = this.isLanTcpActive();
+    if (isPipe) {
+      this.resetLaneTransferCounters();
+    }
+    const nextEngine = canRevertToWebRtc ? 'webrtc' : this.state.transportEngine;
+    this.patch({
+      transferState: 'ready',
+      lastBatchOutcome: outcome,
+      phase: 'connected',
+      transportEngine: nextEngine,
+      batchActive: false,
+      paused: false,
+      pausedBy: null,
+      reconnectAttempt: 0,
+      reconnectCountdownSec: null,
+      pendingOffer: null,
+      transfers: retainedTransfers,
+      lastCompletedSummary: null,
+      error: null,
+      errorKind: null,
+      notice,
+      telemetry: {
+        ...emptyTelemetry(
+          activeTargetLanes,
+          this.state.orderedChannels,
+          nextEngine,
+        ),
+        activeLanes: this.countOpenDataLanes(),
+        targetLanes: Math.max(activeTargetLanes, this.countOpenDataLanes()),
+        chunkSizeBytes: this.state.telemetry.chunkSizeBytes,
+        iceConnectionState: this.state.telemetry.iceConnectionState,
+        connectionState: this.state.telemetry.connectionState,
+        candidatePairSummary: this.state.telemetry.candidatePairSummary,
+        ...this.getWorkerStates(),
+        lanes: this.buildLanesTelemetry(Math.max(activeTargetLanes, this.countOpenDataLanes())),
+      },
+    });
+
+    if (!this.isLanTcpActive()) {
+      void deleteOpfsSessionFiles(opfsSessionId).catch(() => {});
+    }
   }
 
   private instantAbortAndReset(notice: string): void {
@@ -2602,6 +3086,8 @@ export class WebRTCSession {
       mode: this.state.mode,
       authMode: 'secret',
       phase: 'idle',
+      lastBatchOutcome: null,
+      ...deriveTransferFlags('idle'),
       roomId: null,
       sessionSecret: null,
       shareUrl: null,
@@ -2775,16 +3261,53 @@ export class WebRTCSession {
   }
 
   retryReconnect(): void {
-    if (this.state.phase !== 'reconnecting') return;
+    if (this.state.transferState !== 'reconnecting' && this.state.phase !== 'reconnecting') {
+      return;
+    }
     this.clearReconnectTimers();
     const epoch = this.sessionEpoch;
     this.patch({
+      transferState: 'reconnecting',
       reconnectCountdownSec: null,
       notice: 'Trying to restore connection now...',
     });
+
+    if (!this.signaling?.isOpen) {
+      if (this.state.role === 'sender') {
+        this.scheduleSignalingReconnect(epoch, 0);
+      } else if (this.state.role === 'receiver' && this.state.roomId) {
+        void this.attemptReceiverRoomReconnect(epoch);
+      }
+    }
+
+    if (this.isPrimaryTransportOpen() && this.batch) {
+      if (this.state.role === 'sender') {
+        this.restoreConnectionAfterReconnect(epoch);
+      } else {
+        this.patch({
+          transferState: this.preReconnectPausedBy ? 'paused' : 'transferring',
+          paused: Boolean(this.preReconnectPausedBy),
+          pausedBy: this.preReconnectPausedBy,
+          notice: 'Connection restored. Syncing progress...',
+        });
+        this.preReconnectPausedBy = null;
+        void this.sendResumeForUnfinishedFiles(this.batch);
+      }
+      return;
+    }
+
     if (this.state.role === 'sender' && this.signaling?.isOpen) {
+      if (!this.lanes.has(0)) {
+        this.createLanePeer(0, epoch, true);
+      }
       void this.createAndSendOffer(0, epoch, true).catch(() => {
         this.triggerAutoResume(epoch);
+      });
+    } else if (this.state.role === 'receiver' && this.signaling?.isOpen && this.state.roomId) {
+      this.signaling.send({
+        type: 'join-room',
+        roomId: this.state.roomId,
+        authMode: this.state.authMode,
       });
     }
   }
@@ -2835,12 +3358,15 @@ export class WebRTCSession {
         this.handleSenderWorkerEvent(event.data);
       };
       worker.onerror = (event) => {
+        const msg = event.message || 'Sender worker crashed unexpectedly.';
+        this.lastErrorReason = msg;
         this.patch({
-          error: event.message || 'Sender worker crashed unexpectedly.',
+          error: msg,
         });
-        this.activeBatchAbort?.abort();
+        this.abortActiveBatch('error');
       };
       this.senderWorker = worker;
+      this.senderWorkerTerminated = false;
       const profile = this.getEffectiveProfile();
       this.postSender({
         type: 'configure',
@@ -2863,11 +3389,14 @@ export class WebRTCSession {
         this.handleReceiverWorkerEvent(event.data);
       };
       worker.onerror = (event) => {
+        const msg = event.message || 'Receiver worker crashed unexpectedly.';
+        this.lastErrorReason = msg;
         this.patch({
-          error: event.message || 'Receiver worker crashed unexpectedly.',
+          error: msg,
         });
       };
       this.receiverWorker = worker;
+      this.receiverWorkerTerminated = false;
       const profile = this.getEffectiveProfile();
       this.postReceiver({
         type: 'configure',
@@ -3017,6 +3546,7 @@ export class WebRTCSession {
           }
           this.syncSenderLedgerWithDrainedBytes(activeBatch, activeBatch.drainedBytes, now);
           this.emitSenderTelemetry(activeBatch, activeBatch.drainedBytes, now, false);
+          this.maybeEnterSenderVerifying(activeBatch, event.totalBufferedBytes);
         }
         return;
       }
@@ -3121,17 +3651,6 @@ export class WebRTCSession {
 
       case 'file-sent': {
         activeBatch.sentFiles.add(event.fileIndex);
-        const meta = activeBatch.files[event.fileIndex];
-        if (meta && !activeBatch.ackedFiles.has(event.fileIndex)) {
-          activeBatch.ledger.setBytes(event.fileIndex, meta.size);
-          activeBatch.ledger.markDirty(event.fileIndex, {
-            status: 'verifying',
-            bytesTransferred: meta.size,
-            speedBytesPerSec: 0,
-            speedMbps: 0,
-            etaSec: 0,
-          });
-        }
         if (
           activeBatch.sentFiles.size >= activeBatch.files.length &&
           this.pendingRequeueKeys.size === 0
@@ -3140,6 +3659,7 @@ export class WebRTCSession {
           this.workerPullInFlightBytes = 0;
           this.workerPullInFlightChunks = 0;
           activeBatch.hashBatchQueue.flush();
+          this.maybeEnterSenderVerifying(activeBatch);
         }
         return;
       }
@@ -3173,8 +3693,9 @@ export class WebRTCSession {
       }
 
       case 'error':
+        this.lastErrorReason = event.message;
         this.patch({ error: event.message });
-        this.activeBatchAbort?.abort();
+        this.abortActiveBatch('error');
     }
   }
 
@@ -3624,6 +4145,17 @@ export class WebRTCSession {
       });
       if (activeBatch.finalizedFiles.size >= activeBatch.files.length) {
         activeBatch.receivedBatchQueue.flush();
+        const doneBatchId = activeBatch.batchId;
+        window.setTimeout(() => {
+          if (this.batch && this.batch.batchId === doneBatchId) {
+            this.completeReceiverBatch(this.batch);
+          }
+        }, 1500);
+      } else if (
+        this.state.transferState === 'transferring' &&
+        activeBatch.receiverCompletions.size >= activeBatch.files.length
+      ) {
+        this.patch({ transferState: 'verifying' });
       }
     } else {
       activeBatch.receivedBatchQueue.flush();
@@ -3643,10 +4175,14 @@ export class WebRTCSession {
       this.stopStallWatchdog();
       this.postReceiver({ type: 'abort-all' });
       const flushed = activeBatch.ledger.flush(this.state.transfers, performance.now(), UI_UPDATE_INTERVAL_MS, true);
+      const errMsg = `Integrity check failed for ${meta.name}. The file was discarded.`;
+      this.lastErrorReason = errMsg;
       this.patch({
+        transferState: 'error',
+        lastBatchOutcome: 'error',
         batchActive: false,
         transfers: flushed.items,
-        error: `Integrity check failed for ${meta.name}. The file was discarded.`,
+        error: errMsg,
       });
       this.batch = null;
     }
@@ -3896,8 +4432,7 @@ export class WebRTCSession {
     if (
       !activeBatch ||
       this.state.role !== 'sender' ||
-      this.state.paused ||
-      this.state.phase !== 'connected'
+      this.state.transferState !== 'transferring'
     ) {
       return;
     }
@@ -3994,6 +4529,7 @@ export class WebRTCSession {
         nextDrained = Math.max(nextDrained, Math.min(totalEnqueued, sumStatsDrained));
       }
       activeBatch.drainedBytes = Math.min(activeBatch.totalBytes, nextDrained);
+      this.maybeEnterSenderVerifying(activeBatch, totalBuffered);
       return { totalDrained: activeBatch.drainedBytes, totalBuffered };
     }
 
@@ -4037,8 +4573,7 @@ export class WebRTCSession {
     if (
       !activeBatch ||
       this.state.role !== 'sender' ||
-      this.state.paused ||
-      this.state.phase !== 'connected'
+      this.state.transferState !== 'transferring'
     ) {
       return;
     }
@@ -4114,8 +4649,15 @@ export class WebRTCSession {
         if (idx >= 0) eligibleIds.splice(idx, 1);
         continue;
       }
+      if ((bufferedAmounts.get(chosenLaneId) ?? 0) >= thresholds.highWater) {
+        const idx = eligibleIds.indexOf(chosenLaneId);
+        if (idx >= 0) eligibleIds.splice(idx, 1);
+        this.ensureDrainWatcher(lane);
+        continue;
+      }
 
       try {
+        stampChunkFrameBatchTag(head.frame, activeBatch.lanBatchTag ?? 0);
         dc.send(head.frame);
       } catch (err) {
         const actualBuffered = dc.bufferedAmount;
@@ -4132,7 +4674,16 @@ export class WebRTCSession {
           bufferedAmount: actualBuffered,
           error: lane.error,
         });
-        break;
+        const idx = eligibleIds.indexOf(chosenLaneId);
+        if (idx >= 0) eligibleIds.splice(idx, 1);
+        if (chosenLaneId > 0) {
+          this.handleAuxiliaryLaneLost(chosenLaneId, lane.error);
+          continue;
+        }
+        if (eligibleIds.length === 0) {
+          break;
+        }
+        continue;
       }
 
       const nextBuffered = dc.bufferedAmount;
@@ -4155,6 +4706,7 @@ export class WebRTCSession {
 
     // Keep the worker prefetch window filled continuously even while lanes drain.
     this.maybePullFromWorker();
+    this.maybeEnterSenderVerifying(activeBatch);
   }
 
   private pumpBenchmark(): void {
@@ -4417,6 +4969,65 @@ export class WebRTCSession {
     });
   }
 
+  private getTotalOpenLaneBufferedBytes(): number {
+    let total = 0;
+    if (this.isLanTcpActive()) {
+      for (const st of this.lanTcpLaneStates.values()) {
+        if (st.state === 'open') total += st.bufferedAmount;
+      }
+      return total;
+    }
+    for (const lane of this.lanes.values()) {
+      if (lane.dataChannel?.readyState === 'open') {
+        total += lane.dataChannel.bufferedAmount;
+      }
+    }
+    return total;
+  }
+
+  private maybeEnterSenderVerifying(
+    activeBatch: ActiveBatchContext,
+    knownBufferedBytes?: number,
+  ): void {
+    if (
+      this.state.role !== 'sender' ||
+      this.state.transferState !== 'transferring' ||
+      !this.workerAllFilesSent ||
+      this.pendingRequeueKeys.size > 0
+    ) {
+      return;
+    }
+    if (!this.isLanTcpActive() && this.pendingDispatchCount() > 0) {
+      return;
+    }
+    const totalBuffered = knownBufferedBytes ?? this.getTotalOpenLaneBufferedBytes();
+    if (totalBuffered > 0 || activeBatch.drainedBytes < activeBatch.totalBytes) {
+      return;
+    }
+    for (let i = 0; i < activeBatch.files.length; i += 1) {
+      const meta = activeBatch.files[i];
+      if (!meta || activeBatch.ackedFiles.has(i)) continue;
+      activeBatch.ledger.setBytes(i, meta.size);
+      activeBatch.ledger.markDirty(i, {
+        status: 'verifying',
+        bytesTransferred: meta.size,
+        speedBytesPerSec: 0,
+        speedMbps: 0,
+        etaSec: 0,
+      });
+    }
+    const flushed = activeBatch.ledger.flush(
+      this.state.transfers,
+      performance.now(),
+      UI_UPDATE_INTERVAL_MS,
+      true,
+    );
+    this.patch({
+      transferState: 'verifying',
+      transfers: flushed.items,
+    });
+  }
+
   private computeTotalTransferred(activeBatch: ActiveBatchContext): number {
     return Math.min(activeBatch.totalBytes, activeBatch.ledger.totalBytesTransferred);
   }
@@ -4529,6 +5140,15 @@ export class WebRTCSession {
           code: event.code,
           reason: event.reason,
         });
+        if (
+          this.batch &&
+          (this.state.transferState === 'transferring' ||
+            this.state.transferState === 'offering' ||
+            this.state.transferState === 'verifying' ||
+            !this.isPrimaryTransportOpen())
+        ) {
+          this.triggerAutoResume(epoch);
+        }
         this.scheduleSignalingReconnect(epoch);
         return;
       }
@@ -4537,6 +5157,15 @@ export class WebRTCSession {
           code: event.code,
           reason: event.reason,
         });
+        if (
+          this.state.role === 'receiver' &&
+          this.batch &&
+          event.code !== 4001 &&
+          event.code !== 4003 &&
+          (this.state.transferState === 'transferring' || !this.isPrimaryTransportOpen())
+        ) {
+          this.triggerAutoResume(epoch);
+        }
         return;
       }
       if (this.state.phase === 'error' || this.state.phase === 'disconnected') return;
@@ -4679,7 +5308,9 @@ export class WebRTCSession {
           expiresAt: msg.expiresAt,
           senderAway: false,
           notice: msg.peerConnected
-            ? this.state.notice
+            ? this.state.transferState === 'reconnecting'
+              ? 'Signaling restored — reconnecting peer...'
+              : this.state.notice
             : 'Room restored. Waiting for receiver…',
         });
         if (
@@ -4689,6 +5320,27 @@ export class WebRTCSession {
           !this.auth.remoteMacVerified
         ) {
           void this.beginEcdhAuth(epoch);
+          return;
+        }
+        if (msg.peerConnected && this.batch) {
+          if (this.state.transferState === 'reconnecting') {
+            if (this.isPrimaryTransportOpen()) {
+              this.restoreConnectionAfterReconnect(epoch);
+            } else {
+              if (!this.lanes.has(0)) {
+                this.createLanePeer(0, epoch, true);
+              }
+              void this.createAndSendOffer(0, epoch, true).catch(() => {
+                this.triggerAutoResume(epoch);
+              });
+            }
+          } else if (
+            this.state.transferState === 'transferring' &&
+            this.batch.turboLanes > 1 &&
+            this.countOpenDataLanes() < this.batch.turboLanes
+          ) {
+            void this.openAuxiliaryTurboLanes(this.batch.turboLanes, epoch);
+          }
         }
         return;
       }
@@ -4707,7 +5359,9 @@ export class WebRTCSession {
             notice: senderOnline ? null : 'Waiting for sender to return…',
           });
           if (senderOnline) {
-            if (authMode === 'ecdh') {
+            if (this.batch && this.state.transferState === 'reconnecting') {
+              this.beginMutualAuth();
+            } else if (authMode === 'ecdh') {
               void this.beginEcdhAuth(epoch);
             } else {
               this.beginMutualAuth();
@@ -4811,9 +5465,18 @@ export class WebRTCSession {
           }
           return;
         }
-        if (this.isLanTcpActive()) {
-          return;
+    if (this.isLanTcpActive()) {
+      if (
+        this.state.role === 'sender' &&
+        (this.state.transferState === 'transferring' || this.state.transferState === 'verifying')
+      ) {
+        const lane0 = this.lanTcpLaneStates.get(0);
+        if (lane0?.state !== 'open') {
+          this.triggerAutoResume(epoch);
         }
+      }
+      return;
+    }
         this.enqueueLaneSignal(msg.lane ?? 0, msg.signal, epoch);
         return;
       }
@@ -4834,7 +5497,28 @@ export class WebRTCSession {
       }
 
       case 'peer-left': {
-        this.activeBatchAbort?.abort();
+        // If WebRTC DataChannels are actively carrying a batch, don't kill a live direct P2P transfer
+        // just because the signaling WS flickered (e.g. proxy ECONNRESET or mobile network blip).
+        // The peer will still trigger real disconnect/reconnect if DataChannels actually drop.
+        if (
+          this.batch &&
+          !this.isLanTcpActive() &&
+          this.isPrimaryTransportOpen() &&
+          (this.state.transferState === 'transferring' ||
+            this.state.transferState === 'paused' ||
+            this.state.transferState === 'verifying' ||
+            this.state.transferState === 'offering')
+        ) {
+          console.warn('[Starlink][Signaling] Ignored peer-left while direct WebRTC DataChannels remain open.');
+          this.patch({
+            notice:
+              this.state.transferState === 'paused'
+                ? this.state.notice
+                : 'Signaling temporarily lost — direct P2P transfer continues.',
+          });
+          return;
+        }
+        this.abortActiveBatch('peer-cancel');
         this.benchmark?.abortController.abort();
         this.benchmark = null;
         this.clearReconnectTimers();
@@ -4846,11 +5530,12 @@ export class WebRTCSession {
         this.resetDispatchPipeline();
         this.resetAllLanes();
         this.earlySignals.length = 0;
-    this.auth = emptyAuthState();
+        this.auth = emptyAuthState();
 
         if (this.state.role === 'sender') {
           this.resetEcdhState();
           this.patch({
+            transferState: 'pairing',
             phase: 'waiting-for-peer',
             authMode: 'secret',
             pendingApproval: null,
@@ -4859,6 +5544,7 @@ export class WebRTCSession {
             paused: false,
             pausedBy: null,
             pendingOffer: null,
+            transfers: this.state.transfers.filter((item) => item.status === 'completed'),
             benchmark: emptyBenchmark(),
             security: emptySecurity(),
             notice: 'Receiver disconnected. Share link remains active until expiry.',
@@ -4866,6 +5552,7 @@ export class WebRTCSession {
         } else {
           this.manualSignalingClose = true;
           this.patch({
+            transferState: 'idle',
             phase: 'disconnected',
             pendingApproval: null,
             localSasCode: null,
@@ -4874,6 +5561,7 @@ export class WebRTCSession {
             paused: false,
             pausedBy: null,
             pendingOffer: null,
+            transfers: this.state.transfers.filter((item) => item.status === 'completed'),
             benchmark: emptyBenchmark(),
             security: emptySecurity(),
             notice: 'Sender disconnected.',
@@ -4884,7 +5572,7 @@ export class WebRTCSession {
       }
 
       case 'error': {
-        this.activeBatchAbort?.abort();
+        this.abortActiveBatch('error');
         this.benchmark?.abortController.abort();
         this.benchmark = null;
         this.clearReconnectTimers();
@@ -5700,7 +6388,9 @@ export class WebRTCSession {
       if (
         laneId > 0 &&
         (this.state.role !== 'receiver' ||
-          (this.state.phase !== 'connected' && this.state.phase !== 'reconnecting'))
+          (this.state.phase !== 'connecting-webrtc' &&
+            this.state.phase !== 'connected' &&
+            this.state.phase !== 'reconnecting'))
       ) {
         console.warn('[Starlink][Lane] Ignored auxiliary lane signal outside active receiver session:', {
           laneId,
@@ -5813,33 +6503,193 @@ export class WebRTCSession {
     }
   }
 
+  private restoreConnectionAfterReconnect(epoch: number): void {
+    this.clearReconnectTimers();
+    this.reconnectAttempt = 0;
+    const activeBatch = this.batch;
+    const restorePaused = this.preReconnectPausedBy;
+    this.preReconnectPausedBy = null;
+
+    if (!activeBatch) {
+      this.patch({
+        transferState: 'ready',
+        phase: 'connected',
+        paused: false,
+        pausedBy: null,
+        reconnectAttempt: 0,
+        reconnectCountdownSec: null,
+        notice: 'Connection restored.',
+      });
+      return;
+    }
+
+    if (restorePaused) {
+      this.patch({
+        transferState: 'paused',
+        phase: 'connected',
+        paused: true,
+        pausedBy: restorePaused,
+        reconnectAttempt: 0,
+        reconnectCountdownSec: null,
+        notice: restorePaused === 'remote' ? 'Transfer paused by peer.' : 'Transfer paused.',
+      });
+      return;
+    }
+
+    this.lastPayloadActivityMs = performance.now();
+    this.patch({
+      transferState: 'transferring',
+      phase: 'connected',
+      paused: false,
+      pausedBy: null,
+      reconnectAttempt: 0,
+      reconnectCountdownSec: null,
+      notice: 'Connection restored. Resuming transfer...',
+    });
+
+    if (this.state.role === 'receiver') {
+      void this.sendResumeForUnfinishedFiles(activeBatch);
+      return;
+    }
+
+    // Sender: re-sync missing ranges from receiver BitSet before pumping fresh chunks,
+    // and reopen auxiliary lanes to recover full multi-lane throughput.
+    if (this.isLanTcpActive()) {
+      this.postSender({ type: 'lan-resume' });
+    } else {
+      this.postSender({ type: 'resume' });
+      this.dispatchQueuedFrames();
+      this.maybePullFromWorker(true);
+      if (activeBatch.turboLanes > 1 && this.signaling?.isOpen) {
+        void this.openAuxiliaryTurboLanes(activeBatch.turboLanes, epoch);
+      }
+    }
+    for (let i = 0; i < activeBatch.files.length; i += 1) {
+      if (activeBatch.ackedFiles.has(i)) continue;
+      try {
+        this.sendControl({
+          type: 'sync-request',
+          batchId: activeBatch.batchId,
+          fileIndex: i,
+        });
+      } catch {
+        break;
+      }
+    }
+  }
+
+  private completeReceiverBatch(completedBatch: ActiveBatchContext): void {
+    completedBatch.receivedBatchQueue.flush();
+    const flushed = completedBatch.ledger.flush(
+      this.state.transfers,
+      performance.now(),
+      UI_UPDATE_INTERVAL_MS,
+      true,
+    );
+    const finalTransfers = flushed.items;
+    const allDirect = finalTransfers.every((t) => t.savedDirectly);
+    const allVerified = finalTransfers.every((t) => t.sha256Verified === true);
+    const transportVerifiedOnly =
+      !allVerified &&
+      finalTransfers.every((t) => t.sha256Verified === true || t.hashScheme === 'transport-only');
+    const elapsedSec = Math.max((performance.now() - completedBatch.startedAtMs) / 1000, 0.01);
+    const avgSpeedBytesPerSec = completedBatch.totalBytes / elapsedSec;
+    const peakSnap = this.peakSpeedTracker.getSnapshot();
+    const summary: BatchSummary = {
+      totalFiles: completedBatch.files.length,
+      totalBytes: completedBatch.totalBytes,
+      elapsedSec,
+      avgSpeedBytesPerSec,
+      avgSpeedMbps: (avgSpeedBytesPerSec * 8) / 1_000_000,
+      allVerified: allVerified || transportVerifiedOnly,
+      ...(transportVerifiedOnly ? { transportVerifiedOnly: true } : {}),
+      savedDirectly: allDirect,
+      routeKind: this.state.security.routeKind,
+      transportEngine: this.state.transportEngine,
+    };
+    completedBatch.hashBatchQueue.clear();
+    completedBatch.receivedBatchQueue.clear();
+    completedBatch.ledger.clear();
+    this.batch = null;
+    this.stopStallWatchdog();
+    this.clearReconnectTimers();
+    this.reconnectAttempt = 0;
+    if (!this.isLanTcpActive()) {
+      this.closeAuxiliaryLanes();
+    }
+    this.patch({
+      transferState: 'completed',
+      lastBatchOutcome: 'completed',
+      batchActive: false,
+      paused: false,
+      pausedBy: null,
+      reconnectAttempt: 0,
+      reconnectCountdownSec: null,
+      lastCompletedSummary: summary,
+      transfers: finalTransfers,
+      telemetry: {
+        ...this.state.telemetry,
+        speedBytesPerSec: 0,
+        speedMbps: 0,
+        peakSpeedBytesPerSec: Math.max(peakSnap.bytesPerSec, avgSpeedBytesPerSec),
+        peakSpeedMbps: Math.max(peakSnap.mbps, summary.avgSpeedMbps),
+        avgSpeedBytesPerSec,
+        avgSpeedMbps: summary.avgSpeedMbps,
+        bytesTransferred: completedBatch.totalBytes,
+        drainedBytes: completedBatch.totalBytes,
+        totalBytes: completedBatch.totalBytes,
+        etaSec: 0,
+        activeLanes: this.countOpenDataLanes(),
+        lanes: this.buildLanesTelemetry(completedBatch.turboLanes),
+      },
+      notice: null,
+    });
+  }
+
   private handlePrimaryIceStateChange(
     iceState: RTCIceConnectionState,
     epoch: number,
   ): void {
+    // Active LAN TCP Turbo / E2EE Cloud Pipe transfers do not depend on WebRTC ICE.
+    if (this.isLanTcpActive()) {
+      return;
+    }
     if (iceState === 'connected' || iceState === 'completed') {
       this.clearReconnectTimers();
-      const wasReconnecting = this.state.phase === 'reconnecting';
+      const wasReconnecting =
+        this.state.transferState === 'reconnecting' || this.state.phase === 'reconnecting';
       this.reconnectAttempt = 0;
 
       if (wasReconnecting) {
-        this.patch({
-          phase: 'connected',
-          notice: 'Connection restored. Resuming transfer...',
-        });
-        if (this.state.role === 'receiver' && this.batch) {
-          void this.sendResumeForUnfinishedFiles(this.batch);
-        }
+        this.restoreConnectionAfterReconnect(epoch);
       }
       return;
     }
 
     if (iceState === 'disconnected') {
+      if (
+        this.state.transferState === 'paused' ||
+        this.state.transferState === 'idle' ||
+        this.state.transferState === 'cancelled' ||
+        this.state.transferState === 'completed' ||
+        this.state.transferState === 'error'
+      ) {
+        return;
+      }
       if (this.state.phase !== 'connected' && this.state.phase !== 'reconnecting') return;
       if (this.disconnectGraceTimer !== null) return;
       this.disconnectGraceTimer = window.setTimeout(() => {
         this.disconnectGraceTimer = null;
         if (epoch !== this.sessionEpoch) return;
+        if (
+          this.state.transferState === 'paused' ||
+          this.state.transferState === 'idle' ||
+          this.state.transferState === 'cancelled' ||
+          this.state.transferState === 'completed' ||
+          this.state.transferState === 'error'
+        ) {
+          return;
+        }
         const lane0 = this.lanes.get(0);
         if (
           lane0 &&
@@ -5853,20 +6703,56 @@ export class WebRTCSession {
     }
 
     if (iceState === 'failed') {
+      if (
+        this.state.transferState === 'paused' ||
+        this.state.transferState === 'idle' ||
+        this.state.transferState === 'cancelled' ||
+        this.state.transferState === 'completed' ||
+        this.state.transferState === 'error'
+      ) {
+        return;
+      }
       this.triggerAutoResume(epoch);
     }
   }
 
   private triggerAutoResume(epoch: number): void {
     if (epoch !== this.sessionEpoch) return;
+    // Never resurrect a cancelled, completed, idle, or errored session into reconnecting!
+    if (!this.batch && !this.state.isBatchInFlight) return;
+    if (
+      this.state.transferState === 'idle' ||
+      this.state.transferState === 'cancelled' ||
+      this.state.transferState === 'completed' ||
+      this.state.transferState === 'error'
+    ) {
+      return;
+    }
     if (this.reconnectRetryTimer !== null) return;
+
+    if (this.state.transferState === 'paused' && !this.preReconnectPausedBy) {
+      this.preReconnectPausedBy = this.state.pausedBy === 'remote' ? 'remote' : 'local';
+    }
 
     for (const laneId of [...this.lanes.keys()]) {
       if (laneId > 0) {
         this.handleAuxiliaryLaneLost(laneId, 'Primary reconnect');
       }
     }
-    this.setPausedState('reconnect');
+
+    if (this.state.role === 'sender') {
+      if (this.isLanTcpActive()) {
+        this.postSender({ type: 'lan-pause' });
+        this.stopLanDrainTick();
+      } else {
+        this.postSender({ type: 'pause' });
+      }
+    }
+    for (const lane of this.lanes.values()) {
+      this.cancelLaneDrain(lane);
+    }
+    this.workerPullInFlightBytes = 0;
+    this.workerPullInFlightChunks = 0;
 
     if (this.reconnectAttempt >= MAX_AUTO_RESUME_ATTEMPTS) {
       this.clearReconnectTimers();
@@ -5874,13 +6760,16 @@ export class WebRTCSession {
         this.state.mode === 'lan'
           ? 'Your Wi-Fi router may be blocking direct discovery between devices. Switch to Internet / Auto mode to connect.'
           : 'The connection dropped and could not be restored automatically. Please try starting a fresh session.';
+      this.lastErrorReason = hint;
       this.patch({
+        transferState: 'error',
+        lastBatchOutcome: 'error',
         phase: 'error',
         reconnectCountdownSec: null,
         error: hint,
         errorKind: this.state.mode === 'lan' ? 'lan-timeout' : 'connection-lost',
       });
-      this.activeBatchAbort?.abort();
+      this.abortActiveBatch('error');
       return;
     }
 
@@ -5888,7 +6777,10 @@ export class WebRTCSession {
     const delayMs = Math.min(8000, this.reconnectAttempt * 1000);
     let remainingSec = Math.ceil(delayMs / 1000);
     this.patch({
+      transferState: 'reconnecting',
       phase: 'reconnecting',
+      paused: false,
+      pausedBy: null,
       reconnectAttempt: this.reconnectAttempt,
       reconnectCountdownSec: remainingSec,
       notice: 'Connection interrupted — attempting to resume automatically...',
@@ -5902,8 +6794,20 @@ export class WebRTCSession {
     this.reconnectRetryTimer = window.setTimeout(() => {
       this.clearReconnectTimers();
       if (epoch !== this.sessionEpoch) return;
+      if (this.state.transferState !== 'reconnecting') return;
       this.patch({ reconnectCountdownSec: null });
-      if (this.state.role === 'sender' && this.signaling?.isOpen) {
+      if (!this.signaling?.isOpen) {
+        if (this.state.role === 'sender') {
+          this.scheduleSignalingReconnect(epoch, 0);
+        } else if (this.state.role === 'receiver' && this.state.roomId) {
+          void this.attemptReceiverRoomReconnect(epoch);
+        }
+        return;
+      }
+      if (this.state.role === 'sender' && this.signaling.isOpen) {
+        if (!this.lanes.has(0)) {
+          this.createLanePeer(0, epoch, true);
+        }
         void this.createAndSendOffer(0, epoch, true).catch(() => {
           this.triggerAutoResume(epoch);
         });
@@ -5911,24 +6815,30 @@ export class WebRTCSession {
     }, delayMs);
   }
 
-  private async sendResumeForUnfinishedFiles(activeBatch: ActiveBatchContext): Promise<void> {
-    this.clearPausedState();
-    for (let fileIndex = 0; fileIndex < activeBatch.files.length; fileIndex++) {
-      if (activeBatch.finalizedFiles.has(fileIndex)) continue;
-      const status = await this.queryReceiverStatus(fileIndex);
-      if (status.completed) continue;
-      try {
-        this.sendControl({
-          type: 'resume-from',
-          batchId: activeBatch.batchId,
-          fileIndex,
-          nextChunkIndex: status.nextChunkIndex,
-          ...(status.missingRanges.length > 0 ? { missingRanges: status.missingRanges } : {}),
-        });
-      } catch {
-        break;
-      }
+  private sendResumeForUnfinishedFiles(activeBatch: ActiveBatchContext): Promise<void> {
+    if (this.state.transferState === 'paused' && this.state.pausedBy === 'local') {
+      return Promise.resolve();
     }
+    this.clearPausedState();
+    return (async () => {
+      for (let fileIndex = 0; fileIndex < activeBatch.files.length; fileIndex++) {
+        if (activeBatch.finalizedFiles.has(fileIndex)) continue;
+        const status = await this.queryReceiverStatus(fileIndex);
+        if (status.completed) continue;
+        if (!this.batch || this.batch.batchId !== activeBatch.batchId) return;
+        try {
+          this.sendControl({
+            type: 'resume-from',
+            batchId: activeBatch.batchId,
+            fileIndex,
+            nextChunkIndex: status.nextChunkIndex,
+            ...(status.missingRanges.length > 0 ? { missingRanges: status.missingRanges } : {}),
+          });
+        } catch {
+          break;
+        }
+      }
+    })();
   }
 
   private startLanTimeout(epoch: number): void {
@@ -5937,15 +6847,29 @@ export class WebRTCSession {
       if (!this.cloudPipeAvailable) {
         this.lanTimeoutTimer = window.setTimeout(() => {
           this.lanTimeoutTimer = null;
-          if (epoch !== this.sessionEpoch || this.state.phase !== 'connecting-webrtc') return;
+          if (epoch !== this.sessionEpoch) return;
+          // Never time out a paused, active, completed, or cancelled session.
+          if (
+            this.state.phase !== 'connecting-webrtc' ||
+            this.state.transferState === 'paused' ||
+            this.state.transferState === 'transferring' ||
+            this.state.transferState === 'ready' ||
+            this.state.transferState === 'cancelled' ||
+            this.state.transferState === 'completed'
+          ) {
+            return;
+          }
           this.resetAllLanes();
           this.manualSignalingClose = true;
           this.signaling?.close();
+          const msg =
+            'Could not establish a direct peer-to-peer connection. One network or firewall may be blocking direct P2P — try connecting both devices to the same Wi-Fi, switching mobile data/Wi-Fi, or retrying.';
+          this.lastErrorReason = msg;
           this.patch({
+            transferState: 'error',
             phase: 'error',
             errorKind: 'connection-lost',
-            error:
-              'Could not establish a direct peer-to-peer connection. One network or firewall may be blocking direct P2P — try connecting both devices to the same Wi-Fi, switching mobile data/Wi-Fi, or retrying.',
+            error: msg,
           });
         }, WAN_DIRECT_CONNECT_TIMEOUT_MS);
         return;
@@ -6037,12 +6961,13 @@ export class WebRTCSession {
 
     channel.onclose = () => {
       if (epoch !== this.sessionEpoch) return;
-      if (this.state.phase === 'reconnecting') return;
+      if (this.state.phase === 'reconnecting' || this.state.transferState === 'reconnecting') return;
       this.rejectAllControlWaiters(new Error('Control channel closed.'));
-      this.activeBatchAbort?.abort();
+      this.abortActiveBatch('error');
       this.benchmark?.abortController.abort();
       if (this.state.phase === 'connected') {
         this.patch({
+          transferState: 'idle',
           phase: 'disconnected',
           batchActive: false,
           benchmark: emptyBenchmark(),
@@ -6234,15 +7159,33 @@ export class WebRTCSession {
     }
 
     if (msg.type === 'pause' && this.batch && msg.batchId === this.batch.batchId) {
-      this.setPausedState('remote');
+      if (this.state.transferState === 'transferring' || this.state.transferState === 'verifying') {
+        this.setPausedState('remote');
+        if (this.state.role === 'sender') {
+          if (this.isLanTcpActive()) {
+            this.postSender({ type: 'lan-pause' });
+            this.stopLanDrainTick();
+          } else {
+            this.postSender({ type: 'pause' });
+          }
+        }
+      }
       return;
     }
 
     if (msg.type === 'resume' && this.batch && msg.batchId === this.batch.batchId) {
+      if (this.state.transferState !== 'paused') {
+        return;
+      }
+      this.preReconnectPausedBy = null;
+      this.clearPausedState();
+      this.lastPayloadActivityMs = performance.now();
       if (this.state.role === 'receiver') {
         void this.sendResumeForUnfinishedFiles(this.batch);
+      } else if (this.isLanTcpActive()) {
+        this.postSender({ type: 'lan-resume' });
       } else {
-        this.clearPausedState();
+        this.postSender({ type: 'resume' });
         this.dispatchQueuedFrames();
         this.maybePullFromWorker(true);
       }
@@ -6268,8 +7211,10 @@ export class WebRTCSession {
         const meta = activeBatch.files[entry.fileIndex];
         if (!meta) continue;
         if (!entry.verified) {
-          this.patch({ error: `SHA-256 verification failed for ${meta.name}.` });
-          this.activeBatchAbort?.abort();
+          const msgText = `SHA-256 verification failed for ${meta.name}.`;
+          this.lastErrorReason = msgText;
+          this.patch({ error: msgText });
+          this.abortActiveBatch('error');
           return;
         }
         if (!activeBatch.ackedFiles.has(entry.fileIndex)) {
@@ -6308,8 +7253,10 @@ export class WebRTCSession {
       if (!meta) return;
 
       if (!msg.verified) {
-        this.patch({ error: `SHA-256 verification failed for ${meta.name}.` });
-        this.activeBatchAbort?.abort();
+        const msgText = `SHA-256 verification failed for ${meta.name}.`;
+        this.lastErrorReason = msgText;
+        this.patch({ error: msgText });
+        this.abortActiveBatch('error');
         return;
       }
 
@@ -6343,6 +7290,11 @@ export class WebRTCSession {
       return;
     }
 
+    if (msg.type === 'stream-switch-ready' && this.state.role === 'sender') {
+      this.resolveStreamSwitchReady(msg.batchId);
+      return;
+    }
+
     if (msg.type === 'stream-switch' && this.state.role === 'receiver') {
       if (msg.target === 'cloud-pipe' && this.cloudPipeAvailable && this.lanStreamToken) {
         const requestedLanes = Math.max(
@@ -6357,13 +7309,34 @@ export class WebRTCSession {
         ).then(
           (openLanes) => {
             if (openLanes > 0) {
+              if (!this.batch || this.batch.batchId !== msg.batchId) {
+                // Batch was cancelled while receiver opened Cloud Pipe — revert cleanly.
+                const dc0 = this.lanes.get(0)?.controlChannel;
+                if (dc0?.readyState === 'open' && this.lanes.get(0)?.dataChannel?.readyState === 'open') {
+                  this.postReceiver({ type: 'lan-close' });
+                  this.lanWorkerReady = false;
+                  this.lanTcpLaneStates.clear();
+                  this.patch({ transportEngine: 'webrtc' });
+                }
+                return;
+              }
               this.closeAuxiliaryLanes();
+              const readyMsg: ControlMessage = {
+                type: 'stream-switch-ready',
+                batchId: msg.batchId,
+                target: 'cloud-pipe',
+              };
+              const dc0 = this.lanes.get(0)?.controlChannel;
+              if (dc0?.readyState === 'open') {
+                try {
+                  dc0.send(JSON.stringify(readyMsg));
+                  return;
+                } catch {
+                  // Fall through to sendControl.
+                }
+              }
               try {
-                this.sendControl({
-                  type: 'stream-switch-ready',
-                  batchId: msg.batchId,
-                  target: 'cloud-pipe',
-                });
+                this.sendControl(readyMsg);
               } catch {
                 // Ignore.
               }
@@ -6425,7 +7398,17 @@ export class WebRTCSession {
     if (msg.type === 'resume-from' && this.state.role === 'sender' && this.batch) {
       const activeBatch = this.batch;
       if (msg.batchId && msg.batchId !== activeBatch.batchId) return;
-      this.clearPausedState();
+      // Respect a local pause unless the transfer is actively transferring/verifying/reconnecting.
+      if (this.state.transferState === 'paused' && this.state.pausedBy === 'local') {
+        return;
+      }
+      if (this.state.phase !== 'connected') {
+        return;
+      }
+      if (this.state.transferState === 'paused') {
+        this.clearPausedState();
+      }
+      this.lastPayloadActivityMs = performance.now();
 
       if (msg.missingRanges && msg.missingRanges.length > 0) {
         this.requeueMissingRanges(activeBatch, msg.fileIndex, msg.missingRanges);
@@ -6438,7 +7421,8 @@ export class WebRTCSession {
         }
       }
 
-      if (!this.state.paused && this.state.phase === 'connected') {
+      if (this.state.transferState === 'transferring') {
+        this.postSender({ type: 'resume' });
         this.dispatchQueuedFrames();
         this.maybePullFromWorker(true);
       }
@@ -6528,11 +7512,19 @@ export class WebRTCSession {
           ...(msg.orderedChannels !== undefined
             ? { orderedChannels: msg.orderedChannels }
             : {}),
+          ...(msg.lanBatchTag !== undefined
+            ? { lanBatchTag: msg.lanBatchTag }
+            : {}),
           ...(msg.sctpMaxMessageSize !== undefined
             ? { sctpMaxMessageSize: msg.sctpMaxMessageSize }
             : {}),
         };
-        this.patch({ pendingOffer, error: null, notice: null });
+        this.patch({
+          transferState: 'offering',
+          pendingOffer,
+          error: null,
+          notice: null,
+        });
         if (totalSize > 0) {
           const offerBatchId = msg.batchId;
           // Only pre-block on true insecure HTTP (never block desktop Chromium with showSaveFilePicker or secure SW fallback).
@@ -6626,6 +7618,9 @@ export class WebRTCSession {
             verifyIntegrity: activeBatch.verifyIntegrity,
             fsaHandle: activeBatch.fsaHandles?.[entry.fileIndex],
             swStreamAvailable: this.swStreamFallbackActive || isSwStreamApiSupported(),
+            ...(activeBatch.lanBatchTag !== undefined
+              ? { lanBatchTag: activeBatch.lanBatchTag }
+              : {}),
           });
         }
         return;
@@ -6689,6 +7684,9 @@ export class WebRTCSession {
           verifyIntegrity: activeBatch.verifyIntegrity,
           fsaHandle: activeBatch.fsaHandles?.[msg.fileIndex],
           swStreamAvailable: this.swStreamFallbackActive || isSwStreamApiSupported(),
+          ...(activeBatch.lanBatchTag !== undefined
+            ? { lanBatchTag: activeBatch.lanBatchTag }
+            : {}),
         });
         return;
       }
@@ -6753,128 +7751,80 @@ export class WebRTCSession {
 
       case 'transfer-complete': {
         if (!this.batch || msg.batchId !== this.batch.batchId) return;
-        const completedBatch = this.batch;
-        completedBatch.receivedBatchQueue.flush();
-        const flushed = completedBatch.ledger.flush(
-          this.state.transfers,
-          performance.now(),
-          UI_UPDATE_INTERVAL_MS,
-          true,
-        );
-        const finalTransfers = flushed.items;
-        const allDirect = finalTransfers.every((t) => t.savedDirectly);
-        const allVerified = finalTransfers.every((t) => t.sha256Verified === true);
-        const transportVerifiedOnly =
-          !allVerified &&
-          finalTransfers.every((t) => t.sha256Verified === true || t.hashScheme === 'transport-only');
-        const elapsedSec = Math.max((performance.now() - completedBatch.startedAtMs) / 1000, 0.01);
-        const avgSpeedBytesPerSec = completedBatch.totalBytes / elapsedSec;
-        const peakSnap = this.peakSpeedTracker.getSnapshot();
-        const summary: BatchSummary = {
-          totalFiles: completedBatch.files.length,
-          totalBytes: completedBatch.totalBytes,
-          elapsedSec,
-          avgSpeedBytesPerSec,
-          avgSpeedMbps: (avgSpeedBytesPerSec * 8) / 1_000_000,
-          allVerified: allVerified || transportVerifiedOnly,
-          ...(transportVerifiedOnly ? { transportVerifiedOnly: true } : {}),
-          savedDirectly: allDirect,
-          routeKind: this.state.security.routeKind,
-          transportEngine: this.state.transportEngine,
-        };
-        completedBatch.hashBatchQueue.clear();
-        completedBatch.receivedBatchQueue.clear();
-        completedBatch.ledger.clear();
-        this.batch = null;
-        this.stopStallWatchdog();
-        if (!this.isLanTcpActive()) {
-          this.closeAuxiliaryLanes();
-        }
-        this.patch({
-          batchActive: false,
-          paused: false,
-          pausedBy: null,
-          lastCompletedSummary: summary,
-          transfers: finalTransfers,
-          telemetry: {
-            ...this.state.telemetry,
-            speedBytesPerSec: 0,
-            speedMbps: 0,
-            peakSpeedBytesPerSec: Math.max(peakSnap.bytesPerSec, avgSpeedBytesPerSec),
-            peakSpeedMbps: Math.max(peakSnap.mbps, summary.avgSpeedMbps),
-            avgSpeedBytesPerSec,
-            avgSpeedMbps: summary.avgSpeedMbps,
-            bytesTransferred: completedBatch.totalBytes,
-            drainedBytes: completedBatch.totalBytes,
-            totalBytes: completedBatch.totalBytes,
-            etaSec: 0,
-            activeLanes: this.countOpenDataLanes(),
-            lanes: this.buildLanesTelemetry(completedBatch.turboLanes),
-          },
-          notice: null,
-        });
+        this.completeReceiverBatch(this.batch);
         return;
       }
 
       case 'cancel': {
         if (this.state.pendingOffer?.batchId === msg.batchId) {
-          this.patch({ pendingOffer: null, notice: 'Sender cancelled the offer.' });
+          this.patch({
+            transferState: this.isPrimaryTransportOpen() ? 'ready' : 'idle',
+            lastBatchOutcome: 'cancelled',
+            pendingOffer: null,
+            notice: 'Sender cancelled the offer.',
+          });
           return;
         }
         if (this.batch && msg.batchId === this.batch.batchId) {
-          this.postReceiver({ type: 'abort-all' });
-          this.batch = null;
-          this.stopStallWatchdog();
-          this.closeAuxiliaryLanes();
-          this.patch({
-            batchActive: false,
-            paused: false,
-            pausedBy: null,
-            notice: 'Transfer cancelled by sender.',
-            telemetry: {
-              ...this.state.telemetry,
-              speedBytesPerSec: 0,
-              speedMbps: 0,
-              activeLanes: this.countOpenDataLanes(),
-              lanes: this.buildLanesTelemetry(this.state.turboLanes),
-            },
-            transfers: this.state.transfers.map((item) =>
-              item.status === 'completed'
-                ? item
-                : { ...item, status: 'cancelled', speedBytesPerSec: 0, speedMbps: 0, etaSec: null },
-            ),
-          });
+          this.instantCancelBatchInSession('Transfer cancelled by sender.', 'cancelled');
         }
       }
     }
   }
 
-  private setPausedState(by: 'local' | 'remote' | 'reconnect'): void {
+  private setPausedState(by: PauseOrigin): void {
     for (const lane of this.lanes.values()) {
       this.cancelLaneDrain(lane);
     }
     this.workerPullInFlightBytes = 0;
     this.workerPullInFlightChunks = 0;
+    this.batchSpeedTracker.reset();
+
+    if (by === 'reconnect') {
+      this.patch({
+        transferState: 'reconnecting',
+        paused: false,
+        pausedBy: null,
+        notice: 'Connection interrupted — attempting to resume automatically...',
+      });
+      return;
+    }
+
+    const activeBatch = this.batch;
+    let transfersSnapshot = this.state.transfers;
+    if (activeBatch && this.state.role === 'sender') {
+      const now = performance.now();
+      const { totalDrained } = this.refreshSenderDrainedBytes(now);
+      this.syncSenderLedgerWithDrainedBytes(activeBatch, totalDrained, now);
+      const flushed = activeBatch.ledger.flush(this.state.transfers, now, UI_UPDATE_INTERVAL_MS, true);
+      transfersSnapshot = flushed.items;
+    }
 
     this.patch({
+      transferState: 'paused',
       paused: true,
       pausedBy: by,
-      transfers: this.state.transfers.map((item) =>
+      transfers: transfersSnapshot.map((item) =>
         item.status === 'transferring'
           ? { ...item, status: 'paused', speedBytesPerSec: 0, speedMbps: 0, etaSec: null }
           : item,
       ),
+      telemetry: {
+        ...this.state.telemetry,
+        speedBytesPerSec: 0,
+        speedMbps: 0,
+        etaSec: null,
+      },
       notice:
         by === 'local'
           ? 'Transfer paused.'
-          : by === 'remote'
-            ? 'Transfer paused by peer.'
-            : this.state.notice,
+          : 'Transfer paused by peer.',
     });
   }
 
   private clearPausedState(): void {
     this.patch({
+      transferState: this.batch ? 'transferring' : 'ready',
       paused: false,
       pausedBy: null,
       notice: null,
@@ -6986,8 +7936,8 @@ export class WebRTCSession {
 
   private checkForStall(): void {
     const activeBatch = this.batch;
-    if (!activeBatch || !this.state.batchActive || this.state.paused) return;
-    if (this.state.phase !== 'connected') return;
+    if (!activeBatch || this.state.transferState !== 'transferring') return;
+    if (this.state.phase !== 'connected' || this.state.paused) return;
 
     const openLaneCount = this.countOpenDataLanes();
     if (openLaneCount === 0) return;
@@ -7485,7 +8435,7 @@ export class WebRTCSession {
     if (
       this.state.role === 'sender' &&
       activeBatch &&
-      !this.state.paused &&
+      this.state.transferState === 'transferring' &&
       this.state.phase === 'connected'
     ) {
       const laneSamples = allLanes.map((l) => ({
@@ -7520,10 +8470,39 @@ export class WebRTCSession {
           console.warn('[Starlink][DeadlockBreaker] All WebRTC lanes stalled; triggering Cloud Pipe boost.');
           void this.boostToCloudPipe();
         } else {
-          this.patch({
-            notice:
-              'Transfer stalled by network/NAT throttling — try switching networks or enabling a Cloud Pipe server.',
-          });
+          // Real recovery when Cloud Pipe is unavailable: clear drain watchers, request BitSet sync,
+          // requeue pending frames, and reopen missing auxiliary lanes (with cooldown).
+          console.warn('[Starlink][DeadlockBreaker] Attempting real recovery without Cloud Pipe.');
+          for (const lane of this.getOpenDataLanes()) {
+            this.cancelLaneDrain(lane);
+          }
+          this.dispatchQueuedFrames();
+          this.maybePullFromWorker(true);
+          for (let i = 0; i < activeBatch.files.length; i += 1) {
+            if (activeBatch.ackedFiles.has(i)) continue;
+            try {
+              this.sendControl({
+                type: 'sync-request',
+                batchId: activeBatch.batchId,
+                fileIndex: i,
+              });
+            } catch {
+              break;
+            }
+          }
+          if (
+            activeBatch.turboLanes > 1 &&
+            this.countOpenDataLanes() < activeBatch.turboLanes &&
+            this.signaling?.isOpen &&
+            now - this.lastAuxRetryMs >= 8000
+          ) {
+            this.lastAuxRetryMs = now;
+            for (let laneId = 1; laneId < activeBatch.turboLanes; laneId += 1) {
+              if (!this.lanes.has(laneId)) {
+                void this.reopenSingleAuxiliaryLane(laneId, epoch);
+              }
+            }
+          }
         }
       }
     }
@@ -7544,7 +8523,7 @@ export class WebRTCSession {
       }
       const expectedAux = Math.max(0, targetLanes - 1);
       const auxFailureRate = expectedAux > 0 ? this.laneErrors.size / expectedAux : 0;
-      if (expectedAux >= 2 && auxFailureRate >= 0.5) {
+      if (expectedAux >= 2 && auxFailureRate >= 0.5 && routeKind !== 'lan-direct') {
         cloudPipeSuggested = true;
         if (this.state.autoSpeedBoost && !this.cloudPipeSwitching) {
           void this.boostToCloudPipe();
@@ -7564,7 +8543,7 @@ export class WebRTCSession {
         this.turnRelaySinceMs = null;
       }
 
-      if (speedSnap.mbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 * 1024) {
+      if (this.state.transferState === 'transferring' && speedSnap.mbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 * 1024) {
         if (this.slowWanSinceMs === null) {
           this.slowWanSinceMs = now;
         } else if (now - this.slowWanSinceMs >= WAN_AUTO_BOOST_WAIT_MS) {
@@ -7636,6 +8615,12 @@ export class WebRTCSession {
         bottleneckLevel: diag.level,
         recycledLanesCount: this.recycledLanesCount,
         mainThreadLagMs,
+        iceConnectionState: lane0.pc.iceConnectionState,
+        connectionState: lane0.pc.connectionState,
+        candidatePairSummary:
+          localType || remoteType ? `${localType ?? '?'} ↔ ${remoteType ?? '?'}` : null,
+        ...this.getWorkerStates(),
+        lastErrorReason: this.lastErrorReason,
         lanes: this.buildLanesTelemetry(targetLanes),
       },
       transfers: nextTransfers,
@@ -7643,7 +8628,15 @@ export class WebRTCSession {
   }
 
   private async reopenSingleAuxiliaryLane(laneId: number, epoch: number): Promise<void> {
-    if (epoch !== this.sessionEpoch || this.state.role !== 'sender' || !this.batch) return;
+    if (
+      epoch !== this.sessionEpoch ||
+      this.state.role !== 'sender' ||
+      !this.batch ||
+      this.state.transferState !== 'transferring' ||
+      this.state.phase !== 'connected'
+    ) {
+      return;
+    }
     if (!this.signaling?.isOpen || !this.state.roomId || this.lanes.has(laneId)) return;
     const lane = this.createLanePeer(laneId, epoch, true);
     lane.connectTimer = window.setTimeout(() => {
@@ -7801,6 +8794,8 @@ export class WebRTCSession {
         mode: this.state.mode,
         authMode: 'secret',
         phase: 'idle',
+        lastBatchOutcome: null,
+        ...deriveTransferFlags('idle'),
         roomId: null,
         sessionSecret: null,
         shareUrl: null,
@@ -8068,9 +9063,74 @@ export class WebRTCSession {
     this.swStreams.clear();
   }
 
-  private patch(changes: Partial<SessionSnapshot> & { phase?: SessionPhase }): void {
-    this.state = { ...this.state, ...changes };
+  private patch(
+    changes: Partial<SessionSnapshot> & { phase?: SessionPhase; transferState?: TransferState },
+  ): void {
+    const merged: SessionSnapshot = { ...this.state, ...changes };
+    if (changes.transferState === undefined && changes.phase !== undefined) {
+      merged.transferState = resolveTransferStateForPhase(
+        this.state.transferState,
+        changes.phase,
+        this.batch !== null,
+        merged.pendingOffer !== null,
+      );
+    }
+    if (merged.telemetry.targetLanes < merged.telemetry.activeLanes) {
+      merged.telemetry = {
+        ...merged.telemetry,
+        targetLanes: merged.telemetry.activeLanes,
+      };
+    }
+    if (changes.error !== undefined && changes.error) {
+      this.lastErrorReason = changes.error;
+    }
+    const sanitized = sanitizeSnapshotWithFsm(merged, this.batch !== null);
+    const workerStates = this.getWorkerStatesFor(sanitized.transferState);
+    if (
+      sanitized.telemetry.senderWorkerState !== workerStates.senderWorkerState ||
+      sanitized.telemetry.receiverWorkerState !== workerStates.receiverWorkerState ||
+      sanitized.telemetry.lastErrorReason !== this.lastErrorReason
+    ) {
+      this.state = {
+        ...sanitized,
+        telemetry: {
+          ...sanitized.telemetry,
+          senderWorkerState: workerStates.senderWorkerState,
+          receiverWorkerState: workerStates.receiverWorkerState,
+          lastErrorReason: this.lastErrorReason,
+        },
+      };
+    } else {
+      this.state = sanitized;
+    }
     this.updateWakeLock();
     this.onUpdate(this.state);
+  }
+
+  private getWorkerStatesFor(transferState: TransferState): {
+    senderWorkerState: WorkerLifecycleState;
+    receiverWorkerState: WorkerLifecycleState;
+  } {
+    const isPaused = transferState === 'paused';
+    const isActive = this.batch !== null || this.benchmark !== null;
+    const senderWorkerState: WorkerLifecycleState = this.senderWorker
+      ? isPaused && this.state.role === 'sender'
+        ? 'paused'
+        : isActive && this.state.role === 'sender'
+          ? 'active'
+          : 'idle'
+      : this.senderWorkerTerminated
+        ? 'terminated'
+        : 'idle';
+    const receiverWorkerState: WorkerLifecycleState = this.receiverWorker
+      ? isPaused && this.state.role === 'receiver'
+        ? 'paused'
+        : isActive && this.state.role === 'receiver'
+          ? 'active'
+          : 'idle'
+      : this.receiverWorkerTerminated
+        ? 'terminated'
+        : 'idle';
+    return { senderWorkerState, receiverWorkerState };
   }
 }

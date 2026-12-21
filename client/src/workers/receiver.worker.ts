@@ -1,10 +1,12 @@
 import {
   decodeChunkFrame,
   decodeCompressedChunkFrame,
+  encodeChunkFrame,
   isCompressedChunkFrame,
   type DecodedChunkFrame,
 } from '../lib/chunk-frame.js';
 import { decompressDeflateRaw } from '../lib/compression.js';
+import { ByteIntervalTracker } from '../lib/byte-interval-tracker.js';
 import { ChunkTracker } from '../lib/chunk-tracker.js';
 import {
   LAN_FRAME_CONTROL,
@@ -70,7 +72,7 @@ const ctx = self as unknown as WorkerScope;
 const WS_OPEN = 1;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
 const LAN_TELEMETRY_INTERVAL_MS = 250;
-const MAX_EARLY_CHUNKS = 256;
+const MAX_EARLY_CHUNKS = 1024;
 const DEFAULT_EARLY_MAX_BYTES = 64 * 1024 * 1024;
 const DEFAULT_OPFS_PERIODIC_FLUSH_BYTES = 16 * 1024 * 1024;
 
@@ -115,7 +117,9 @@ export type ReceiverWorkerCommand =
       verifyIntegrity: boolean;
       fsaHandle?: FileSystemFileHandle;
       swStreamAvailable?: boolean;
+      lanBatchTag?: number;
     }
+  | { type: 'set-lan-batch-tag'; batchTag: number | null }
   | { type: 'chunk'; frame: ArrayBuffer }
   | { type: 'chunk-batch'; frames: ArrayBuffer[] }
   | {
@@ -236,6 +240,7 @@ interface ActiveReceiverFile {
   verifyIntegrity: boolean;
   tracker: ChunkTracker;
   lanSlabTracker: ChunkTracker | null;
+  coverage: ByteIntervalTracker | null;
   lanSlabSize: number;
   merkle: BlockMerkleAccumulator | null;
   bytesWritten: number;
@@ -319,6 +324,7 @@ let lanEpoch = 0;
 let lanCipher: LanFrameCipher | null = null;
 let lanLanes = new Map<number, WorkerRxLanLane>();
 let lanSlabSize = LAN_SLAB_MAX_BYTES;
+let expectedLanBatchTag: number | null = null;
 let lanLastTelemetryMs = 0;
 
 function randomSuffix(): string {
@@ -424,6 +430,7 @@ function emitLanTelemetry(force = false): void {
 
 function closeLanSockets(): void {
   lanEpoch += 1;
+  expectedLanBatchTag = null;
   for (const lane of lanLanes.values()) {
     lane.state = 'closed';
     lane.ws.onopen = null;
@@ -524,10 +531,14 @@ function emitFileComplete(
   if (files.get(state.fileIndex) === state) {
     files.delete(state.fileIndex);
   }
-  const usedLanSlabs = Boolean(state.lanSlabTracker && state.lanSlabTracker.receivedCount > 0);
+  const usedLanSlabs = Boolean(
+    state.coverage || (state.lanSlabTracker && state.lanSlabTracker.receivedCount > 0),
+  );
   completedFiles.set(state.fileIndex, {
     fileId: state.fileId,
-    nextChunkIndex: usedLanSlabs ? state.lanSlabTracker!.totalChunks : state.totalChunks,
+    nextChunkIndex: usedLanSlabs
+      ? (state.lanSlabTracker?.totalChunks ?? Math.ceil(state.size / Math.max(1, state.lanSlabSize)))
+      : state.totalChunks,
     isLanSlab: usedLanSlabs,
     slabSize: state.lanSlabSize,
   });
@@ -1062,6 +1073,7 @@ async function openFile(
       verifyIntegrity,
       tracker: new ChunkTracker(cmd.totalChunks),
       lanSlabTracker: totalSlabs > 0 ? new ChunkTracker(totalSlabs) : null,
+      coverage: null,
       lanSlabSize,
       merkle:
         verifyIntegrity && !ramBuffer && cmd.size > 0 && isHardwareHashSupported()
@@ -1130,6 +1142,83 @@ async function openFile(
   }
 }
 
+function ensureCoverage(state: ActiveReceiverFile): ByteIntervalTracker {
+  if (state.coverage) return state.coverage;
+  const cov = new ByteIntervalTracker(state.size);
+  if (state.tracker.receivedCount > 0) {
+    cov.seedFromChunkTracker(state.tracker, state.chunkSize);
+  }
+  if (state.lanSlabTracker && state.lanSlabTracker.receivedCount > 0) {
+    cov.seedFromChunkTracker(state.lanSlabTracker, state.lanSlabSize);
+  }
+  // If memory fallback accumulated WebRTC chunks before switching to Cloud Pipe slabs,
+  // migrate them into memorySlabs so finalizeFile() sees every byte in exact order.
+  if (state.backend === 'memory' && state.memoryChunks.size > 0) {
+    for (const [chunkIdx, buf] of state.memoryChunks) {
+      state.memorySlabs.set(chunkIdx * state.chunkSize, buf);
+    }
+    state.memoryChunks.clear();
+  }
+  state.bytesWritten = cov.coveredBytes;
+  state.coverage = cov;
+  return cov;
+}
+
+function syncActiveFilesLanSlabSize(newSlabSize: number): void {
+  for (const state of files.values()) {
+    if (state.failed || state.completing) continue;
+    if ((state.lanSlabTracker?.receivedCount ?? 0) === 0) {
+      state.lanSlabSize = newSlabSize;
+      state.lanSlabTracker = state.size > 0 ? new ChunkTracker(Math.ceil(state.size / newSlabSize)) : null;
+      if (state.tracker.receivedCount > 0) {
+        ensureCoverage(state);
+      }
+    }
+  }
+}
+
+function writePayloadAt(state: ActiveReceiverFile, offsetBytes: number, payload: Uint8Array, chunkIndex?: number): boolean {
+  if (state.ramBuffer) {
+    state.ramBuffer.set(payload, offsetBytes);
+    return true;
+  }
+  if (state.backend === 'sw-stream') {
+    try {
+      const owned = new Uint8Array(payload.byteLength);
+      owned.set(payload);
+      ctx.postMessage(
+        {
+          type: 'sw-stream-chunk',
+          fileIndex: state.fileIndex,
+          fileId: state.fileId,
+          offsetBytes,
+          bytes: owned.buffer,
+        },
+        [owned.buffer],
+      );
+      return true;
+    } catch (err) {
+      failState(
+        state,
+        err instanceof Error ? err.message : 'Unable to forward streaming download chunk.',
+      );
+      return false;
+    }
+  }
+  if (state.backend === 'fsa' || state.backend === 'opfs') {
+    const flushedBlocks = state.writeBuffer.push(offsetBytes, payload);
+    return dispatchWriteBlocks(state, flushedBlocks);
+  }
+  const copy = new Uint8Array(payload.byteLength);
+  copy.set(payload);
+  if (state.coverage === null && chunkIndex !== undefined) {
+    state.memoryChunks.set(chunkIndex, copy);
+  } else {
+    state.memorySlabs.set(offsetBytes, copy);
+  }
+  return true;
+}
+
 function processDecodedChunk(state: ActiveReceiverFile, decoded: DecodedChunkFrame): void {
   if (state.failed || state.completing) return;
   if (decoded.chunkIndex >= state.totalChunks) {
@@ -1143,6 +1232,44 @@ function processDecodedChunk(state: ActiveReceiverFile, decoded: DecodedChunkFra
     return;
   }
 
+  const useMixedCoverage =
+    state.coverage !== null || (state.lanSlabTracker?.receivedCount ?? 0) > 0;
+  if (useMixedCoverage) {
+    const cov = ensureCoverage(state);
+    const uncovered = cov.markRange(offset, offset + decoded.payloadLength);
+    if (uncovered.length === 0) return;
+    state.tracker.markReceived(decoded.chunkIndex);
+    for (let i = 0; i < uncovered.length; i += 1) {
+      const [uStart, uEnd] = uncovered[i]!;
+      const slice =
+        uStart === offset && uEnd === offset + decoded.payloadLength
+          ? decoded.payload
+          : decoded.payload.subarray(uStart - offset, uEnd - offset);
+      state.bytesWritten += slice.byteLength;
+      if (state.merkle) {
+        state.merkle.pushSlice(uStart, slice);
+      }
+      if (!writePayloadAt(state, uStart, slice)) return;
+    }
+    const now = performance.now();
+    if (now - state.lastProgressEmitAt >= PROGRESS_EMIT_INTERVAL_MS || cov.isComplete) {
+      state.lastProgressEmitAt = now;
+      ctx.postMessage({
+        type: 'progress',
+        fileIndex: state.fileIndex,
+        fileId: state.fileId,
+        bytesWritten: state.bytesWritten,
+        nextContiguousChunk: Math.floor(cov.contiguousPrefixEnd / Math.max(1, state.lanSlabSize)),
+        receivedCount: state.lanSlabTracker?.receivedCount ?? state.tracker.receivedCount,
+      });
+    }
+    if (cov.isComplete) {
+      state.lastByteReceivedAt = now;
+      void finalizeFile(state);
+    }
+    return;
+  }
+
   if (!state.tracker.markReceived(decoded.chunkIndex)) return;
 
   state.bytesWritten += decoded.payloadLength;
@@ -1150,37 +1277,7 @@ function processDecodedChunk(state: ActiveReceiverFile, decoded: DecodedChunkFra
     state.merkle.pushSlice(offset, decoded.payload);
   }
 
-  if (state.ramBuffer) {
-    state.ramBuffer.set(decoded.payload, offset);
-  } else if (state.backend === 'sw-stream') {
-    try {
-      const owned = new Uint8Array(decoded.payloadLength);
-      owned.set(decoded.payload);
-      ctx.postMessage(
-        {
-          type: 'sw-stream-chunk',
-          fileIndex: state.fileIndex,
-          fileId: state.fileId,
-          offsetBytes: offset,
-          bytes: owned.buffer,
-        },
-        [owned.buffer],
-      );
-    } catch (err) {
-      failState(
-        state,
-        err instanceof Error ? err.message : 'Unable to forward streaming download chunk.',
-      );
-      return;
-    }
-  } else if (state.backend === 'fsa' || state.backend === 'opfs') {
-    const flushedBlocks = state.writeBuffer.push(offset, decoded.payload);
-    if (!dispatchWriteBlocks(state, flushedBlocks)) return;
-  } else {
-    const copy = new Uint8Array(decoded.payloadLength);
-    copy.set(decoded.payload);
-    state.memoryChunks.set(decoded.chunkIndex, copy);
-  }
+  if (!writePayloadAt(state, offset, decoded.payload, decoded.chunkIndex)) return;
 
   const now = performance.now();
   if (now - state.lastProgressEmitAt >= PROGRESS_EMIT_INTERVAL_MS || state.tracker.isComplete) {
@@ -1212,6 +1309,56 @@ function processDecodedSlab(
     return;
   }
 
+  const needsCoverage =
+    state.coverage !== null ||
+    state.tracker.receivedCount > 0 ||
+    offsetBytes % state.lanSlabSize !== 0;
+
+  if (needsCoverage) {
+    const cov = ensureCoverage(state);
+    const uncovered = cov.markRange(offsetBytes, offsetBytes + payload.byteLength);
+    if (uncovered.length === 0) return;
+
+    if (state.lanSlabTracker && offsetBytes % state.lanSlabSize === 0) {
+      const expectedLen = Math.min(state.lanSlabSize, state.size - offsetBytes);
+      if (payload.byteLength >= expectedLen) {
+        state.lanSlabTracker.markReceived(Math.floor(offsetBytes / state.lanSlabSize));
+      }
+    }
+
+    for (let i = 0; i < uncovered.length; i += 1) {
+      const [uStart, uEnd] = uncovered[i]!;
+      const slice =
+        uStart === offsetBytes && uEnd === offsetBytes + payload.byteLength
+          ? payload
+          : payload.subarray(uStart - offsetBytes, uEnd - offsetBytes);
+      state.bytesWritten += slice.byteLength;
+      if (state.merkle) {
+        state.merkle.pushSlice(uStart, slice);
+      }
+      if (!writePayloadAt(state, uStart, slice)) return;
+    }
+
+    const now = performance.now();
+    if (now - state.lastProgressEmitAt >= PROGRESS_EMIT_INTERVAL_MS || cov.isComplete) {
+      state.lastProgressEmitAt = now;
+      ctx.postMessage({
+        type: 'progress',
+        fileIndex: state.fileIndex,
+        fileId: state.fileId,
+        bytesWritten: state.bytesWritten,
+        nextContiguousChunk: Math.floor(cov.contiguousPrefixEnd / Math.max(1, state.lanSlabSize)),
+        receivedCount: state.lanSlabTracker?.receivedCount ?? 0,
+      });
+    }
+
+    if (cov.isComplete) {
+      state.lastByteReceivedAt = now;
+      void finalizeFile(state);
+    }
+    return;
+  }
+
   // Deduplicate exact slab indices when aligned to lanSlabSize.
   if (state.lanSlabTracker && offsetBytes % state.lanSlabSize === 0) {
     const slabIdx = Math.floor(offsetBytes / state.lanSlabSize);
@@ -1223,37 +1370,7 @@ function processDecodedSlab(
     state.merkle.pushSlice(offsetBytes, payload);
   }
 
-  if (state.ramBuffer) {
-    state.ramBuffer.set(payload, offsetBytes);
-  } else if (state.backend === 'sw-stream') {
-    try {
-      const owned = new Uint8Array(payload.byteLength);
-      owned.set(payload);
-      ctx.postMessage(
-        {
-          type: 'sw-stream-chunk',
-          fileIndex: state.fileIndex,
-          fileId: state.fileId,
-          offsetBytes,
-          bytes: owned.buffer,
-        },
-        [owned.buffer],
-      );
-    } catch (err) {
-      failState(
-        state,
-        err instanceof Error ? err.message : 'Unable to forward streaming download slab.',
-      );
-      return;
-    }
-  } else if (state.backend === 'fsa' || state.backend === 'opfs') {
-    const flushedBlocks = state.writeBuffer.push(offsetBytes, payload);
-    if (!dispatchWriteBlocks(state, flushedBlocks)) return;
-  } else {
-    const copy = new Uint8Array(payload.byteLength);
-    copy.set(payload);
-    state.memorySlabs.set(offsetBytes, copy);
-  }
+  if (!writePayloadAt(state, offsetBytes, payload)) return;
 
   const complete = state.bytesWritten >= state.size || (state.lanSlabTracker?.isComplete ?? false);
   const now = performance.now();
@@ -1264,7 +1381,9 @@ function processDecodedSlab(
       fileIndex: state.fileIndex,
       fileId: state.fileId,
       bytesWritten: state.bytesWritten,
-      nextContiguousChunk: state.lanSlabTracker?.nextContiguousChunk ?? Math.floor(state.bytesWritten / Math.max(1, state.chunkSize)),
+      nextContiguousChunk:
+        state.lanSlabTracker?.nextContiguousChunk ??
+        Math.floor(state.bytesWritten / Math.max(1, state.chunkSize)),
       receivedCount: state.lanSlabTracker?.receivedCount ?? 0,
     });
   }
@@ -1289,11 +1408,21 @@ function handleChunkFrame(frame: ArrayBuffer): void {
       return;
     }
     const epoch = batchEpoch;
+    if (completedFiles.has(comp.fileIndex) || abortedFiles.has(comp.fileIndex)) {
+      return;
+    }
     void decompressDeflateRaw(comp.compressedPayload).then(
       (rawBytes) => {
         if (epoch !== batchEpoch) return;
         const state = files.get(comp.fileIndex);
-        if (!state) return;
+        if (!state) {
+          if (completedFiles.has(comp.fileIndex) || abortedFiles.has(comp.fileIndex)) {
+            return;
+          }
+          const rawChunkFrame = encodeChunkFrame(comp.fileIndex, comp.chunkIndex, rawBytes);
+          bufferEarlyEntry(comp.fileIndex, { kind: 'chunk', frame: rawChunkFrame });
+          return;
+        }
         processDecodedChunk(state, {
           fileIndex: comp.fileIndex,
           chunkIndex: comp.chunkIndex,
@@ -1391,9 +1520,12 @@ function handleCompressedSlabFrame(frame: ArrayBuffer): void {
     return;
   }
   const epoch = lanEpoch;
+  const bEpoch = batchEpoch;
+  const bTag = expectedLanBatchTag;
   void decompressDeflateRaw(slab.compressedPayload).then(
     (rawBytes) => {
-      if (epoch !== lanEpoch) return;
+      if (epoch !== lanEpoch || bEpoch !== batchEpoch) return;
+      if (bTag !== null && expectedLanBatchTag !== bTag) return;
       const state = files.get(slab.fileIndex);
       if (!state) {
         if (completedFiles.has(slab.fileIndex) || abortedFiles.has(slab.fileIndex)) return;
@@ -1412,7 +1544,7 @@ function handleCompressedSlabFrame(frame: ArrayBuffer): void {
       processDecodedSlab(state, slab.offsetBytes, rawBytes);
     },
     (err) => {
-      if (epoch !== lanEpoch) return;
+      if (epoch !== lanEpoch || bEpoch !== batchEpoch) return;
       ctx.postMessage({
         type: 'error',
         fileIndex: slab.fileIndex,
@@ -1426,6 +1558,7 @@ async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'l
   closeLanSockets();
   const epoch = lanEpoch;
   lanSlabSize = Math.max(16 * 1024, Math.min(LAN_SLAB_MAX_BYTES, Math.floor(cmd.slabBytes ?? LAN_SLAB_MAX_BYTES)));
+  syncActiveFilesLanSlabSize(lanSlabSize);
 
   let cipher: LanFrameCipher;
   try {
@@ -1489,15 +1622,20 @@ async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'l
         const raw = event.data;
         if (!(raw instanceof ArrayBuffer)) return;
         const activeCipher = lanCipher;
+        const bEpoch = batchEpoch;
         void activeCipher.decrypt(raw).then(
-          ({ msgType, plaintext }) => {
+          ({ msgType, batchTag, plaintext }) => {
             if (epoch !== lanEpoch) return;
             if (msgType === LAN_FRAME_CONTROL) {
               ctx.postMessage({
                 type: 'lan-control',
                 json: textDecoder.decode(new Uint8Array(plaintext)),
               });
-            } else if (msgType === LAN_FRAME_SLAB_COMPRESSED) {
+              return;
+            }
+            if (bEpoch !== batchEpoch) return;
+            if (expectedLanBatchTag !== null && batchTag !== expectedLanBatchTag) return;
+            if (msgType === LAN_FRAME_SLAB_COMPRESSED) {
               lane.bytesReceived += Math.max(0, plaintext.byteLength - 20);
               handleCompressedSlabFrame(plaintext);
               emitLanTelemetry(false);
@@ -1568,6 +1706,7 @@ async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'l
 
 function abortAllActiveFiles(): void {
   batchEpoch += 1;
+  expectedLanBatchTag = lanLanes.size > 0 ? -1 : null;
   clearAllEarlyEntries();
   completedFiles.clear();
   abortedFiles.clear();
@@ -1640,9 +1779,21 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
       });
       return;
 
+    case 'set-lan-batch-tag':
+      expectedLanBatchTag =
+        typeof cmd.batchTag === 'number' && Number.isInteger(cmd.batchTag)
+          ? cmd.batchTag & 0x07
+          : null;
+      return;
+
     case 'open-file': {
       abortedFiles.delete(cmd.fileIndex);
       completedFiles.delete(cmd.fileIndex);
+      if (cmd.lanBatchTag !== undefined) {
+        expectedLanBatchTag = cmd.lanBatchTag & 0x07;
+      } else if (expectedLanBatchTag === -1) {
+        expectedLanBatchTag = null;
+      }
       const epoch = batchEpoch;
       const fileGen = fileAbortGen.get(cmd.fileIndex) ?? 0;
       runForFile(cmd.fileIndex, () => openFile(cmd, epoch, fileGen));
@@ -1690,6 +1841,18 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
     case 'query-status': {
       const state = files.get(cmd.fileIndex);
       if (state) {
+        if (state.coverage) {
+          ctx.postMessage({
+            type: 'file-status',
+            fileIndex: cmd.fileIndex,
+            nextChunkIndex: Math.floor(state.coverage.contiguousPrefixEnd / Math.max(1, state.lanSlabSize)),
+            missingRanges: state.coverage.getMissingBlockRanges(state.lanSlabSize),
+            completed: state.coverage.isComplete,
+            isLanSlab: true,
+            slabSize: state.lanSlabSize,
+          });
+          return;
+        }
         const useLanSlabs =
           Boolean(state.lanSlabTracker) &&
           (cmd.useLanSlabs === true || (state.lanSlabTracker?.receivedCount ?? 0) > 0);

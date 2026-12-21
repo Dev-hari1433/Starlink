@@ -34,8 +34,11 @@ export function Header({ activeTab, onTabChange, onGoHome }: HeaderProps) {
   }, [popoverOpen]);
 
   return (
-    <header className="sticky top-0 z-30 border-b border-line/60 bg-canvas/80 backdrop-blur-xl">
-      <div className="mx-auto flex h-18 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+    <header
+      data-testid="app-header"
+      className="sticky top-0 z-40 border-b border-line/80 bg-canvas/92 backdrop-blur-xl"
+    >
+      <div className="mx-auto flex h-[72px] max-w-6xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6 lg:px-8">
         <a
           href="/"
           onClick={(e) => {
@@ -43,7 +46,7 @@ export function Header({ activeTab, onTabChange, onGoHome }: HeaderProps) {
             e.preventDefault();
             onGoHome();
           }}
-          className="inline-flex items-start py-1.5 pr-2 text-lg font-semibold uppercase tracking-[0.14em] text-ink transition-transform duration-200 hover:scale-[1.03]"
+          className="inline-flex shrink-0 items-start py-1.5 pr-1 text-base font-semibold uppercase tracking-[0.14em] text-ink transition-transform duration-200 hover:scale-[1.03] sm:pr-2 sm:text-lg"
         >
           <span>Starlink</span>
           <sup className="ml-0.5 -mt-0.5 text-[0.6em] font-medium leading-none tracking-normal">°</sup>
@@ -96,13 +99,13 @@ export function Header({ activeTab, onTabChange, onGoHome }: HeaderProps) {
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <div ref={popoverRef} className="relative">
             <button
               type="button"
               onClick={() => setPopoverOpen((prev) => !prev)}
               aria-expanded={popoverOpen}
-              className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-line bg-surface px-4 text-xs font-medium text-ink transition-colors hover:border-ink/40 hover:bg-surface-subtle"
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs font-medium text-ink transition-colors hover:border-ink/40 hover:bg-surface-subtle sm:gap-2 sm:px-4"
             >
               <ShieldCheck className="h-4 w-4 shrink-0 text-ok" strokeWidth={1.9} />
               <span className="hidden sm:inline">End-to-End Encrypted</span>

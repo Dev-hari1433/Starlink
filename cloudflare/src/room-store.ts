@@ -234,4 +234,12 @@ export class DurableRoomStore {
     recent.push(nowMs);
     this.failedJoins.set(ip, recent);
   }
+
+  pruneExpiredFailedJoins(nowMs: number = this.now()): void {
+    for (const [ip, timestamps] of this.failedJoins) {
+      const recent = timestamps.filter((ts) => nowMs - ts < FAILED_JOIN_WINDOW_MS);
+      if (recent.length > 0) this.failedJoins.set(ip, recent);
+      else this.failedJoins.delete(ip);
+    }
+  }
 }

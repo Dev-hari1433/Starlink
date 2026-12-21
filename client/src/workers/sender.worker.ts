@@ -122,6 +122,7 @@ export type SenderWorkerCommand =
     }
   | {
       type: 'lan-enqueue-files';
+      batchTag?: number;
       files: Array<{
         fileIndex: number;
         file: File;
@@ -145,6 +146,8 @@ export type SenderWorkerCommand =
   | { type: 'lan-benchmark-start'; totalBytes: number }
   | { type: 'lan-benchmark-stop' }
   | { type: 'lan-close' }
+  | { type: 'pause' }
+  | { type: 'resume' }
   | { type: 'cancel' }
   | { type: 'dispose' };
 
@@ -281,6 +284,7 @@ let pendingPrefetch: PendingPrefetch | null = null;
 
 let pumping = false;
 let deferredHashing = false;
+let webrtcPaused = false;
 let pumpEpoch = 0;
 
 // ---------- Direct Worker LAN TCP Turbo State (512 KB slabs, zero main-thread hop) ----------
@@ -330,6 +334,8 @@ interface LanRequeueSlabRef {
 }
 
 let lanEpoch = 0;
+let lanBatchEpoch = 0;
+let lanActiveBatchTag = 0;
 let lanCipher: LanFrameCipher | null = null;
 let lanLanes = new Map<number, WorkerLanLane>();
 let lanHighWaterBytes = 8 * 1024 * 1024;
@@ -403,6 +409,7 @@ function resetWebRtcState(): void {
   pendingPrefetch = null;
   pumping = false;
   deferredHashing = false;
+  webrtcPaused = false;
 }
 
 function setLanWaitingForDrain(waiting: boolean): void {
@@ -469,6 +476,8 @@ function emitLanTelemetry(force = false): void {
 
 function closeLanSockets(): void {
   lanEpoch += 1;
+  lanBatchEpoch += 1;
+  lanActiveBatchTag = 0;
   setLanWaitingForDrain(false);
   lanBenchmark = null;
   lanCachedReadBlock = null;
@@ -532,11 +541,12 @@ function pickBestLanLane(openLanes: WorkerLanLane[], startCursor: number): { lan
   return { lane: bestLane, nextCursor: (bestIdx + 1) % openLanes.length };
 }
 
-function finalizeLanJobHash(job: LanFileJob, epoch: number): void {
+function finalizeLanJobHash(job: LanFileJob, epoch: number, batchGen: number): void {
   if (!job.verifyIntegrity || job.hashEmitted) return;
   job.hashEmitted = true;
 
   if (job.file.size === 0) {
+    if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
     ctx.postMessage({
       type: 'file-hash',
       fileIndex: job.fileIndex,
@@ -550,6 +560,7 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number): void {
   if (!isHardwareHashSupported()) {
     job.merkle?.clear();
     job.merkle = null;
+    if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
     ctx.postMessage({
       type: 'file-hash',
       fileIndex: job.fileIndex,
@@ -565,7 +576,7 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number): void {
     job.merkle = null;
     void merkle.finalizeRootHex().then(
       (sha256) => {
-        if (epoch !== lanEpoch) return;
+        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
         ctx.postMessage({
           type: 'file-hash',
           fileIndex: job.fileIndex,
@@ -575,7 +586,7 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number): void {
         });
       },
       (err: unknown) => {
-        if (epoch !== lanEpoch) return;
+        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
         ctx.postMessage({
           type: 'error',
           fileIndex: job.fileIndex,
@@ -593,13 +604,14 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number): void {
     try {
       const m = new BlockMerkleAccumulator(file.size, 1, MERKLE_BLOCK_BYTES);
       for (let off = 0; off < file.size; off += MERKLE_BLOCK_BYTES) {
-        if (epoch !== lanEpoch) return;
+        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
         const end = Math.min(off + MERKLE_BLOCK_BYTES, file.size);
         const buf = await file.slice(off, end).arrayBuffer();
+        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
         m.pushSlice(off, new Uint8Array(buf));
       }
       const sha256 = await m.finalizeRootHex();
-      if (epoch !== lanEpoch) return;
+      if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
       ctx.postMessage({
         type: 'file-hash',
         fileIndex,
@@ -608,7 +620,7 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number): void {
         hashScheme: 'merkle-4m',
       });
     } catch (err) {
-      if (epoch !== lanEpoch) return;
+      if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
       ctx.postMessage({
         type: 'error',
         fileIndex,
@@ -680,9 +692,11 @@ async function pumpLanDirect(): Promise<void> {
   lanPumping = true;
   lanRepumpPending = false;
   const epoch = lanEpoch;
+  const batchGen = lanBatchEpoch;
+  const batchTag = lanActiveBatchTag;
 
   try {
-    while (epoch === lanEpoch && !lanPaused && lanCipher) {
+    while (epoch === lanEpoch && batchGen === lanBatchEpoch && !lanPaused && lanCipher) {
       const openLanes = getOpenLanLanes();
       if (openLanes.length === 0) {
         setLanWaitingForDrain(false);
@@ -710,7 +724,7 @@ async function pumpLanDirect(): Promise<void> {
         }
         const safeEnd = Math.min(ref.endOffset, requeueJob.file.size);
         const raw = await requeueJob.file.slice(ref.startOffset, safeEnd).arrayBuffer();
-        if (epoch !== lanEpoch || lanPaused || !lanCipher) return;
+        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch || lanPaused || !lanCipher) return;
 
         const retryOpen = getOpenLanLanes();
         const picked = pickBestLanLane(retryOpen, lanRrCursor);
@@ -734,16 +748,17 @@ async function pumpLanDirect(): Promise<void> {
         lane.inFlightBytes += payloadLength;
         lane.enqueuedBytes += payloadLength;
 
-        void cipher.encrypt(LAN_FRAME_SLAB, lane.laneId, plainFrame).then(
+        void cipher.encrypt(LAN_FRAME_SLAB, lane.laneId, plainFrame, batchTag).then(
           (packet) => {
-            if (epoch === lanEpoch && lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
+            if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
+            if (lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
               lane.ws.send(packet);
-            } else if (epoch === lanEpoch) {
+            } else {
               enqueueLanRequeueSlab(ref.fileIndex, ref.startOffset, safeEnd);
             }
           },
           (err: unknown) => {
-            if (epoch === lanEpoch) {
+            if (epoch === lanEpoch && batchGen === lanBatchEpoch) {
               ctx.postMessage({
                 type: 'error',
                 fileIndex: ref.fileIndex,
@@ -754,7 +769,7 @@ async function pumpLanDirect(): Promise<void> {
         ).finally(() => {
           lane.inFlightEncrypts = Math.max(0, lane.inFlightEncrypts - 1);
           lane.inFlightBytes = Math.max(0, lane.inFlightBytes - payloadLength);
-          if (epoch === lanEpoch && !lanPaused) {
+          if (epoch === lanEpoch && !lanPaused && (lanJobs.length > 0 || lanRequeueSlabs.length > 0)) {
             void pumpLanDirect();
           }
         });
@@ -777,7 +792,7 @@ async function pumpLanDirect(): Promise<void> {
           fileIndex: job.fileIndex,
           totalBytes: job.file.size,
         });
-        finalizeLanJobHash(job, epoch);
+        finalizeLanJobHash(job, epoch, batchGen);
         continue;
       }
 
@@ -809,7 +824,7 @@ async function pumpLanDirect(): Promise<void> {
         const startByte = job.nextOffset;
         const endByte = Math.min(startByte + configuredReadSlabBytes, job.file.size);
         const raw = await job.file.slice(startByte, endByte).arrayBuffer();
-        if (epoch !== lanEpoch || lanPaused) return;
+        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch || lanPaused || !lanCipher) return;
         block = {
           fileIndex: job.fileIndex,
           startByte,
@@ -830,7 +845,7 @@ async function pumpLanDirect(): Promise<void> {
 
       const cipher = lanCipher;
       let sentAnyInBlock = false;
-      while (job.nextOffset < block.endByte && epoch === lanEpoch && !lanPaused) {
+      while (job.nextOffset < block.endByte && epoch === lanEpoch && batchGen === lanBatchEpoch && !lanPaused) {
         const slabStart = job.nextOffset;
         const slabEnd = Math.min(slabStart + lanSlabBytes, block.endByte);
         if (slabEnd > job.maxByteOffset) {
@@ -864,29 +879,32 @@ async function pumpLanDirect(): Promise<void> {
         const useCompression = !job.compressor.isBypassed;
         const sendPromise = useCompression
           ? job.compressor.compress(payload).then((res) => {
+              if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return null;
               const msgType = res.compressed ? LAN_FRAME_SLAB_COMPRESSED : LAN_FRAME_SLAB;
               const plainFrame = res.compressed
                 ? encodeCompressedLanSlabFrame(job.fileIndex, slabStart, res.rawBytes, res.bytes)
                 : encodeLanSlabFrame(job.fileIndex, slabStart, payload);
-              return cipher.encrypt(msgType, lane.laneId, plainFrame);
+              return cipher.encrypt(msgType, lane.laneId, plainFrame, batchTag);
             })
           : cipher.encrypt(
               LAN_FRAME_SLAB,
               lane.laneId,
               encodeLanSlabFrame(job.fileIndex, slabStart, payload),
+              batchTag,
             );
 
         void sendPromise.then(
           (packet) => {
-            if (epoch === lanEpoch && lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
+            if (!packet || epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
+            if (lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
               lane.ws.send(packet);
-            } else if (epoch === lanEpoch) {
+            } else {
               // Lane closed while encrypting — recover exact byte range from disk.
               enqueueLanRequeueSlab(job.fileIndex, slabStart, slabEnd);
             }
           },
           (err: unknown) => {
-            if (epoch === lanEpoch) {
+            if (epoch === lanEpoch && batchGen === lanBatchEpoch) {
               ctx.postMessage({
                 type: 'error',
                 fileIndex: job.fileIndex,
@@ -897,7 +915,7 @@ async function pumpLanDirect(): Promise<void> {
         ).finally(() => {
           lane.inFlightEncrypts = Math.max(0, lane.inFlightEncrypts - 1);
           lane.inFlightBytes = Math.max(0, lane.inFlightBytes - payloadLength);
-          if (epoch === lanEpoch && !lanPaused) {
+          if (epoch === lanEpoch && !lanPaused && (lanJobs.length > 0 || lanRequeueSlabs.length > 0)) {
             void pumpLanDirect();
           }
         });
@@ -915,7 +933,7 @@ async function pumpLanDirect(): Promise<void> {
           fileIndex: job.fileIndex,
           totalBytes: job.file.size,
         });
-        finalizeLanJobHash(job, epoch);
+        finalizeLanJobHash(job, epoch, batchGen);
       }
 
       emitLanTelemetry(false);
@@ -924,7 +942,7 @@ async function pumpLanDirect(): Promise<void> {
       }
     }
   } catch (err) {
-    if (epoch === lanEpoch) {
+    if (epoch === lanEpoch && batchGen === lanBatchEpoch) {
       ctx.postMessage({
         type: 'error',
         fileIndex: null,
@@ -934,9 +952,11 @@ async function pumpLanDirect(): Promise<void> {
   } finally {
     if (epoch === lanEpoch) {
       lanPumping = false;
-      if (lanRepumpPending && !lanPaused && lanCipher) {
+      if (lanRepumpPending && !lanPaused && lanCipher && (lanJobs.length > 0 || lanRequeueSlabs.length > 0)) {
         lanRepumpPending = false;
         void pumpLanDirect();
+      } else {
+        lanRepumpPending = false;
       }
     }
   }
@@ -1193,7 +1213,7 @@ async function readSuperBlock(
 }
 
 function canRunDeferredHashes(): boolean {
-  return !pumping && streamQueue.length === 0 && requeueQueue.length === 0;
+  return !webrtcPaused && !pumping && streamQueue.length === 0 && requeueQueue.length === 0;
 }
 
 async function runDeferredHashLoop(epoch: number): Promise<void> {
@@ -1460,7 +1480,7 @@ async function processRequeueBatch(
   let requeueScratchBlock: CachedSuperBlock | null = null;
   let batchBytes = 0;
 
-  while (requeueQueue.length > 0 && epoch === pumpEpoch) {
+  while (requeueQueue.length > 0 && epoch === pumpEpoch && !webrtcPaused) {
     const item = requeueQueue.shift()!;
     requeueKeySet.delete(makeRequeueKey(item.fileIndex, item.chunkIndex));
 
@@ -1494,6 +1514,14 @@ async function processRequeueBatch(
         const blockEnd = Math.min(blockStart + getBlockSpanBytes(entry.chunkSize), entry.file.size);
         const rawBlock = await entry.file.slice(blockStart, blockEnd).arrayBuffer();
         if (epoch !== pumpEpoch) return false;
+        if (webrtcPaused) {
+          const key = makeRequeueKey(item.fileIndex, item.chunkIndex);
+          if (!requeueKeySet.has(key)) {
+            requeueKeySet.add(key);
+            requeueQueue.unshift(item);
+          }
+          break;
+        }
         requeueScratchBlock = {
           fileIndex: entry.fileIndex,
           file: entry.file,
@@ -1508,6 +1536,14 @@ async function processRequeueBatch(
       } else {
         const rawSlice = await entry.file.slice(chunkStart, chunkEnd).arrayBuffer();
         if (epoch !== pumpEpoch) return false;
+        if (webrtcPaused) {
+          const key = makeRequeueKey(item.fileIndex, item.chunkIndex);
+          if (!requeueKeySet.has(key)) {
+            requeueKeySet.add(key);
+            requeueQueue.unshift(item);
+          }
+          break;
+        }
         payload = new Uint8Array(rawSlice);
       }
     }
@@ -1534,18 +1570,18 @@ async function processRequeueBatch(
 }
 
 async function pump(): Promise<void> {
-  if (pumping) return;
+  if (pumping || webrtcPaused) return;
   pumping = true;
   const epoch = pumpEpoch;
   let errorFileIndex: number | null = null;
 
   try {
-    while (epoch === pumpEpoch) {
+    while (epoch === pumpEpoch && !webrtcPaused) {
       if (requeueQueue.length > 0) {
         const ok = await processRequeueBatch(epoch, (fileIndex) => {
           errorFileIndex = fileIndex;
         });
-        if (!ok) return;
+        if (!ok || webrtcPaused) return;
         continue;
       }
 
@@ -1572,7 +1608,7 @@ async function pump(): Promise<void> {
         return;
       }
       const block = await readSuperBlock(entry, startByte, epoch);
-      if (!block) return;
+      if (!block || webrtcPaused) return;
 
       hashSequentialBlockInline(entry, block, epoch);
       scheduleLookaheadPrefetch(entry, block.endByte, epoch);
@@ -1645,7 +1681,7 @@ async function pump(): Promise<void> {
         const firstSpec = chunkSpecs[0]!;
         const firstSlice = block.bytes.subarray(firstSpec.rawStart, firstSpec.rawStart + firstSpec.payloadLength);
         const firstComp = await entry.compressor.compress(firstSlice);
-        if (epoch !== pumpEpoch) return;
+        if (epoch !== pumpEpoch || webrtcPaused) return;
         compressedRawBytes += firstComp.rawBytes;
         compressedWireBytes += firstComp.wireBytes;
         const firstFrame = firstComp.compressed
@@ -1662,6 +1698,22 @@ async function pump(): Promise<void> {
         const COMP_CONCURRENCY = 8;
         if (!entry.compressor.isBypassed && chunkSpecs.length > 1) {
           for (let i = 1; i < chunkSpecs.length; i += COMP_CONCURRENCY) {
+            if (epoch !== pumpEpoch || webrtcPaused) return;
+            if (entry.compressor.isBypassed) {
+              for (let j = i; j < chunkSpecs.length; j++) {
+                const spec = chunkSpecs[j]!;
+                const rawSlice = block.bytes.subarray(spec.rawStart, spec.rawStart + spec.payloadLength);
+                const frame = encodeChunkFrame(entry.fileIndex, spec.chunkIndex, rawSlice);
+                transferables.push(frame);
+                chunks.push({
+                  fileIndex: entry.fileIndex,
+                  chunkIndex: spec.chunkIndex,
+                  payloadLength: spec.payloadLength,
+                  frame,
+                });
+              }
+              break;
+            }
             const sliceSpecs = chunkSpecs.slice(i, i + COMP_CONCURRENCY);
             const results = await Promise.all(
               sliceSpecs.map(async (spec) => {
@@ -1670,7 +1722,7 @@ async function pump(): Promise<void> {
                 return { spec, rawSlice, comp };
               }),
             );
-            if (epoch !== pumpEpoch) return;
+            if (epoch !== pumpEpoch || webrtcPaused) return;
             for (const { spec, rawSlice, comp } of results) {
               compressedRawBytes += comp.rawBytes;
               compressedWireBytes += comp.wireBytes;
@@ -1718,6 +1770,7 @@ async function pump(): Promise<void> {
         });
       }
 
+      if (epoch !== pumpEpoch || webrtcPaused) return;
       entry.nextChunkIndex = startChunkIndex + chunks.length;
       if (
         cachedBlock === block &&
@@ -1829,8 +1882,16 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
     }
 
     case 'lan-enqueue-files': {
+      lanBatchEpoch += 1;
+      lanActiveBatchTag =
+        typeof cmd.batchTag === 'number' && Number.isInteger(cmd.batchTag)
+          ? cmd.batchTag & 0x07
+          : 0;
+      lanRequeueSlabs = [];
+      lanRequeueKeys.clear();
       lanCachedReadBlock = null;
       lanPaused = false;
+      lanRepumpPending = false;
       for (const lane of lanLanes.values()) {
         lane.enqueuedBytes = 0;
       }
@@ -1884,6 +1945,8 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
       return;
 
     case 'lan-cancel':
+      lanBatchEpoch += 1;
+      lanActiveBatchTag = 0;
       setLanWaitingForDrain(false);
       lanPaused = false;
       lanRepumpPending = false;
@@ -2103,7 +2166,9 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
         remainingBytes: maxBytes,
         sentAny: false,
       });
-      void pump();
+      if (!webrtcPaused) {
+        void pump();
+      }
       return;
     }
 
@@ -2126,9 +2191,23 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
         requeueQueue.push({ fileIndex: ref.fileIndex, chunkIndex: ref.chunkIndex });
         added = true;
       }
-      if (added) void pump();
+      if (added && !webrtcPaused) void pump();
       return;
     }
+
+    case 'pause':
+      webrtcPaused = true;
+      pullQueue = [];
+      return;
+
+    case 'resume':
+      webrtcPaused = false;
+      if (requeueQueue.length > 0 || (pullQueue.length > 0 && streamQueue.length > 0)) {
+        void pump();
+      } else {
+        maybeStartDeferredHashes();
+      }
+      return;
 
     case 'cancel':
       resetWebRtcState();

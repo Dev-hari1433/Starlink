@@ -3,6 +3,26 @@ import type { AuthMode, FileManifestItem, NetworkMode, PeerRole, TransferItemKin
 
 export type StorageBackendKind = 'fsa' | 'opfs' | 'sw-stream' | 'memory';
 
+export type TransferState =
+  | 'idle'
+  | 'pairing'
+  | 'connecting'
+  | 'ready'
+  | 'offering'
+  | 'transferring'
+  | 'paused'
+  | 'reconnecting'
+  | 'verifying'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export type BatchOutcome = 'completed' | 'cancelled' | 'declined' | 'error';
+
+export type PauseOrigin = 'local' | 'remote' | 'reconnect';
+
+export type WorkerLifecycleState = 'idle' | 'active' | 'paused' | 'terminated';
+
 export type SessionPhase =
   | 'idle'
   | 'connecting-signaling'
@@ -112,6 +132,12 @@ export interface LiveTelemetry {
   finalizing?: boolean;
   finalizeElapsedMs?: number | null;
   storageFallbackReason?: string | null;
+  iceConnectionState: string;
+  connectionState: string;
+  candidatePairSummary: string | null;
+  senderWorkerState: WorkerLifecycleState;
+  receiverWorkerState: WorkerLifecycleState;
+  lastErrorReason: string | null;
   lanes: LaneTelemetry[];
 }
 
@@ -153,6 +179,7 @@ export interface PendingOffer {
   sctpMaxMessageSize?: number;
   preferredChunkSize?: number;
   orderedChannels?: boolean;
+  lanBatchTag?: number;
   storageWarning?: string;
   storageBlockedReason?: string;
 }
@@ -167,6 +194,15 @@ export interface SessionSnapshot {
   mode: NetworkMode;
   authMode: AuthMode;
   phase: SessionPhase;
+  transferState: TransferState;
+  lastBatchOutcome: BatchOutcome | null;
+  canSend: boolean;
+  canPause: boolean;
+  canResume: boolean;
+  canRetry: boolean;
+  canCancel: boolean;
+  canEndSession: boolean;
+  isBatchInFlight: boolean;
   roomId: string | null;
   sessionSecret: string | null;
   shareUrl: string | null;
@@ -198,7 +234,7 @@ export interface SessionSnapshot {
   receivedClearedAll: boolean;
   batchActive: boolean;
   paused: boolean;
-  pausedBy: 'local' | 'remote' | 'reconnect' | null;
+  pausedBy: PauseOrigin | null;
   reconnectAttempt: number;
   reconnectMaxAttempts: number;
   reconnectCountdownSec: number | null;

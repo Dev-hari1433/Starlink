@@ -343,6 +343,7 @@ describe('clipboard helpers & universal delete', () => {
       internal.postReceiver = (cmd) => workerMessages.push(cmd);
       internal.state.role = 'receiver';
       internal.state.phase = 'connected';
+      internal.state.transferState = 'completed';
       internal.state.transfers = [
         {
           id: 'ram-id',

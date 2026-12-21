@@ -114,6 +114,7 @@ export type ControlMessage =
       sctpMaxMessageSize?: number;
       preferredChunkSize?: number;
       orderedChannels?: boolean;
+      lanBatchTag?: number;
     }
   | {
       type: 'accept';

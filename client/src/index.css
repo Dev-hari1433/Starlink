@@ -18,6 +18,7 @@
   --color-accent: var(--fd-accent);
   --color-accent-hover: var(--fd-accent-hover);
   --color-accent-soft: var(--fd-accent-soft);
+  --color-accent-text: var(--fd-accent-text);
   --color-accent-ink: var(--fd-accent-ink);
   --color-ok: var(--fd-ok);
   --color-ok-soft: var(--fd-ok-soft);
@@ -42,11 +43,12 @@
   --fd-accent: #0b2bd6;
   --fd-accent-hover: #0822b0;
   --fd-accent-soft: #eef1ff;
+  --fd-accent-text: #0b2bd6;
   --fd-accent-ink: #ffffff;
 
   --fd-ok: #047857;
   --fd-ok-soft: #e6f4ee;
-  --fd-warn: #b45309;
+  --fd-warn: #9a4606;
   --fd-warn-soft: #fef3dc;
   --fd-danger: #be123c;
   --fd-danger-soft: #fce8ee;
@@ -68,11 +70,12 @@
   --fd-line-strong: #3a3a3c;
   --fd-ink: #ffffff;
   --fd-ink-secondary: #d4d4d8;
-  --fd-ink-muted: #8e8e93;
+  --fd-ink-muted: #9a9aa2;
 
   --fd-accent: #2f5bff;
   --fd-accent-hover: #4770ff;
-  --fd-accent-soft: rgba(47, 91, 255, 0.16);
+  --fd-accent-soft: rgba(47, 91, 255, 0.2);
+  --fd-accent-text: #86a7ff;
   --fd-accent-ink: #ffffff;
 
   --fd-ok: #34d399;
@@ -90,6 +93,10 @@
 }
 
 @layer base {
+  html {
+    scroll-padding-top: 6rem;
+  }
+
   html,
   body {
     overflow-x: clip;
@@ -112,72 +119,74 @@
   }
 }
 
-/* Meridian daylight radial wash for the inside app canvas */
-.fd-canvas-backdrop {
-  background-color: var(--fd-canvas);
-  background-image:
-    linear-gradient(to bottom, transparent 40%, var(--fd-canvas) 95%),
-    radial-gradient(75% 58% at 52% 0%, var(--fd-canvas) 22%, var(--fd-backdrop-wash));
-  background-repeat: no-repeat;
-}
+@layer components {
+  /* Meridian daylight radial wash for the inside app canvas */
+  .fd-canvas-backdrop {
+    background-color: var(--fd-canvas);
+    background-image:
+      linear-gradient(to bottom, transparent 40%, var(--fd-canvas) 95%),
+      radial-gradient(75% 58% at 52% 0%, var(--fd-canvas) 22%, var(--fd-backdrop-wash));
+    background-repeat: no-repeat;
+  }
 
-.fd-stage-shadow {
-  box-shadow: var(--fd-shadow-stage);
-}
+  .fd-stage-shadow {
+    box-shadow: var(--fd-shadow-stage);
+  }
 
-.fd-float-shadow {
-  box-shadow: var(--fd-shadow-float);
-}
+  .fd-float-shadow {
+    box-shadow: var(--fd-shadow-float);
+  }
 
-.fd-cobalt-shadow {
-  box-shadow: var(--fd-shadow-cobalt);
-}
+  .fd-cobalt-shadow {
+    box-shadow: var(--fd-shadow-cobalt);
+  }
 
-.fd-sticker-icon {
-  box-shadow: var(--fd-shadow-sticker);
-}
+  .fd-sticker-icon {
+    box-shadow: var(--fd-shadow-sticker);
+  }
 
-/* Signature Meridian cobalt pill button with optional circular arrow badge */
-.fd-btn-cobalt {
-  background-color: var(--fd-accent);
-  color: var(--fd-accent-ink);
-  border-radius: 9999px;
-  box-shadow: var(--fd-shadow-cobalt);
-  transition: background-color 220ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
-}
+  /* Signature Meridian cobalt pill button with optional circular arrow badge */
+  .fd-btn-cobalt {
+    background-color: var(--fd-accent);
+    color: var(--fd-accent-ink);
+    border-radius: 9999px;
+    box-shadow: var(--fd-shadow-cobalt);
+    transition: background-color 220ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+  }
 
-.fd-btn-cobalt:hover:not(:disabled) {
-  background-color: var(--fd-accent-hover);
-}
+  .fd-btn-cobalt:hover:not(:disabled) {
+    background-color: var(--fd-accent-hover);
+  }
 
-.fd-btn-cobalt:active:not(:disabled) {
-  transform: scale(0.975);
-}
+  .fd-btn-cobalt:active:not(:disabled) {
+    transform: scale(0.975);
+  }
 
-.fd-btn-ink {
-  background-color: var(--fd-ink);
-  color: var(--fd-canvas);
-  border-radius: 9999px;
-  transition: opacity 200ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-}
+  .fd-btn-ink {
+    background-color: var(--fd-ink);
+    color: var(--fd-canvas);
+    border-radius: 9999px;
+    transition: opacity 200ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
 
-.fd-btn-ink:hover:not(:disabled) {
-  opacity: 0.88;
-}
+  .fd-btn-ink:hover:not(:disabled) {
+    opacity: 0.88;
+  }
 
-.fd-btn-ink:active:not(:disabled) {
-  transform: scale(0.975);
+  .fd-btn-ink:active:not(:disabled) {
+    transform: scale(0.975);
+  }
+
+  .fd-ticket-perforation {
+    background-image: linear-gradient(to right, var(--fd-line-strong) 50%, transparent 50%);
+    background-size: 8px 1px;
+    background-repeat: repeat-x;
+    height: 1px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
-}
-
-.fd-ticket-perforation {
-  background-image: linear-gradient(to right, var(--fd-line-strong) 50%, transparent 50%);
-  background-size: 8px 1px;
-  background-repeat: repeat-x;
-  height: 1px;
 }
 
 @keyframes fd-beam-flow {

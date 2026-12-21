@@ -189,4 +189,48 @@ describe('hosted throughput server features', () => {
     assert.equal(LAN_PIPE_HIGH_WATER_BYTES, 16 * 1024 * 1024);
     assert.equal(LAN_PIPE_LOW_WATER_BYTES, 4 * 1024 * 1024);
   });
+
+  it('enforces CORS headers, OPTIONS preflight, and STUN URL sanitization on /health and /api/ice-config', async () => {
+    const server = createSignalingServer({
+      port: 0,
+      host: '127.0.0.1',
+      allowedOrigins: ['https://app.example'],
+      defaultStunUrls: ['stun://stun.cloudflare.com:3478', 'https://invalid.example', 'stun.l.google.com:19302'],
+    });
+    const { port } = await server.start();
+    try {
+      const optRes = await fetch(`http://127.0.0.1:${port}/api/ice-config`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://app.example' },
+      });
+      assert.equal(optRes.status, 204);
+      assert.equal(optRes.headers.get('access-control-allow-origin'), 'https://app.example');
+      assert.equal(optRes.headers.get('vary'), 'Origin');
+
+      const deniedRes = await fetch(`http://127.0.0.1:${port}/health`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      assert.equal(deniedRes.status, 200);
+      assert.equal(deniedRes.headers.get('access-control-allow-origin'), null);
+      assert.equal(deniedRes.headers.get('vary'), 'Origin');
+
+      const iceRes = await fetch(`http://127.0.0.1:${port}/api/ice-config`, {
+        headers: { Origin: 'https://app.example' },
+      });
+      assert.equal(iceRes.status, 200);
+      assert.equal(iceRes.headers.get('access-control-allow-origin'), 'https://app.example');
+      const iceJson = (await iceRes.json()) as {
+        iceServers: Array<{ urls: string[] }>;
+        turnEnabled: boolean;
+        ttlSeconds: number;
+      };
+      assert.equal(iceJson.turnEnabled, false);
+      assert.equal(iceJson.ttlSeconds, 0);
+      assert.deepEqual(iceJson.iceServers, [
+        { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
 });

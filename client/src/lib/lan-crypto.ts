@@ -247,6 +247,7 @@ export class LanFrameCipher {
     msgType: LanFrameMsgType,
     laneId: number,
     plaintext: ArrayBuffer | Uint8Array,
+    batchTag = 0,
   ): Promise<ArrayBuffer> {
     const seq = this.counters.get(laneId) ?? 0;
     this.counters.set(laneId, seq + 1);
@@ -254,7 +255,7 @@ export class LanFrameCipher {
     const header = new Uint8Array(LAN_FRAME_HEADER_BYTES);
     header[0] = msgType;
     header.set(this.salt, 1);
-    header[5] = this.roleBit | (msgType & 0x0f);
+    header[5] = this.roleBit | ((batchTag & 0x07) << 4) | (msgType & 0x0f);
     header[6] = laneId & 0xff;
     // Write 48-bit monotonic counter into bytes 7..12 (big-endian)
     const high = Math.floor(seq / 0x1_0000_0000);
@@ -284,12 +285,15 @@ export class LanFrameCipher {
     return packet.buffer;
   }
 
-  async decrypt(packet: ArrayBuffer): Promise<{ msgType: number; plaintext: ArrayBuffer }> {
+  async decrypt(
+    packet: ArrayBuffer,
+  ): Promise<{ msgType: number; batchTag: number; plaintext: ArrayBuffer }> {
     if (packet.byteLength < LAN_FRAME_HEADER_BYTES + AES_GCM_TAG_BYTES) {
       throw new Error('Encrypted LAN frame is truncated.');
     }
     const header = new Uint8Array(packet, 0, LAN_FRAME_HEADER_BYTES);
     const msgType = header[0];
+    const batchTag = (header[5]! >>> 4) & 0x07;
     if (
       msgType !== LAN_FRAME_CONTROL &&
       msgType !== LAN_FRAME_CHUNK &&
@@ -310,6 +314,6 @@ export class LanFrameCipher {
       this.key,
       ciphertext,
     );
-    return { msgType, plaintext };
+    return { msgType, batchTag, plaintext };
   }
 }

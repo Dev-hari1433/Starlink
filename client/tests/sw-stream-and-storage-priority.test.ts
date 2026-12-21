@@ -268,6 +268,7 @@ describe('multi-GB disk streaming across desktop Chromium, Firefox Private, and 
       };
       try {
         internal.state.role = 'receiver';
+        internal.state.transferState = 'offering';
         internal.state.pendingOffer = {
           batchId: 'b-insecure',
           files: [

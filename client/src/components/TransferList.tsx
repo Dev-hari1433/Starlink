@@ -33,13 +33,18 @@ import {
 import { formatBytes, formatSpeed } from '../lib/format.js';
 import { formatEta, formatMbps } from '../lib/telemetry.js';
 import type { SpeedUnit } from '../store/useTransferStore.js';
-import type { TransferItem } from '../types/transfer.js';
+import type { TransferItem, TransferState } from '../types/transfer.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 
 export interface TransferListProps {
   items: TransferItem[];
   batchActive: boolean;
+  transferState?: TransferState;
   paused?: boolean;
+  canPause?: boolean;
+  canResume?: boolean;
+  canCancel?: boolean;
+  showBatchControls?: boolean;
   speedUnit: SpeedUnit;
   role?: 'sender' | 'receiver';
   showClearedEmpty?: boolean;
@@ -156,7 +161,7 @@ function TextClipboardRow({
             <button
               type="button"
               onClick={() => setExpanded((prev) => !prev)}
-              className="mt-2 inline-flex min-h-[36px] cursor-pointer items-center gap-1 text-xs font-semibold text-accent hover:underline"
+              className="mt-2 inline-flex min-h-[36px] cursor-pointer items-center gap-1 text-xs font-semibold text-accent-text hover:underline"
             >
               {expanded ? (
                 <>
@@ -322,7 +327,7 @@ function TransferRow({
               </span>
               {item.status === 'transferring' && (
                 <>
-                  <span className="tabular-nums font-mono font-medium text-accent">
+                  <span className="tabular-nums font-mono font-medium text-accent-text">
                     {speedUnit === 'MBps'
                       ? formatSpeed(item.speedBytesPerSec)
                       : formatMbps(item.speedMbps)}
@@ -330,20 +335,34 @@ function TransferRow({
                   <span className="tabular-nums font-mono">{formatEta(item.etaSec)}</span>
                 </>
               )}
-              {item.status === 'paused' && <span className="font-medium text-warn">Paused</span>}
+              {item.status === 'paused' && (
+                <span data-testid="transfer-item-status" className="font-medium text-warn">
+                  Paused
+                </span>
+              )}
               {item.status === 'verifying' && (
-                <span className="font-medium text-accent">Verifying…</span>
+                <span data-testid="transfer-item-status" className="font-medium text-accent-text">
+                  Verifying…
+                </span>
               )}
               {item.status === 'awaiting-acceptance' && (
-                <span className="font-medium text-warn">Waiting approval</span>
+                <span data-testid="transfer-item-status" className="font-medium text-warn">
+                  Waiting approval
+                </span>
               )}
-              {item.status === 'queued' && <span>Up next</span>}
+              {item.status === 'queued' && <span data-testid="transfer-item-status">Up next</span>}
               {item.status === 'declined' && (
-                <span className="font-medium text-warn">Declined</span>
+                <span data-testid="transfer-item-status" className="font-medium text-warn">
+                  Declined
+                </span>
               )}
-              {item.status === 'cancelled' && <span>Cancelled</span>}
+              {item.status === 'cancelled' && (
+                <span data-testid="transfer-item-status">Cancelled</span>
+              )}
               {item.status === 'failed' && (
-                <span className="font-medium text-danger">{item.error ?? 'Failed'}</span>
+                <span data-testid="transfer-item-status" className="font-medium text-danger">
+                  {item.error ?? 'Failed'}
+                </span>
               )}
             </div>
             {item.status === 'completed' &&
@@ -478,7 +497,12 @@ function TransferRow({
 export function TransferList({
   items,
   batchActive,
+  transferState,
   paused = false,
+  canPause,
+  canResume,
+  canCancel,
+  showBatchControls = true,
   speedUnit,
   role,
   showClearedEmpty = false,
@@ -597,8 +621,42 @@ export function TransferList({
     }
   };
 
+  const effectiveCanPause =
+    canPause !== undefined
+      ? canPause
+      : transferState !== undefined
+        ? transferState === 'transferring'
+        : batchActive && !paused;
+  const effectiveCanResume =
+    canResume !== undefined
+      ? canResume
+      : transferState !== undefined
+        ? transferState === 'paused'
+        : batchActive && paused;
+  const effectiveCanCancel =
+    canCancel !== undefined
+      ? canCancel
+      : transferState !== undefined
+        ? transferState === 'offering' ||
+          transferState === 'transferring' ||
+          transferState === 'paused' ||
+          transferState === 'reconnecting' ||
+          transferState === 'verifying'
+        : batchActive;
+  const renderControls =
+    showBatchControls &&
+    Boolean(
+      (effectiveCanPause && onPause) ||
+        (effectiveCanResume && onResume) ||
+        (effectiveCanCancel && onCancel),
+    );
+
   return (
-    <section aria-label="Transfer files" className="scroll-mt-24 space-y-3 pt-1">
+    <section
+      aria-label="Transfer files"
+      data-testid="transfer-list"
+      className="scroll-mt-24 space-y-3 pt-1"
+    >
       <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="text-xs font-semibold text-ink-muted">
@@ -635,32 +693,34 @@ export function TransferList({
             </div>
           )}
 
-        {batchActive && (
+        {renderControls && (
           <div className="flex items-center gap-1.5">
-            {paused && onResume ? (
+            {effectiveCanResume && onResume && (
               <button
                 type="button"
+                data-testid="resume-transfer-btn"
                 onClick={onResume}
                 className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full bg-ok-soft px-4 text-xs font-semibold text-ok transition-opacity hover:opacity-85"
               >
                 <Play className="h-3.5 w-3.5" />
                 Resume
               </button>
-            ) : (
-              onPause && (
-                <button
-                  type="button"
-                  onClick={onPause}
-                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full bg-warn-soft px-4 text-xs font-semibold text-warn transition-opacity hover:opacity-85"
-                >
-                  <Pause className="h-3.5 w-3.5" />
-                  Pause
-                </button>
-              )
             )}
-            {onCancel && (
+            {effectiveCanPause && onPause && (
               <button
                 type="button"
+                data-testid="pause-transfer-btn"
+                onClick={onPause}
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full bg-warn-soft px-4 text-xs font-semibold text-warn transition-opacity hover:opacity-85"
+              >
+                <Pause className="h-3.5 w-3.5" />
+                Pause
+              </button>
+            )}
+            {effectiveCanCancel && onCancel && (
+              <button
+                type="button"
+                data-testid="cancel-transfer-btn"
                 onClick={onCancel}
                 className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl border border-line bg-surface px-3 text-xs font-semibold text-ink-secondary transition-colors hover:border-danger/40 hover:bg-danger-soft hover:text-danger"
               >
