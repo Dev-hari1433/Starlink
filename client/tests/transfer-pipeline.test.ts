@@ -586,17 +586,15 @@ describe('transfer-pipeline (4 MB super-blocks, lane striping, coalesced writes,
     assert.equal(ctrl.currentTargetBytes, 16384);
 
     let t = 2000;
-    for (let i = 0; i < 3; i++) {
-      const res = ctrl.record({
-        nowMs: t,
-        rttMs: 45,
-        bytesPerSec: 8 * 1024 * 1024,
-        bufferedAmount: 1024 * 1024,
-        lowWaterBytes: 1024 * 1024,
-      });
-      assert.equal(res.changed, false);
-      t += 2100;
-    }
+    const firstHealthy = ctrl.record({
+      nowMs: t,
+      rttMs: 45,
+      bytesPerSec: 8 * 1024 * 1024,
+      bufferedAmount: 1024 * 1024,
+      lowWaterBytes: 1024 * 1024,
+    });
+    assert.equal(firstHealthy.changed, false);
+    t += 2100;
 
     const up32 = ctrl.record({
       nowMs: t,
@@ -608,7 +606,7 @@ describe('transfer-pipeline (4 MB super-blocks, lane striping, coalesced writes,
     assert.equal(up32.changed, true);
     assert.equal(ctrl.currentTargetBytes, 32768);
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       t += 2100;
       ctrl.record({
         nowMs: t,

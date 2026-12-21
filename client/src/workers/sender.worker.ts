@@ -1619,39 +1619,94 @@ async function pump(): Promise<void> {
 
       const relEnd = Math.min(relStart + batchBytes, block.bytes.byteLength);
       const batchSlice = block.bytes.subarray(relStart, relEnd);
-      const packed = packSuperBlockFrames(
-        entry.fileIndex,
-        startChunkIndex,
-        entry.chunkSize,
-        batchSlice,
-      );
-
       const transferables: Transferable[] = [];
       let compressedRawBytes = 0;
       let compressedWireBytes = 0;
       let chunks: SenderBatchChunk[];
-      if (!entry.compressor.isBypassed && packed.length > 0) {
-        chunks = [];
-        for (let i = 0; i < packed.length; i++) {
-          const item = packed[i]!;
-          const rawStart = relStart + i * entry.chunkSize;
-          const rawSlice = block.bytes.subarray(rawStart, rawStart + item.payloadLength);
-          const comp = await entry.compressor.compress(rawSlice);
-          if (epoch !== pumpEpoch) return;
-          compressedRawBytes += comp.rawBytes;
-          compressedWireBytes += comp.wireBytes;
-          const frame = comp.compressed
-            ? encodeCompressedChunkFrame(entry.fileIndex, item.chunkIndex, comp.rawBytes, comp.bytes)
-            : item.frame;
-          transferables.push(frame);
-          chunks.push({
-            fileIndex: entry.fileIndex,
-            chunkIndex: item.chunkIndex,
-            payloadLength: item.payloadLength,
-            frame,
+      const canCompress = !entry.compressor.isBypassed && batchBytes > 0;
+      if (canCompress) {
+        const chunkSpecs: Array<{ chunkIndex: number; rawStart: number; payloadLength: number }> = [];
+        let relPos = relStart;
+        let idxOffset = 0;
+        while (relPos < relEnd) {
+          const endPos = Math.min(relPos + entry.chunkSize, relEnd);
+          const payloadLength = endPos - relPos;
+          chunkSpecs.push({
+            chunkIndex: startChunkIndex + idxOffset,
+            rawStart: relPos,
+            payloadLength,
           });
+          relPos = endPos;
+          idxOffset += 1;
+        }
+
+        chunks = [];
+        // Test the first chunk serially so incompressible files bypass immediately without extra work.
+        const firstSpec = chunkSpecs[0]!;
+        const firstSlice = block.bytes.subarray(firstSpec.rawStart, firstSpec.rawStart + firstSpec.payloadLength);
+        const firstComp = await entry.compressor.compress(firstSlice);
+        if (epoch !== pumpEpoch) return;
+        compressedRawBytes += firstComp.rawBytes;
+        compressedWireBytes += firstComp.wireBytes;
+        const firstFrame = firstComp.compressed
+          ? encodeCompressedChunkFrame(entry.fileIndex, firstSpec.chunkIndex, firstComp.rawBytes, firstComp.bytes)
+          : encodeChunkFrame(entry.fileIndex, firstSpec.chunkIndex, firstSlice);
+        transferables.push(firstFrame);
+        chunks.push({
+          fileIndex: entry.fileIndex,
+          chunkIndex: firstSpec.chunkIndex,
+          payloadLength: firstSpec.payloadLength,
+          frame: firstFrame,
+        });
+
+        const COMP_CONCURRENCY = 8;
+        if (!entry.compressor.isBypassed && chunkSpecs.length > 1) {
+          for (let i = 1; i < chunkSpecs.length; i += COMP_CONCURRENCY) {
+            const sliceSpecs = chunkSpecs.slice(i, i + COMP_CONCURRENCY);
+            const results = await Promise.all(
+              sliceSpecs.map(async (spec) => {
+                const rawSlice = block.bytes.subarray(spec.rawStart, spec.rawStart + spec.payloadLength);
+                const comp = await entry.compressor.compress(rawSlice);
+                return { spec, rawSlice, comp };
+              }),
+            );
+            if (epoch !== pumpEpoch) return;
+            for (const { spec, rawSlice, comp } of results) {
+              compressedRawBytes += comp.rawBytes;
+              compressedWireBytes += comp.wireBytes;
+              const frame = comp.compressed
+                ? encodeCompressedChunkFrame(entry.fileIndex, spec.chunkIndex, comp.rawBytes, comp.bytes)
+                : encodeChunkFrame(entry.fileIndex, spec.chunkIndex, rawSlice);
+              transferables.push(frame);
+              chunks.push({
+                fileIndex: entry.fileIndex,
+                chunkIndex: spec.chunkIndex,
+                payloadLength: spec.payloadLength,
+                frame,
+              });
+            }
+          }
+        } else if (chunkSpecs.length > 1) {
+          for (let i = 1; i < chunkSpecs.length; i++) {
+            const spec = chunkSpecs[i]!;
+            const rawSlice = block.bytes.subarray(spec.rawStart, spec.rawStart + spec.payloadLength);
+            const frame = encodeChunkFrame(entry.fileIndex, spec.chunkIndex, rawSlice);
+            transferables.push(frame);
+            chunks.push({
+              fileIndex: entry.fileIndex,
+              chunkIndex: spec.chunkIndex,
+              payloadLength: spec.payloadLength,
+              frame,
+            });
+          }
         }
       } else {
+        const packed = packSuperBlockFrames(
+          entry.fileIndex,
+          startChunkIndex,
+          entry.chunkSize,
+          batchSlice,
+        );
         chunks = packed.map((item) => {
           transferables.push(item.frame);
           return {
@@ -1663,7 +1718,7 @@ async function pump(): Promise<void> {
         });
       }
 
-      entry.nextChunkIndex = startChunkIndex + packed.length;
+      entry.nextChunkIndex = startChunkIndex + chunks.length;
       if (
         cachedBlock === block &&
         (entry.nextChunkIndex >= entry.totalChunks ||
@@ -1671,7 +1726,7 @@ async function pump(): Promise<void> {
       ) {
         cachedBlock = null;
       }
-      pull.remainingCount -= packed.length;
+      pull.remainingCount -= chunks.length;
       if (Number.isFinite(pull.remainingBytes)) {
         pull.remainingBytes = Math.max(0, pull.remainingBytes - batchBytes);
       }

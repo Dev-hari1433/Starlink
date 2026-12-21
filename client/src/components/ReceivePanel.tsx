@@ -342,7 +342,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
                   aria-hidden="true"
                   viewBox="0 0 96 96"
                   fill="none"
-                  className="pointer-events-none absolute inset-0 h-full w-full stroke-white/60"
+                  className="pointer-events-none absolute inset-0 h-full w-full stroke-current opacity-60"
                   strokeWidth="2.4"
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -352,7 +352,7 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
                   <path d="M78 64v10a4 4 0 0 1-4 4H64" />
                   <path d="M32 78H22a4 4 0 0 1-4-4V64" />
                 </svg>
-                <Camera className="h-9 w-9 text-white" strokeWidth={1.8} />
+                <Camera className="h-9 w-9 text-canvas" strokeWidth={1.8} />
               </div>
 
               <h2 className="mt-7 text-[28px] font-medium tracking-[-0.035em] text-ink sm:text-[32px]">

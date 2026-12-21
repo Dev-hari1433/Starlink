@@ -203,4 +203,27 @@ describe('ice', () => {
       assert.equal(msg.signal.description.type, 'answer');
     }
   });
+
+  it('normalizes bare STUN/TURN hostnames missing scheme prefix and drops invalid entries', () => {
+    const cfg = buildRtcConfiguration(
+      'wan',
+      {
+        stunUrls: 'stun:stun.cloudflare.com:3478, stun1.l.google.com:19302, http://bad.example',
+      },
+      [
+        {
+          urls: [
+            'stun:stun.cloudflare.com:3478',
+            'stun1.l.google.com:19302',
+            'invalid url with spaces',
+          ],
+        },
+      ],
+    );
+    assert.deepEqual(cfg.iceServers, [
+      {
+        urls: ['stun:stun.cloudflare.com:3478', 'stun:stun1.l.google.com:19302'],
+      },
+    ]);
+  });
 });

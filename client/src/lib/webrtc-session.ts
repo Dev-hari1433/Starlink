@@ -265,10 +265,12 @@ const SAVE_ALL_SPACING_MS = 250;
 const AUX_LANE_CONNECT_TIMEOUT_MS = 15_000;
 const AUX_LANE_STAGGER_MS = 350;
 const WAN_AUX_LANE_STAGGER_MS = 250;
-const WAN_AUX_LANE_ANSWER_WAIT_MS = 1500;
-const AUX_LANE_PREWARM_WAIT_MS = 2500;
+const WAN_AUX_LANE_ANSWER_WAIT_MS = 800;
+const AUX_LANE_PREWARM_WAIT_MS = 350;
 const AUX_LANE_DISCONNECT_GRACE_MS = 2000;
 const LAN_CONNECT_TIMEOUT_MS = 6000;
+const WAN_DIRECT_CONNECT_TIMEOUT_MS = 20_000;
+const MAX_EARLY_SIGNALS = 64;
 const WAN_AUTO_BOOST_CONNECT_TIMEOUT_MS = 4500;
 const CLOUD_PIPE_WAN_CONNECT_TIMEOUT_MS = 10_000;
 const CLOUD_PIPE_LAN_CONNECT_TIMEOUT_MS = 6000;
@@ -288,7 +290,7 @@ const MAX_PULL_CHUNKS = 1024;
 const MIN_REFILL_HEADROOM_BYTES = 1024 * 1024;
 const CHUNK_HEADER_BYTES = 12;
 const BENCHMARK_POOL_SIZE = 4;
-const RECEIVER_IPC_BATCH_SIZE = 8;
+const RECEIVER_IPC_BATCH_SIZE = 16;
 const SIGNALING_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
 function emptySecurity(): SecurityTelemetry {
@@ -433,7 +435,9 @@ export class WebRTCSession {
   private laneErrors = new Map<number, string>();
   private laneScheduler = new LaneScheduler();
   private pendingDispatchQueue: PendingFrame[] = [];
+  private pendingDispatchHead = 0;
   private pendingDispatchBytes = 0;
+  private earlySignals: Array<{ lane: number; signal: SignalPayload }> = [];
   private workerPullInFlightBytes = 0;
   private workerPullInFlightChunks = 0;
   private workerAllFilesSent = false;
@@ -990,6 +994,7 @@ export class WebRTCSession {
       if (activeBatch && !this.isLanTcpActive()) {
         this.postSender({ type: 'cancel' });
         this.pendingDispatchQueue = [];
+        this.pendingDispatchHead = 0;
         this.pendingDispatchBytes = 0;
         this.workerPullInFlightBytes = 0;
         this.workerPullInFlightChunks = 0;
@@ -1338,6 +1343,18 @@ export class WebRTCSession {
       notice: null,
     });
 
+    if (mode === 'wan') {
+      void fetchServerIceConfig()
+        .then((cfg) => {
+          if (cfg && epoch === this.sessionEpoch) {
+            this.serverIceServers = cfg.iceServers;
+            this.cloudPipeAvailable = cfg.cloudPipeEnabled;
+            this.patch({ cloudPipeAvailable: cfg.cloudPipeEnabled });
+          }
+        })
+        .catch(() => {});
+    }
+
     try {
       const signaling = this.createSignalingClient(epoch);
       await signaling.connect();
@@ -1421,6 +1438,18 @@ export class WebRTCSession {
       notice: null,
     });
 
+    if (mode === 'wan') {
+      void fetchServerIceConfig()
+        .then((cfg) => {
+          if (cfg && epoch === this.sessionEpoch) {
+            this.serverIceServers = cfg.iceServers;
+            this.cloudPipeAvailable = cfg.cloudPipeEnabled;
+            this.patch({ cloudPipeAvailable: cfg.cloudPipeEnabled });
+          }
+        })
+        .catch(() => {});
+    }
+
     try {
       const signaling = this.createSignalingClient(epoch);
       await signaling.connect();
@@ -1471,6 +1500,7 @@ export class WebRTCSession {
       }
     }
     this.resetEcdhState();
+    this.earlySignals.length = 0;
     this.auth = emptyAuthState();
     this.patch({
       phase: 'waiting-for-peer',
@@ -2560,6 +2590,7 @@ export class WebRTCSession {
       this.signaling.close();
       this.signaling = null;
     }
+    this.earlySignals.length = 0;
     this.auth = emptyAuthState();
     this.resetEcdhState();
     this.senderReconnectToken = null;
@@ -3848,6 +3879,7 @@ export class WebRTCSession {
 
   private resetDispatchPipeline(): void {
     this.pendingDispatchQueue = [];
+    this.pendingDispatchHead = 0;
     this.pendingDispatchBytes = 0;
     this.workerPullInFlightBytes = 0;
     this.workerPullInFlightChunks = 0;
@@ -3982,6 +4014,24 @@ export class WebRTCSession {
     return { totalDrained: 0, totalBuffered };
   }
 
+  private pendingDispatchCount(): number {
+    return this.pendingDispatchQueue.length - this.pendingDispatchHead;
+  }
+
+  private popPendingDispatchHead(): void {
+    this.pendingDispatchHead += 1;
+    if (this.pendingDispatchHead >= this.pendingDispatchQueue.length) {
+      this.pendingDispatchQueue = [];
+      this.pendingDispatchHead = 0;
+    } else if (
+      this.pendingDispatchHead > 64 &&
+      this.pendingDispatchHead * 2 >= this.pendingDispatchQueue.length
+    ) {
+      this.pendingDispatchQueue = this.pendingDispatchQueue.slice(this.pendingDispatchHead);
+      this.pendingDispatchHead = 0;
+    }
+  }
+
   private dispatchQueuedFrames(): void {
     const activeBatch = this.batch;
     if (
@@ -3993,41 +4043,45 @@ export class WebRTCSession {
       return;
     }
 
-    while (this.pendingDispatchQueue.length > 0) {
-      const head = this.pendingDispatchQueue[0];
+    if (this.isLanTcpActive()) {
+      // LAN TCP Turbo streams directly inside sender.worker.ts.
+      return;
+    }
+
+    const openLanes = this.getOpenDataLanes();
+    if (openLanes.length === 0) {
+      return;
+    }
+
+    const laneMap = new Map<number, LanePeer>();
+    const bufferedAmounts = new Map<number, number>();
+    const thresholdsByLane = new Map<number, { lowWater: number; highWater: number }>();
+    const eligibleIds: number[] = [];
+    let maxHighWater = 0;
+
+    for (const lane of openLanes) {
+      const dc = lane.dataChannel;
+      if (!dc || dc.readyState !== 'open') continue;
+      const thresholds = this.getBackpressureThresholds(lane.pc.sctp?.maxMessageSize);
+      dc.bufferedAmountLowThreshold = thresholds.lowWater;
+      const currentBuffered = dc.bufferedAmount;
+      laneMap.set(lane.laneId, lane);
+      bufferedAmounts.set(lane.laneId, currentBuffered);
+      thresholdsByLane.set(lane.laneId, thresholds);
+      if (currentBuffered < thresholds.highWater) {
+        eligibleIds.push(lane.laneId);
+        if (thresholds.highWater > maxHighWater) maxHighWater = thresholds.highWater;
+      }
+    }
+
+    while (this.pendingDispatchHead < this.pendingDispatchQueue.length) {
+      const head = this.pendingDispatchQueue[this.pendingDispatchHead];
       if (!head || activeBatch.ackedFiles.has(head.fileIndex)) {
         if (head) {
           this.pendingDispatchBytes = Math.max(0, this.pendingDispatchBytes - head.payloadLength);
         }
-        this.pendingDispatchQueue.shift();
+        this.popPendingDispatchHead();
         continue;
-      }
-
-      if (this.isLanTcpActive()) {
-        // LAN TCP Turbo streams directly inside sender.worker.ts.
-        return;
-      }
-
-      const openLanes = this.getOpenDataLanes();
-      if (openLanes.length === 0) {
-        return;
-      }
-
-      const meta = activeBatch.files[head.fileIndex];
-      const eligibleIds: number[] = [];
-      const bufferedAmounts = new Map<number, number>();
-      let maxHighWater = 0;
-
-      for (const lane of openLanes) {
-        const dc = lane.dataChannel;
-        if (!dc || dc.readyState !== 'open') continue;
-        const { lowWater, highWater } = this.getBackpressureThresholds(lane.pc.sctp?.maxMessageSize);
-        dc.bufferedAmountLowThreshold = lowWater;
-        bufferedAmounts.set(lane.laneId, dc.bufferedAmount);
-        if (dc.bufferedAmount < highWater) {
-          eligibleIds.push(lane.laneId);
-          if (highWater > maxHighWater) maxHighWater = highWater;
-        }
       }
 
       if (eligibleIds.length === 0) {
@@ -4035,6 +4089,7 @@ export class WebRTCSession {
         break;
       }
 
+      const meta = activeBatch.files[head.fileIndex];
       const allowStripe = meta
         ? shouldStripeAcrossTurboLanes(meta.size, openLanes.length, meta.chunkSize)
         : openLanes.length > 1;
@@ -4051,30 +4106,43 @@ export class WebRTCSession {
         break;
       }
 
-      const lane = this.lanes.get(chosenLaneId);
+      const lane = laneMap.get(chosenLaneId);
       const dc = lane?.dataChannel;
-      if (!lane || !dc || dc.readyState !== 'open') {
+      const thresholds = thresholdsByLane.get(chosenLaneId);
+      if (!lane || !dc || dc.readyState !== 'open' || !thresholds) {
+        const idx = eligibleIds.indexOf(chosenLaneId);
+        if (idx >= 0) eligibleIds.splice(idx, 1);
         continue;
       }
 
       try {
         dc.send(head.frame);
       } catch (err) {
-        const { lowWater } = this.getBackpressureThresholds(lane.pc.sctp?.maxMessageSize);
-        if (dc.bufferedAmount > lowWater) {
+        const actualBuffered = dc.bufferedAmount;
+        bufferedAmounts.set(chosenLaneId, actualBuffered);
+        if (actualBuffered > thresholds.lowWater) {
+          const idx = eligibleIds.indexOf(chosenLaneId);
+          if (idx >= 0) eligibleIds.splice(idx, 1);
           this.ensureDrainWatcher(lane);
           continue;
         }
         lane.error = err instanceof Error ? err.message : 'DataChannel send failed.';
         console.warn('[Starlink][Lane] dc.send failed while buffer low:', {
           laneId: lane.laneId,
-          bufferedAmount: dc.bufferedAmount,
+          bufferedAmount: actualBuffered,
           error: lane.error,
         });
         break;
       }
 
-      this.pendingDispatchQueue.shift();
+      const nextBuffered = dc.bufferedAmount;
+      bufferedAmounts.set(chosenLaneId, nextBuffered);
+      if (nextBuffered >= thresholds.highWater) {
+        const idx = eligibleIds.indexOf(chosenLaneId);
+        if (idx >= 0) eligibleIds.splice(idx, 1);
+      }
+
+      this.popPendingDispatchHead();
       this.pendingDispatchBytes = Math.max(0, this.pendingDispatchBytes - head.payloadLength);
 
       this.laneScheduler.recordDispatched(lane.laneId, {
@@ -4085,7 +4153,7 @@ export class WebRTCSession {
       this.recordSentFrame(lane, head.fileIndex, head.chunkIndex, head.payloadLength);
     }
 
-    // Keep the worker prefetch window filled continuously even while lanes drain 8 MB -> 2 MB.
+    // Keep the worker prefetch window filled continuously even while lanes drain.
     this.maybePullFromWorker();
   }
 
@@ -4495,6 +4563,7 @@ export class WebRTCSession {
   private async beginEcdhAuth(epoch: number): Promise<void> {
     const roomId = this.state.roomId;
     if (!roomId || !this.signaling?.isOpen) return;
+    this.earlySignals.length = 0;
     this.auth = emptyAuthState();
     this.resetEcdhState();
     try {
@@ -4732,7 +4801,14 @@ export class WebRTCSession {
       }
 
       case 'signal': {
-        if (!this.auth.remoteMacVerified || !this.auth.remoteConfirmedUs) {
+        if (
+          !this.auth.remoteMacVerified ||
+          !this.auth.remoteConfirmedUs ||
+          (this.state.authMode === 'ecdh' && !this.sasApprovedBySender)
+        ) {
+          if (this.earlySignals.length < MAX_EARLY_SIGNALS) {
+            this.earlySignals.push({ lane: msg.lane ?? 0, signal: msg.signal });
+          }
           return;
         }
         if (this.isLanTcpActive()) {
@@ -4769,7 +4845,8 @@ export class WebRTCSession {
         this.batch = null;
         this.resetDispatchPipeline();
         this.resetAllLanes();
-        this.auth = emptyAuthState();
+        this.earlySignals.length = 0;
+    this.auth = emptyAuthState();
 
         if (this.state.role === 'sender') {
           this.resetEcdhState();
@@ -4816,7 +4893,8 @@ export class WebRTCSession {
         this.resetDispatchPipeline();
         this.resetAllLanes();
         this.resetEcdhState();
-        this.auth = emptyAuthState();
+        this.earlySignals.length = 0;
+    this.auth = emptyAuthState();
         const errorKind: SessionErrorKind =
           msg.code === 'ROOM_NOT_FOUND' ||
           msg.code === 'INVALID_ROOM_ID' ||
@@ -4870,6 +4948,7 @@ export class WebRTCSession {
     const roomId = this.state.roomId;
     if (!roomId || !this.signaling?.isOpen) return;
 
+    this.earlySignals.length = 0;
     this.auth = emptyAuthState();
     const localNonce = generateNonce();
     this.auth.localNonce = localNonce;
@@ -4916,7 +4995,8 @@ export class WebRTCSession {
           code: 'AUTH_FAILED',
           message: 'Peer failed HMAC-SHA256 verification.',
         });
-        this.auth = emptyAuthState();
+        this.earlySignals.length = 0;
+    this.auth = emptyAuthState();
 
         if (role === 'sender') {
           this.patch({
@@ -5005,11 +5085,23 @@ export class WebRTCSession {
     }
   }
 
+  private replayEarlySignals(epoch: number): void {
+    if (this.earlySignals.length === 0 || epoch !== this.sessionEpoch || this.isLanTcpActive()) {
+      return;
+    }
+    const queued = this.earlySignals.splice(0);
+    for (const entry of queued) {
+      this.enqueueLaneSignal(entry.lane, entry.signal, epoch);
+    }
+  }
+
   private async startWebRtcConnection(epoch: number): Promise<void> {
     if (epoch !== this.sessionEpoch || this.webrtcStarted || !this.state.role) return;
     this.webrtcStarted = true;
     const serverIce =
-      this.state.mode === 'wan' ? await fetchServerIceConfig().catch(() => null) : null;
+      this.state.mode === 'wan' && !this.serverIceServers
+        ? await fetchServerIceConfig().catch(() => null)
+        : null;
     if (epoch !== this.sessionEpoch) return;
     if (serverIce) {
       this.serverIceServers = serverIce.iceServers;
@@ -5030,9 +5122,32 @@ export class WebRTCSession {
       },
     });
     this.startLanTimeout(epoch);
-    this.createLanePeer(0, epoch, this.state.role === 'sender');
-    if (this.state.role === 'sender') {
-      await this.createAndSendOffer(0, epoch, false);
+    try {
+      // CRITICAL: Never overwrite an already-created lane 0 (e.g., if the sender's SDP offer
+      // arrived on the receiver while /api/ice-config was still in flight).
+      if (!this.lanes.has(0)) {
+        this.createLanePeer(0, epoch, this.state.role === 'sender');
+      }
+      this.replayEarlySignals(epoch);
+      if (this.state.role === 'sender') {
+        const lane0 = this.lanes.get(0);
+        if (lane0 && !lane0.pc.localDescription) {
+          await this.createAndSendOffer(0, epoch, false);
+        }
+      }
+    } catch (err) {
+      if (epoch !== this.sessionEpoch) return;
+      console.error('[Starlink][WebRTC] Failed to initialize peer connection:', err);
+      this.clearLanTimeout();
+      this.resetAllLanes();
+      this.patch({
+        phase: 'error',
+        errorKind: 'connection-lost',
+        error:
+          err instanceof Error
+            ? `Could not start peer-to-peer connection (${err.message}).`
+            : 'Could not start peer-to-peer connection. Please retry.',
+      });
     }
   }
 
@@ -5819,7 +5934,22 @@ export class WebRTCSession {
   private startLanTimeout(epoch: number): void {
     this.clearLanTimeout();
     if (this.state.mode === 'wan') {
-      if (!this.cloudPipeAvailable) return;
+      if (!this.cloudPipeAvailable) {
+        this.lanTimeoutTimer = window.setTimeout(() => {
+          this.lanTimeoutTimer = null;
+          if (epoch !== this.sessionEpoch || this.state.phase !== 'connecting-webrtc') return;
+          this.resetAllLanes();
+          this.manualSignalingClose = true;
+          this.signaling?.close();
+          this.patch({
+            phase: 'error',
+            errorKind: 'connection-lost',
+            error:
+              'Could not establish a direct peer-to-peer connection. One network or firewall may be blocking direct P2P — try connecting both devices to the same Wi-Fi, switching mobile data/Wi-Fi, or retrying.',
+          });
+        }, WAN_DIRECT_CONNECT_TIMEOUT_MS);
+        return;
+      }
       const timeoutMs = this.state.autoSpeedBoost
         ? WAN_AUTO_BOOST_CONNECT_TIMEOUT_MS
         : LAN_CONNECT_TIMEOUT_MS;
@@ -6902,7 +7032,7 @@ export class WebRTCSession {
         progressPct: Math.round(progressRatio * 100),
         unfinishedCount: unfinishedIndices.length,
         openLanes: openLaneCount,
-        queuedFrames: this.pendingDispatchQueue.length,
+        queuedFrames: this.pendingDispatchCount(),
         workerPullInFlightBytes: this.workerPullInFlightBytes,
         workerAllFilesSent: this.workerAllFilesSent,
       },
@@ -6933,7 +7063,7 @@ export class WebRTCSession {
 
     if (this.isLanTcpActive()) {
       this.postSender({ type: 'lan-drain-tick' });
-    } else if (this.pendingDispatchQueue.length > 0) {
+    } else if (this.pendingDispatchCount() > 0) {
       for (const lane of this.getOpenDataLanes()) {
         this.cancelLaneDrain(lane);
       }
@@ -7107,6 +7237,17 @@ export class WebRTCSession {
 
     const lane0 = this.lanes.get(0);
     if (!lane0) return;
+
+    // Nudge draining on the existing 500 ms stats tick so a missed bufferedamountlow event can never starve a lane.
+    if (
+      this.state.role === 'sender' &&
+      this.batch &&
+      !this.state.paused &&
+      this.state.phase === 'connected' &&
+      this.pendingDispatchCount() > 0
+    ) {
+      this.dispatchQueuedFrames();
+    }
 
     const allLanes = [...this.lanes.values()];
     const results = await Promise.allSettled(allLanes.map((lane) => lane.pc.getStats()));
@@ -7638,6 +7779,7 @@ export class WebRTCSession {
     this.resetDispatchPipeline();
     this.abortAllSwStreams('Session closed.');
     this.postSender({ type: 'cancel' });
+    this.earlySignals.length = 0;
     this.auth = emptyAuthState();
     this.resetAllLanes();
 

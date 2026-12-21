@@ -21,6 +21,37 @@ export function clearCachedServerIceConfig(): void {
   cachedServerIceConfig = null;
 }
 
+const ICE_URL_SCHEME_PATTERN = /^(stun|stuns|turn|turns):/i;
+const BARE_STUN_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
+
+function sanitizeIceUrls(urls: string | string[], defaultScheme: 'stun' | 'turn' = 'stun'): string[] {
+  const rawList = Array.isArray(urls) ? urls : [urls];
+  const out: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (ICE_URL_SCHEME_PATTERN.test(trimmed)) {
+      out.push(trimmed);
+    } else if (BARE_STUN_HOST_PATTERN.test(trimmed)) {
+      out.push(`${defaultScheme}:${trimmed}`);
+    }
+  }
+  return out;
+}
+
+function sanitizeIceServers(servers: RTCIceServer[]): RTCIceServer[] {
+  const out: RTCIceServer[] = [];
+  for (const server of servers) {
+    if (!server || !server.urls) continue;
+    const defaultScheme: 'stun' | 'turn' = server.username || server.credential ? 'turn' : 'stun';
+    const urls = sanitizeIceUrls(server.urls, defaultScheme);
+    if (urls.length === 0) continue;
+    out.push({ ...server, urls: urls.length === 1 ? urls[0]! : urls });
+  }
+  return out;
+}
+
 /**
  * Fetches dynamic STUN/TURN configuration (including optional short-lived
  * Cloudflare Calls TURN credentials) from `/api/ice-config` without ever
@@ -41,8 +72,10 @@ export async function fetchServerIceConfig(
     if (!res.ok) return null;
     const json = (await res.json()) as Partial<ServerIceConfigResponse>;
     if (!Array.isArray(json.iceServers)) return null;
+    const iceServers = sanitizeIceServers(json.iceServers);
+    if (iceServers.length === 0) return null;
     const data: ServerIceConfigResponse = {
-      iceServers: json.iceServers,
+      iceServers,
       turnEnabled: json.turnEnabled === true,
       cloudPipeEnabled: json.cloudPipeEnabled !== false,
       maxLanes: typeof json.maxLanes === 'number' && json.maxLanes > 0 ? json.maxLanes : 8,
@@ -102,13 +135,14 @@ export function buildRtcConfiguration(
   const iceServers: RTCIceServer[] = [];
 
   if (serverIceServers && serverIceServers.length > 0) {
-    iceServers.push(...serverIceServers);
-  } else {
-    const stunUrls = configuredStun.length > 0 ? configuredStun : [...DEFAULT_STUN_URLS];
-    iceServers.push({ urls: stunUrls });
+    iceServers.push(...sanitizeIceServers(serverIceServers));
+  }
+  if (iceServers.length === 0) {
+    const stunUrls = configuredStun.length > 0 ? sanitizeIceUrls(configuredStun, 'stun') : [...DEFAULT_STUN_URLS];
+    iceServers.push({ urls: stunUrls.length > 0 ? stunUrls : [...DEFAULT_STUN_URLS] });
   }
 
-  const turnUrls = splitUrls(env.turnUrl);
+  const turnUrls = sanitizeIceUrls(splitUrls(env.turnUrl), 'turn');
   if (turnUrls.length > 0) {
     const turnServer: RTCIceServer = { urls: turnUrls };
     if (env.turnUsername?.trim()) {

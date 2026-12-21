@@ -964,6 +964,18 @@ export function SendPanel() {
                     : `Send ${selectedItems.length} Item${selectedItems.length === 1 ? '' : 's'}`}
                 </button>
               )}
+              {(phase === 'connecting-signaling' || phase === 'authenticating' || phase === 'connecting-webrtc') && (
+                <button
+                  type="button"
+                  disabled
+                  className="flex min-h-[54px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-full border border-line bg-surface-subtle px-5 text-[14px] font-medium text-ink-muted"
+                >
+                  <RefreshCw className="h-4 w-4 animate-spin text-accent" />
+                  {selectedItems.length > 0
+                    ? `Connecting… (${selectedItems.length} queued)`
+                    : 'Connecting securely…'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={reset}

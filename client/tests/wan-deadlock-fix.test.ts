@@ -200,4 +200,111 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
       ]);
     }
   });
+
+  it('prevents lane 0 destruction race, buffers early signals, adds WAN connect timeout, and uses O(1) dispatch queue', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(resolve(testDir, '../src/lib/webrtc-session.ts'), 'utf8');
+    const sendPanelSrc = readFileSync(resolve(testDir, '../src/components/SendPanel.tsx'), 'utf8');
+
+    // Regression 1: Never close/replace an existing lane 0 after await fetchServerIceConfig() resolves.
+    assert.match(
+      src,
+      /if \(!this\.lanes\.has\(0\)\) \{\s*this\.createLanePeer\(0, epoch, this\.state\.role === 'sender'\);\s*\}/,
+      'startWebRtcConnection must preserve an already-created receiver lane 0',
+    );
+    assert.match(
+      src,
+      /this\.replayEarlySignals\(epoch\);/,
+      'startWebRtcConnection must replay early buffered signals',
+    );
+
+    // Regression 2: Early signals during async auth verification are buffered (not dropped).
+    assert.match(
+      src,
+      /if \(this\.earlySignals\.length < MAX_EARLY_SIGNALS\)/,
+      'early signals arriving before local auth finishes must be buffered',
+    );
+
+    // Regression 3: WAN mode must time out cleanly even when Cloud Pipe is unavailable.
+    assert.match(
+      src,
+      /const WAN_DIRECT_CONNECT_TIMEOUT_MS = 20_000;/,
+      'WAN direct connect timeout must be defined',
+    );
+    assert.match(
+      src,
+      /if \(!this\.cloudPipeAvailable\) \{\s*this\.lanTimeoutTimer = window\.setTimeout/,
+      'startLanTimeout must bound WAN connections even when Cloud Pipe is disabled',
+    );
+
+    // Regression 4: Hot dispatch loop uses O(1) cursor (no Array.shift() on every chunk).
+    assert.match(src, /this\.popPendingDispatchHead\(\);/);
+    assert.doesNotMatch(src, /this\.pendingDispatchQueue\.shift\(\)/);
+
+    // Regression 5: SendPanel shows clear connecting status in post-pairing phases before Send button unlocks.
+    assert.match(
+      sendPanelSrc,
+      /phase === 'connecting-webrtc'/,
+      'SendPanel must display connecting button state while establishing direct link',
+    );
+
+    // Behavioral check: simulate receiver receiving sender SDP offer while /api/ice-config is still in flight.
+    const session = new WebRTCSession(() => {}) as unknown as {
+      sessionEpoch: number;
+      state: { role: string; mode: string; authMode: string; phase: string; roomId: string | null };
+      auth: { remoteMacVerified: boolean; remoteConfirmedUs: boolean };
+      earlySignals: Array<{ lane: number; signal: unknown }>;
+      lanes: Map<number, { pc: { localDescription: unknown }; laneId: number }>;
+      serverIceServers: RTCIceServer[] | null;
+      handleSignalingMessage: (msg: unknown, epoch: number) => Promise<void>;
+      startWebRtcConnection: (epoch: number) => Promise<void>;
+      replayEarlySignals: (epoch: number) => void;
+    };
+    session.state.role = 'receiver';
+    session.state.mode = 'wan';
+    session.state.roomId = 'TEST99';
+    session.serverIceServers = [{ urls: ['stun:stun.cloudflare.com:3478'] }];
+
+    // Signal arriving while local auth verification is still pending must be queued, not dropped.
+    void session.handleSignalingMessage(
+      {
+        type: 'signal',
+        roomId: 'TEST99',
+        from: 'sender',
+        signal: { kind: 'sdp', description: { type: 'offer', sdp: 'v=0' } },
+      },
+      session.sessionEpoch,
+    );
+    assert.equal(session.earlySignals.length, 1);
+
+    // Existing lane 0 sentinel must survive startWebRtcConnection untouched even without window global mocked by browser.
+    const existingLane0 = { laneId: 0, pc: { localDescription: { type: 'answer' } } };
+    session.lanes.set(0, existingLane0);
+    session.auth.remoteMacVerified = true;
+    session.auth.remoteConfirmedUs = true;
+    session.earlySignals.length = 0; // avoid invoking real RTCPeerConnection in node:test
+    const scheduledTimeouts: Array<{ fn: () => void; ms: number }> = [];
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      setTimeout: (fn: () => void, ms: number) => {
+        scheduledTimeouts.push({ fn, ms });
+        return scheduledTimeouts.length;
+      },
+      clearTimeout: () => {},
+    };
+    return session
+      .startWebRtcConnection(session.sessionEpoch)
+      .then(() => {
+        assert.equal(session.lanes.get(0), existingLane0);
+        assert.equal(scheduledTimeouts.length, 1);
+        assert.equal(scheduledTimeouts[0]!.ms, 20_000);
+      })
+      .finally(() => {
+        if (prevWindow === undefined) {
+          delete (globalThis as Record<string, unknown>).window;
+        } else {
+          (globalThis as Record<string, unknown>).window = prevWindow;
+        }
+      });
+  });
 });

@@ -134,7 +134,10 @@ function parseStunUrls(raw?: string): string[] {
   const list = (raw ?? '')
     .split(',')
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((entry) =>
+      /^(stun|stuns|turn|turns):/i.test(entry) ? entry : `stun:${entry}`,
+    );
   return list.length > 0 ? list : [...DEFAULT_STUN_URLS];
 }
 

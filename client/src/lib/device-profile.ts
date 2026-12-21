@@ -106,10 +106,10 @@ export const CLOUD_PIPE_LOW_WATER_BYTES = 1 * 1024 * 1024;
 export const DESKTOP_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   ...DESKTOP_DEVICE_PROFILE,
   readSlabBytes: 4 * 1024 * 1024,
-  prefetchWindowBytes: 12 * 1024 * 1024,
-  maxBatchBytes: 2 * 1024 * 1024,
-  highWaterBytes: 2 * 1024 * 1024, // 2 MB/lane × 4 lanes = 8 MB cleanly in flight (zero dcSCTP deadlock)
-  lowWaterBytes: 512 * 1024,
+  prefetchWindowBytes: 20 * 1024 * 1024,
+  maxBatchBytes: 4 * 1024 * 1024,
+  highWaterBytes: 4 * 1024 * 1024, // 4 MB/lane × 4 lanes = 16 MB in flight (4× below Chromium dcSCTP 16 MB/ch cap)
+  lowWaterBytes: 1536 * 1024, // 1.5 MB refill cushion prevents draining to 0 B on fast fiber/5G links
   defaultLanes: 4,
   autoMaxLanes: 4,
   maxLanes: 4,
@@ -121,10 +121,10 @@ export const DESKTOP_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
 export const MOBILE_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   ...MOBILE_DEVICE_PROFILE,
   readSlabBytes: 1 * 1024 * 1024,
-  prefetchWindowBytes: 4 * 1024 * 1024,
-  maxBatchBytes: 1 * 1024 * 1024,
-  highWaterBytes: 1 * 1024 * 1024, // 1 MB/lane × 3 lanes = 3 MB cleanly in flight
-  lowWaterBytes: 256 * 1024,
+  prefetchWindowBytes: 8 * 1024 * 1024,
+  maxBatchBytes: 2 * 1024 * 1024,
+  highWaterBytes: 2 * 1024 * 1024, // 2 MB/lane × 3 lanes = 6 MB cleanly in flight
+  lowWaterBytes: 768 * 1024,
   defaultLanes: 3,
   autoMaxLanes: 3,
   maxLanes: 4,

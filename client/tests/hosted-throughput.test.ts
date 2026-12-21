@@ -246,9 +246,9 @@ describe('E2E hosted throughput architecture', () => {
     assert.equal(desktopWan, DESKTOP_WAN_DEVICE_PROFILE);
     assert.equal(desktopWan.defaultLanes, 4);
     assert.equal(desktopWan.maxLanes, 4);
-    assert.equal(desktopWan.highWaterBytes, 2 * 1024 * 1024);
-    assert.equal(desktopWan.lowWaterBytes, 512 * 1024);
-    assert.equal(desktopWan.prefetchWindowBytes, 12 * 1024 * 1024);
+    assert.equal(desktopWan.highWaterBytes, 4 * 1024 * 1024);
+    assert.equal(desktopWan.lowWaterBytes, 1536 * 1024);
+    assert.equal(desktopWan.prefetchWindowBytes, 20 * 1024 * 1024);
     assert.equal(desktopWan.readSlabBytes, 4 * 1024 * 1024);
     assert.equal(desktopWan.maxInFlightEncryptsPerLane, 16);
     assert.equal(desktopWan.earlyArrivalMaxBytes, 32 * 1024 * 1024);
@@ -257,9 +257,9 @@ describe('E2E hosted throughput architecture', () => {
     assert.equal(mobileWan, MOBILE_WAN_DEVICE_PROFILE);
     assert.equal(mobileWan.defaultLanes, 3);
     assert.equal(mobileWan.maxLanes, 4);
-    assert.equal(mobileWan.highWaterBytes, 1 * 1024 * 1024);
-    assert.equal(mobileWan.lowWaterBytes, 256 * 1024);
-    assert.equal(mobileWan.prefetchWindowBytes, 4 * 1024 * 1024);
+    assert.equal(mobileWan.highWaterBytes, 2 * 1024 * 1024);
+    assert.equal(mobileWan.lowWaterBytes, 768 * 1024);
+    assert.equal(mobileWan.prefetchWindowBytes, 8 * 1024 * 1024);
     assert.equal(mobileWan.readSlabBytes, 1 * 1024 * 1024);
 
     assert.equal(CLOUD_PIPE_DEFAULT_LANES, 4);
