@@ -1,0 +1,6 @@
+{
+  "rewrites": [
+    { "source": "/r/:path*", "destination": "/index.html" },
+    { "source": "/((?!fluxdrop-sw\\.js|assets/).*)", "destination": "/index.html" }
+  ]
+}

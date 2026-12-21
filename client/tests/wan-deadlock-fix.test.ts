@@ -1,0 +1,203 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  migrateStaleChunkSizePreference,
+  type PickerStorageLike,
+} from '../src/lib/device-profile.js';
+import { buildRtcConfiguration } from '../src/lib/ice.js';
+import {
+  SCTP_DEADLOCK_BUFFERED_MIN_BYTES,
+  SCTP_DEADLOCK_HOLD_MS,
+  SctpDeadlockBreaker,
+  SpeedTracker,
+  computePerFileDrainedBytes,
+} from '../src/lib/telemetry.js';
+import { WebRTCSession } from '../src/lib/webrtc-session.js';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+function createMemoryStorage(initial: Record<string, string>): PickerStorageLike {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, val) => {
+      map.set(key, val);
+    },
+    removeItem: (key) => {
+      map.delete(key);
+    },
+  };
+}
+
+describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
+  it('migrates both legacy 256 KB and 128 KB persisted chunk preferences back to auto', () => {
+    const store = createMemoryStorage({
+      'fluxdrop-chunk-pref': '262144',
+      'fluxdrop-chunk-size': '131072',
+    });
+    assert.equal(migrateStaleChunkSizePreference(store), true);
+    assert.equal(store.getItem('fluxdrop-chunk-pref'), 'auto');
+    assert.equal(store.getItem('fluxdrop-chunk-size'), 'auto');
+  });
+
+  it('SctpDeadlockBreaker catches buffered lanes with 0 bytes drained for 4s (aux & all-stalled)', () => {
+    const breaker = new SctpDeadlockBreaker();
+
+    // Baseline at t = 0
+    assert.deepEqual(
+      breaker.evaluate(0, [
+        { laneId: 0, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
+        { laneId: 1, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
+      ]),
+      { deadlockedAuxLanes: [], primaryDeadlocked: false, allStalled: false },
+    );
+
+    // Not yet 4s
+    assert.deepEqual(
+      breaker.evaluate(SCTP_DEADLOCK_HOLD_MS - 100, [
+        { laneId: 0, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
+        { laneId: 1, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
+      ]),
+      { deadlockedAuxLanes: [], primaryDeadlocked: false, allStalled: false },
+    );
+
+    // At 4s: flags deadlocked aux lane 1, primary lane 0, AND allStalled!
+    assert.deepEqual(
+      breaker.evaluate(SCTP_DEADLOCK_HOLD_MS, [
+        { laneId: 0, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
+        { laneId: 1, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
+      ]),
+      { deadlockedAuxLanes: [1], primaryDeadlocked: true, allStalled: true },
+    );
+
+    // Healthy draining lane never trips deadlock breaker.
+    breaker.reset();
+    assert.deepEqual(
+      breaker.evaluate(0, [
+        { laneId: 0, bufferedAmount: SCTP_DEADLOCK_BUFFERED_MIN_BYTES, drainedBytes: 1_000_000, speedBytesPerSec: 5_000_000, isOpen: true },
+      ]),
+      { deadlockedAuxLanes: [], primaryDeadlocked: false, allStalled: false },
+    );
+    assert.deepEqual(
+      breaker.evaluate(SCTP_DEADLOCK_HOLD_MS + 1000, [
+        { laneId: 0, bufferedAmount: SCTP_DEADLOCK_BUFFERED_MIN_BYTES, drainedBytes: 25_000_000, speedBytesPerSec: 5_000_000, isOpen: true },
+      ]),
+      { deadlockedAuxLanes: [], primaryDeadlocked: false, allStalled: false },
+    );
+  });
+
+  it('computePerFileDrainedBytes prevents fake 168 MB / 324 MB/s spikes when wire drain stalls at 112 MB', () => {
+    // File 0 (10 MB) fully enqueued, File 1 (3 GB) enqueued up to 158 MB -> totalEnqueued 168 MB.
+    // Wire drained stalled at 112 MB (56 MB stuck inside deadlocked DataChannel buffers).
+    const MB = 1024 * 1024;
+    const perFile = computePerFileDrainedBytes([10 * MB, 158 * MB], 112 * MB);
+    assert.deepEqual(perFile, [10 * MB, 102 * MB]);
+    assert.equal(perFile[0]! + perFile[1]!, 112 * MB);
+
+    // SpeedTracker fed real drained bytes cleanly decays to 0 B/s when frozen for >= 2s.
+    const tracker = new SpeedTracker({ windowMs: 2000, stallThresholdMs: 2000 });
+    tracker.record(0, 0);
+    tracker.record(102 * MB, 1000);
+    tracker.record(102 * MB, 2000);
+    tracker.record(102 * MB, 3100);
+    assert.equal(tracker.getSnapshot(3100).bytesPerSec, 0);
+    assert.equal(tracker.getSnapshot(3100).isStalled, true);
+  });
+
+  it('locks WebRTCSession WAN defaults (4 lanes, ordered: true, 32 KB auto, <= 64 KB cap) without regressing LAN mode', () => {
+    const session = new WebRTCSession(() => {});
+    const init = session.getSnapshot();
+    assert.equal(init.mode, 'wan');
+    assert.equal(init.turboLanes, 4);
+    assert.equal(init.orderedChannels, true);
+    assert.equal(init.preferredChunkSize, 32_768);
+    assert.equal(init.autoSpeedBoost, true);
+    assert.equal(init.preferredWanEngine, 'webrtc');
+    assert.equal(init.cloudPipeAvailable, false); // Hidden until /health confirms cloudPipe: true
+
+    // Rejects manual 256 KB & 8 lanes in WebRTC WAN mode.
+    session.setPreferredChunkSize(262_144);
+    assert.equal(session.getSnapshot().preferredChunkSize, 65_536);
+    session.setTurboLanes(8);
+    assert.equal(session.getSnapshot().turboLanes, 4);
+
+    // Switching to Same Wi-Fi (LAN) preserves original LAN profile & defaults cleanly.
+    const fresh = new WebRTCSession(() => {});
+    fresh.setMode('lan');
+    const lan = fresh.getSnapshot();
+    assert.equal(lan.mode, 'lan');
+    assert.equal(lan.turboLanes, 6);
+    assert.equal(lan.orderedChannels, false);
+    assert.equal(lan.preferredChunkSize, 32_768);
+    assert.equal(lan.autoSpeedBoost, false);
+    fresh.setTurboLanes(8);
+    assert.equal(fresh.getSnapshot().turboLanes, 8);
+    fresh.setPreferredChunkSize(262_144);
+    assert.equal(fresh.getSnapshot().preferredChunkSize, 262_144);
+  });
+
+  it('staggers aux lanes 1..3 cleanly with iceCandidatePoolSize=2 and matching ordered flag', async () => {
+    const auxCfg = buildRtcConfiguration('wan', {}, null, true);
+    assert.equal(auxCfg.iceCandidatePoolSize, 2);
+
+    // Verify source invariants: aux lanes inherit orderedChannels, queue remote ICE, stagger in WAN.
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(resolve(testDir, '../src/lib/webrtc-session.ts'), 'utf8');
+    assert.match(
+      src,
+      /this\.batch\?\.sequentialStream === true \|\|\s*\(this\.batch\?\.orderedChannels \?\? this\.state\.orderedChannels\)/,
+      'auxiliary DataChannels must honor orderedChannels instead of hardcoding unordered',
+    );
+    assert.match(
+      src,
+      /buildRtcConfiguration\(\s*this\.state\.mode,\s*undefined,\s*this\.serverIceServers,\s*laneId > 0/,
+      'auxiliary PeerConnections must pass isAuxiliary=true (iceCandidatePoolSize: 2)',
+    );
+    assert.match(
+      src,
+      /WAN_AUX_LANE_STAGGER_MS = 250/,
+      'WAN auxiliary lanes must stagger by 250 ms',
+    );
+    assert.match(
+      src,
+      /speedSnap\.mbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 \* 1024/,
+      'Auto Speed Boost must trigger even at 0 B/s when buffered',
+    );
+
+    // Simulate staggered 4-lane aux ICE arrival before and after setRemoteDescription.
+    const appliedByLane = new Map<number, string[]>();
+    const pendingByLane = new Map<number, string[]>();
+    const remoteSet = new Set<number>();
+
+    const onIce = (laneId: number, cand: string) => {
+      if (remoteSet.has(laneId)) {
+        const list = appliedByLane.get(laneId) ?? [];
+        list.push(cand);
+        appliedByLane.set(laneId, list);
+      } else {
+        const list = pendingByLane.get(laneId) ?? [];
+        list.push(cand);
+        pendingByLane.set(laneId, list);
+      }
+    };
+    const onSdp = (laneId: number) => {
+      remoteSet.add(laneId);
+      const queued = pendingByLane.get(laneId) ?? [];
+      pendingByLane.set(laneId, []);
+      const list = appliedByLane.get(laneId) ?? [];
+      list.push(...queued);
+      appliedByLane.set(laneId, list);
+    };
+
+    for (let laneId = 1; laneId <= 3; laneId++) {
+      onIce(laneId, `cand-${laneId}-early`);
+      onSdp(laneId);
+      onIce(laneId, `cand-${laneId}-late`);
+      assert.deepEqual(appliedByLane.get(laneId), [
+        `cand-${laneId}-early`,
+        `cand-${laneId}-late`,
+      ]);
+    }
+  });
+});

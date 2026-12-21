@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Starlink — Direct private file transfer, straight between browsers">
+  <defs>
+    <linearGradient id="bg-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f7f6f2"/>
+      <stop offset="55%" stop-color="#f4f3ef"/>
+      <stop offset="100%" stop-color="#ecebe4"/>
+    </linearGradient>
+    <radialGradient id="glow-blue-l" cx="76%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#2563eb" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#1d4ed8" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#f4f3ef" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-green-l" cx="84%" cy="82%" r="28%">
+      <stop offset="0%" stop-color="#059669" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#f4f3ef" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lane-grad-l1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#2563eb" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="lane-grad-l2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#2563eb" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#2563eb" stop-opacity="0.16"/>
+    </linearGradient>
+    <pattern id="dot-grid-light" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#111318" fill-opacity="0.06"/>
+    </pattern>
+    <clipPath id="card-clip-l">
+      <rect x="0.75" y="0.75" width="1198.5" height="338.5" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip-l)">
+    <rect width="1200" height="340" fill="url(#bg-light)"/>
+    <rect width="1200" height="340" fill="url(#dot-grid-light)"/>
+    <rect width="1200" height="340" fill="url(#glow-blue-l)"/>
+    <rect width="1200" height="340" fill="url(#glow-green-l)"/>
+
+    <!-- Brand wordmark -->
+    <g transform="translate(64, 62)">
+      <rect x="0" y="-4" width="34" height="34" rx="9" fill="#111318"/>
+      <path d="M9 10h13l-4-4M25 17H12l4 4" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="48" y="21" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" letter-spacing="0.14em" textLength="150" lengthAdjust="spacing" fill="#111318">STARLINK</text>
+      <circle cx="209" cy="4" r="3.6" fill="none" stroke="#2563eb" stroke-width="2"/>
+    </g>
+
+    <!-- Status pill -->
+    <g transform="translate(64, 108)">
+      <rect x="0" y="0" width="256" height="28" rx="14" fill="#ffffff" stroke="#d6d3c9" stroke-width="1"/>
+      <circle cx="15" cy="14" r="3.8" fill="#059669"/>
+      <text x="27" y="18.5" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" letter-spacing="0.08em" fill="#334155">ZERO-KNOWLEDGE · E2EE · P2P</text>
+    </g>
+
+    <!-- Main headline -->
+    <text x="64" y="196" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-0.03em" fill="#0f172a">Direct private file transfer,</text>
+    <text x="64" y="248" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-0.03em" fill="#64748b">straight between browsers.</text>
+
+    <!-- Bottom micro specs -->
+    <g transform="translate(64, 294)" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" fill="#64748b">
+      <text x="0" y="0" fill="#1e293b">No accounts</text>
+      <text x="98" y="0" fill="#94a3b8">·</text>
+      <text x="114" y="0" fill="#1e293b">No cloud storage</text>
+      <text x="246" y="0" fill="#94a3b8">·</text>
+      <text x="262" y="0" fill="#1e293b">Direct disk streaming</text>
+      <text x="428" y="0" fill="#94a3b8">·</text>
+      <text x="444" y="0" fill="#1d4ed8">4-lane WebRTC + LAN Turbo</text>
+    </g>
+
+    <!-- Right-side peer-to-peer multi-lane visual -->
+    <g transform="translate(740, 56)">
+      <circle cx="195" cy="114" r="118" fill="none" stroke="#2563eb" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="4 6"/>
+      <circle cx="195" cy="114" r="82" fill="none" stroke="#1d4ed8" stroke-opacity="0.12" stroke-width="1"/>
+
+      <path d="M 86 106 C 145 48, 245 48, 304 106" fill="none" stroke="url(#lane-grad-l1)" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M 86 112 C 150 82, 240 82, 304 112" fill="none" stroke="url(#lane-grad-l2)" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M 86 118 C 150 148, 240 148, 304 118" fill="none" stroke="url(#lane-grad-l2)" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M 86 124 C 145 182, 245 182, 304 124" fill="none" stroke="url(#lane-grad-l1)" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.72"/>
+
+      <circle r="4" fill="#2563eb">
+        <animateMotion dur="2.6s" repeatCount="indefinite" path="M 86 106 C 145 48, 245 48, 304 106"/>
+      </circle>
+      <circle r="3" fill="#1d4ed8">
+        <animateMotion dur="2.1s" begin="0.5s" repeatCount="indefinite" path="M 86 112 C 150 82, 240 82, 304 112"/>
+      </circle>
+      <circle r="3" fill="#059669">
+        <animateMotion dur="2.4s" begin="1.1s" repeatCount="indefinite" path="M 86 118 C 150 148, 240 148, 304 118"/>
+      </circle>
+      <circle r="3.5" fill="#2563eb">
+        <animateMotion dur="2.9s" begin="0.2s" repeatCount="indefinite" path="M 86 124 C 145 182, 245 182, 304 124"/>
+      </circle>
+
+      <!-- Center encryption badge -->
+      <g transform="translate(141, 100)">
+        <rect x="0" y="0" width="108" height="28" rx="14" fill="#ffffff" stroke="#2563eb" stroke-opacity="0.45" stroke-width="1.2"/>
+        <path d="M16 13v-2a3.5 3.5 0 0 1 7 0v2m-8.5 0h10v6.5h-10z" fill="none" stroke="#059669" stroke-width="1.4" stroke-linejoin="round"/>
+        <text x="31" y="18" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600" fill="#0f172a">DTLS 1.3</text>
+      </g>
+
+      <text x="195" y="48" text-anchor="middle" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" letter-spacing="0.1em" fill="#64748b">PARALLEL CHANNELS</text>
+      <text x="195" y="192" text-anchor="middle" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" letter-spacing="0.1em" fill="#059669">4 MB MERKLE SHA-256</text>
+
+      <!-- Sender node -->
+      <g transform="translate(10, 74)">
+        <rect x="0" y="0" width="76" height="82" rx="16" fill="#ffffff" stroke="#d6d3c9" stroke-width="1.4"/>
+        <rect x="19" y="21" width="38" height="26" rx="4" fill="#f8fafc" stroke="#2563eb" stroke-width="1.6"/>
+        <line x1="13" y1="51" x2="63" y2="51" stroke="#334155" stroke-width="2" stroke-linecap="round"/>
+        <text x="38" y="69" text-anchor="middle" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600" fill="#475569">SENDER</text>
+      </g>
+
+      <!-- Receiver node -->
+      <g transform="translate(304, 74)">
+        <rect x="0" y="0" width="76" height="82" rx="16" fill="#ffffff" stroke="#d6d3c9" stroke-width="1.4"/>
+        <rect x="25" y="17" width="26" height="36" rx="5" fill="#f8fafc" stroke="#059669" stroke-width="1.6"/>
+        <line x1="34" y1="47" x2="42" y2="47" stroke="#334155" stroke-width="1.8" stroke-linecap="round"/>
+        <text x="38" y="69" text-anchor="middle" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600" fill="#475569">RECEIVER</text>
+      </g>
+
+      <g transform="translate(115, 224)">
+        <rect x="0" y="0" width="160" height="24" rx="12" fill="#ffffff" stroke="#d6d3c9" stroke-width="1"/>
+        <text x="80" y="15.5" text-anchor="middle" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#64748b">SIGNALING: METADATA-FREE</text>
+      </g>
+    </g>
+  </g>
+
+  <rect x="0.75" y="0.75" width="1198.5" height="338.5" rx="22" fill="none" stroke="#d6d3c9" stroke-width="1.5"/>
+</svg>

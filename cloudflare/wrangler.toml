@@ -1,0 +1,24 @@
+name = "starlink"
+main = "src/index.ts"
+compatibility_date = "2026-12-21"
+
+[vars]
+ALLOWED_ORIGINS = "*"
+STUN_URLS = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun1.l.google.com:19302"
+
+# Single-URL deployment: serves the React SPA from Cloudflare's edge CDN (unlimited free
+# bandwidth) while routing only /ws, /health, and /api/* through the Worker + Durable Object.
+[assets]
+directory = "../client/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/ws", "/health", "/api/*"]
+
+# SQLite-backed Durable Object (available on Workers Free plan — no credit card required).
+[[durable_objects.bindings]]
+name = "SIGNAL_HUB"
+class_name = "SignalHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalHub"]

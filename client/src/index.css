@@ -1,0 +1,206 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Mona Sans", "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-canvas: var(--fd-canvas);
+  --color-surface: var(--fd-surface);
+  --color-surface-subtle: var(--fd-surface-subtle);
+  --color-surface-inset: var(--fd-surface-inset);
+  --color-line: var(--fd-line);
+  --color-line-strong: var(--fd-line-strong);
+  --color-ink: var(--fd-ink);
+  --color-ink-secondary: var(--fd-ink-secondary);
+  --color-ink-muted: var(--fd-ink-muted);
+  --color-accent: var(--fd-accent);
+  --color-accent-hover: var(--fd-accent-hover);
+  --color-accent-soft: var(--fd-accent-soft);
+  --color-accent-ink: var(--fd-accent-ink);
+  --color-ok: var(--fd-ok);
+  --color-ok-soft: var(--fd-ok-soft);
+  --color-warn: var(--fd-warn);
+  --color-warn-soft: var(--fd-warn-soft);
+  --color-danger: var(--fd-danger);
+  --color-danger-soft: var(--fd-danger-soft);
+}
+
+:root {
+  color-scheme: light;
+  --fd-canvas: #ffffff;
+  --fd-surface: #ffffff;
+  --fd-surface-subtle: #f5f5f7;
+  --fd-surface-inset: #f5f5f7;
+  --fd-line: #e5e5ea;
+  --fd-line-strong: #d2d2d7;
+  --fd-ink: #000000;
+  --fd-ink-secondary: #48484a;
+  --fd-ink-muted: #6e6e73;
+
+  --fd-accent: #0b2bd6;
+  --fd-accent-hover: #0822b0;
+  --fd-accent-soft: #eef1ff;
+  --fd-accent-ink: #ffffff;
+
+  --fd-ok: #047857;
+  --fd-ok-soft: #e6f4ee;
+  --fd-warn: #b45309;
+  --fd-warn-soft: #fef3dc;
+  --fd-danger: #be123c;
+  --fd-danger-soft: #fce8ee;
+
+  --fd-backdrop-wash: #f1f0ee;
+  --fd-shadow-stage: 0 1px 0 rgba(255, 255, 255, 0.8) inset, 0 0 0 1px rgba(0, 0, 0, 0.03), 0 24px 54px -32px rgba(0, 0, 0, 0.16);
+  --fd-shadow-float: 0 2px 10px rgba(0, 0, 0, 0.05), 0 24px 60px -22px rgba(0, 0, 0, 0.22);
+  --fd-shadow-cobalt: 0 18px 34px -16px rgba(11, 43, 214, 0.72);
+  --fd-shadow-sticker: 0 4px 12px rgba(0, 0, 0, 0.12), inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
+
+.dark {
+  color-scheme: dark;
+  --fd-canvas: #000000;
+  --fd-surface: #141416;
+  --fd-surface-subtle: #1c1c1e;
+  --fd-surface-inset: #1c1c1e;
+  --fd-line: #27272a;
+  --fd-line-strong: #3a3a3c;
+  --fd-ink: #ffffff;
+  --fd-ink-secondary: #d4d4d8;
+  --fd-ink-muted: #8e8e93;
+
+  --fd-accent: #2f5bff;
+  --fd-accent-hover: #4770ff;
+  --fd-accent-soft: rgba(47, 91, 255, 0.16);
+  --fd-accent-ink: #ffffff;
+
+  --fd-ok: #34d399;
+  --fd-ok-soft: rgba(52, 211, 153, 0.14);
+  --fd-warn: #fbbf24;
+  --fd-warn-soft: rgba(251, 191, 36, 0.14);
+  --fd-danger: #fb7185;
+  --fd-danger-soft: rgba(251, 113, 133, 0.14);
+
+  --fd-backdrop-wash: #0e1017;
+  --fd-shadow-stage: 0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 28px 60px -28px rgba(0, 0, 0, 0.85);
+  --fd-shadow-float: 0 1px 0 rgba(255, 255, 255, 0.1) inset, 0 32px 72px -22px rgba(0, 0, 0, 0.92);
+  --fd-shadow-cobalt: 0 18px 34px -14px rgba(47, 91, 255, 0.65);
+  --fd-shadow-sticker: 0 6px 16px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+@layer base {
+  html,
+  body {
+    overflow-x: clip;
+    background-color: var(--fd-canvas);
+    color: var(--fd-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 220ms ease, color 220ms ease;
+  }
+
+  ::selection {
+    background-color: var(--fd-accent-soft);
+    color: var(--fd-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--fd-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Meridian daylight radial wash for the inside app canvas */
+.fd-canvas-backdrop {
+  background-color: var(--fd-canvas);
+  background-image:
+    linear-gradient(to bottom, transparent 40%, var(--fd-canvas) 95%),
+    radial-gradient(75% 58% at 52% 0%, var(--fd-canvas) 22%, var(--fd-backdrop-wash));
+  background-repeat: no-repeat;
+}
+
+.fd-stage-shadow {
+  box-shadow: var(--fd-shadow-stage);
+}
+
+.fd-float-shadow {
+  box-shadow: var(--fd-shadow-float);
+}
+
+.fd-cobalt-shadow {
+  box-shadow: var(--fd-shadow-cobalt);
+}
+
+.fd-sticker-icon {
+  box-shadow: var(--fd-shadow-sticker);
+}
+
+/* Signature Meridian cobalt pill button with optional circular arrow badge */
+.fd-btn-cobalt {
+  background-color: var(--fd-accent);
+  color: var(--fd-accent-ink);
+  border-radius: 9999px;
+  box-shadow: var(--fd-shadow-cobalt);
+  transition: background-color 220ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+
+.fd-btn-cobalt:hover:not(:disabled) {
+  background-color: var(--fd-accent-hover);
+}
+
+.fd-btn-cobalt:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.fd-btn-ink {
+  background-color: var(--fd-ink);
+  color: var(--fd-canvas);
+  border-radius: 9999px;
+  transition: opacity 200ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fd-btn-ink:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.fd-btn-ink:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.fd-ticket-perforation {
+  background-image: linear-gradient(to right, var(--fd-line-strong) 50%, transparent 50%);
+  background-size: 8px 1px;
+  background-repeat: repeat-x;
+  height: 1px;
+}
+
+@keyframes fd-beam-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.fd-beam-active {
+  animation: fd-beam-flow 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fd-beam-active {
+    animation: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}

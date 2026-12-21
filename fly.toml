@@ -1,0 +1,37 @@
+# FluxDrop Signaling + E2EE Port-443 Stream Engine (Fly.io)
+# Change primary_region to sin (Singapore), iad (US East), or fra (Frankfurt) as needed.
+app = "fluxdrop-signal"
+primary_region = "bom"
+
+[build]
+  dockerfile = "server/Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "3001"
+  ROOM_TTL_MS = "600000"
+  ENABLE_CLOUD_PIPE = "true"
+  STUN_URLS = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302"
+
+[http_service]
+  internal_port = 3001
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 500
+    hard_limit = 1000
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "3s"
+    grace_period = "5s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "512mb"
