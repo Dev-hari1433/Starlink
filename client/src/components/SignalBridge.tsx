@@ -12,25 +12,25 @@ interface SignalBridgeProps {
   role: 'sender' | 'receiver';
 }
 
-const ROUTE_COLOR: Record<RouteKind, { stroke: string; badge: string }> = {
+const ROUTE_COLOR: Record<RouteKind, { color: string; badge: string }> = {
   'lan-direct': {
-    stroke: 'stroke-[var(--fd-ok)]',
+    color: 'var(--fd-ok)',
     badge: 'bg-ok-soft text-ok',
   },
   'p2p-direct': {
-    stroke: 'stroke-[var(--fd-accent)]',
+    color: 'var(--fd-accent)',
     badge: 'bg-accent-soft text-accent-text',
   },
   'cloud-pipe': {
-    stroke: 'stroke-[var(--fd-accent)]',
+    color: 'var(--fd-accent)',
     badge: 'bg-accent-soft text-accent-text',
   },
   'turn-relay': {
-    stroke: 'stroke-[var(--fd-warn)]',
+    color: 'var(--fd-warn)',
     badge: 'bg-warn-soft text-warn',
   },
   unknown: {
-    stroke: 'stroke-[var(--fd-line-strong)]',
+    color: 'var(--fd-line-strong)',
     badge: 'bg-surface-subtle text-ink-secondary',
   },
 };
@@ -57,18 +57,18 @@ export function SignalBridge({
     : active && !isPaused && !isCompleted;
 
   const palette = isCompleted
-    ? { stroke: 'stroke-[var(--fd-ok)]', badge: 'bg-ok-soft text-ok' }
+    ? { color: 'var(--fd-ok)', badge: 'bg-ok-soft text-ok' }
     : isPaused || isReconnecting
-      ? { stroke: 'stroke-[var(--fd-warn)]', badge: 'bg-warn-soft text-warn' }
+      ? { color: 'var(--fd-warn)', badge: 'bg-warn-soft text-warn' }
       : isError
-        ? { stroke: 'stroke-[var(--fd-danger)]', badge: 'bg-danger-soft text-danger' }
+        ? { color: 'var(--fd-danger)', badge: 'bg-danger-soft text-danger' }
         : isCancelled
           ? {
-              stroke: 'stroke-[var(--fd-line-strong)]',
+              color: 'var(--fd-line-strong)',
               badge: 'bg-surface-subtle text-ink-secondary',
             }
           : isVerifying || isOffering
-            ? { stroke: 'stroke-[var(--fd-accent)]', badge: 'bg-accent-soft text-accent-text' }
+            ? { color: 'var(--fd-accent)', badge: 'bg-accent-soft text-accent-text' }
             : ROUTE_COLOR[routeKind];
 
   const pillLabel = isCompleted
@@ -115,32 +115,15 @@ export function SignalBridge({
         >
           {pillLabel}
         </span>
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 180 12"
-          className="h-3 w-full overflow-hidden"
-          preserveAspectRatio="none"
-        >
-          <line
-            x1="0"
-            y1="6"
-            x2="180"
-            y2="6"
-            strokeWidth="2"
-            strokeLinecap="round"
-            className="stroke-[var(--fd-line)]"
+        <div aria-hidden="true" className="relative h-3 w-full overflow-hidden">
+          <span className="absolute inset-x-0 top-[5px] h-0.5 rounded-full bg-[var(--fd-line)]" />
+          <span
+            style={{ color: palette.color }}
+            className={`absolute left-0 top-[5px] h-[2.5px] ${
+              isCompleted ? 'w-full rounded-full bg-current' : 'fd-beam'
+            } ${isBeamActive ? 'fd-beam-active' : ''}`}
           />
-          <line
-            x1="0"
-            y1="6"
-            x2="180"
-            y2="6"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeDasharray={isCompleted ? undefined : '5 7'}
-            className={`${palette.stroke} ${isBeamActive ? 'fd-beam-active' : ''}`}
-          />
-        </svg>
+        </div>
       </div>
 
       <div className="flex shrink-0 flex-col items-center gap-1.5">

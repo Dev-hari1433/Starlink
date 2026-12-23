@@ -189,17 +189,25 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* One dash period wider than its track and moved by transform only, so the browser never
+   repaints it. Animating stroke-dashoffset cost most of a CPU core during a transfer. */
+.fd-beam {
+  width: calc(100% + 32px);
+  background: repeating-linear-gradient(90deg, currentColor 0 14px, transparent 14px 32px);
+  transform: translateX(-32px);
+}
+
 @keyframes fd-beam-flow {
   from {
-    stroke-dashoffset: 24;
+    transform: translateX(-32px);
   }
   to {
-    stroke-dashoffset: 0;
+    transform: translateX(0);
   }
 }
 
 .fd-beam-active {
-  animation: fd-beam-flow 0.9s linear infinite;
+  animation: fd-beam-flow 1.2s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
