@@ -210,6 +210,26 @@ export class AdaptiveSlabCompressor {
     return Math.max(0, this.totalRaw - this.totalWire);
   }
 
+  get isDecided(): boolean {
+    return this.decided;
+  }
+
+  /**
+   * Settles whether this file is worth compressing from one sample, so a
+   * pipelined sender never deflates a whole window of incompressible slabs.
+   */
+  async probe(sample: Uint8Array): Promise<void> {
+    if (this.decided) return;
+    this.decided = true;
+    try {
+      const deflated = await compressDeflateRaw(sample);
+      const saved = (sample.byteLength - deflated.byteLength) / Math.max(1, sample.byteLength);
+      if (saved < this.minSavingsRatio) this.disabled = true;
+    } catch {
+      this.disabled = true;
+    }
+  }
+
   async compress(input: Uint8Array): Promise<AdaptiveCompressResult> {
     const rawLen = input.byteLength;
     if (this.disabled || rawLen < 256) {

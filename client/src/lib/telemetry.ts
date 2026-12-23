@@ -259,7 +259,7 @@ export function formatRouteLabel(
   transportEngine: TransportEngine = 'webrtc',
 ): string {
   if (transportEngine === 'cloud-pipe' || routeKind === 'cloud-pipe') {
-    return 'E2EE Cloud Pipe (Port 443)';
+    return 'E2EE Turbo Relay (Port 443)';
   }
   switch (routeKind) {
     case 'lan-direct':
@@ -361,7 +361,7 @@ export class SlowLaneRecycler {
 }
 
 export const SCTP_DEADLOCK_BUFFERED_MIN_BYTES = 512 * 1024;
-export const SCTP_DEADLOCK_HOLD_MS = 8000;
+export const SCTP_DEADLOCK_HOLD_MS = 4000;
 export const SCTP_DEADLOCK_COOLDOWN_MS = 15_000;
 export const SCTP_ALL_STALL_MIN_BPS = 1024 * 1024;
 
@@ -521,7 +521,7 @@ export function computeBottleneckStatus(input: BottleneckDiagnosticInput): {
     return {
       status: input.isQuickTunnel
         ? 'Running through temporary Cloudflare Quick Tunnel (deploy to a regional server for full speed)'
-        : 'Running over E2EE Cloud Pipe (Port 443 parallel TCP streams)',
+        : 'Running over the E2EE Turbo Relay (parallel encrypted streams on port 443)',
       level: input.isQuickTunnel ? 'warn' : 'ok',
     };
   }

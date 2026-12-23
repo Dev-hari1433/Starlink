@@ -12,6 +12,7 @@ import {
   type PeerRole,
   type ServerMessage,
 } from './protocol.js';
+import { mintRelayTicket } from './relay-ticket.js';
 import {
   DurableRoomStore,
   type DurableRoomRecord,
@@ -37,6 +38,9 @@ interface Env {
   MAX_PAYLOAD_BYTES?: string;
   CLOUDFLARE_TURN_KEY_ID?: string;
   CLOUDFLARE_TURN_API_TOKEN?: string;
+  /** Standalone E2EE relay (see /relay). Bulk data never passes through this Worker. */
+  RELAY_URL?: string;
+  RELAY_SECRET?: string;
 }
 
 interface DurableObjectNamespace {
@@ -179,6 +183,35 @@ export class SignalHub {
     return null;
   }
 
+  private relayUrl(): string | null {
+    const url = this.env.RELAY_URL?.trim().replace(/\/+$/, '');
+    return url && this.env.RELAY_SECRET?.trim() ? url : null;
+  }
+
+  /** Once both peers are verified, give each a short ticket for the external relay. */
+  private async grantRelay(roomId: string): Promise<void> {
+    const url = this.relayUrl();
+    if (!url || !this.store.isFullyVerified(roomId)) return;
+    const room = this.store.get(roomId);
+    if (!room) return;
+    const ticket = await mintRelayTicket(
+      this.env.RELAY_SECRET!.trim(),
+      roomId,
+      Math.floor(room.expiresAt / 1000),
+    );
+    for (const role of ['sender', 'receiver'] as const) {
+      const peer = this.findPeerSocket(roomId, role);
+      if (peer) {
+        sendJson(peer, {
+          type: 'lan-stream-token',
+          roomId,
+          token: ticket,
+          relay: { url, ticket },
+        });
+      }
+    }
+  }
+
   private async resolveIceConfig(): Promise<{
     iceServers: Array<Record<string, unknown>>;
     turnEnabled: boolean;
@@ -194,7 +227,7 @@ export class SignalHub {
       return {
         iceServers: baseServers,
         turnEnabled: false,
-        cloudPipeEnabled: false,
+        cloudPipeEnabled: this.relayUrl() !== null,
         maxLanes: MAX_SIGNAL_LANE + 1,
         ttlSeconds: 0,
       };
@@ -205,7 +238,7 @@ export class SignalHub {
       return {
         iceServers: this.iceCache.servers,
         turnEnabled: true,
-        cloudPipeEnabled: false,
+        cloudPipeEnabled: this.relayUrl() !== null,
         maxLanes: MAX_SIGNAL_LANE + 1,
         ttlSeconds: Math.max(0, Math.floor((this.iceCache.expiresAt - now) / 1000)),
       };
@@ -233,7 +266,7 @@ export class SignalHub {
           return {
             iceServers: merged,
             turnEnabled: true,
-            cloudPipeEnabled: false,
+            cloudPipeEnabled: this.relayUrl() !== null,
             maxLanes: MAX_SIGNAL_LANE + 1,
             ttlSeconds: Math.floor(ttlMs / 1000),
           };
@@ -246,7 +279,7 @@ export class SignalHub {
     return {
       iceServers: baseServers,
       turnEnabled: false,
-      cloudPipeEnabled: false,
+      cloudPipeEnabled: this.relayUrl() !== null,
       maxLanes: MAX_SIGNAL_LANE + 1,
       ttlSeconds: 0,
     };
@@ -266,7 +299,8 @@ export class SignalHub {
           status: 'ok',
           rooms: this.store.size(),
           lanStream: false,
-          cloudPipe: false,
+          cloudPipe: this.relayUrl() !== null,
+          ...(this.relayUrl() ? { relayUrl: this.relayUrl() } : {}),
           maxLanes: MAX_SIGNAL_LANE + 1,
           runtime: 'cloudflare-workers',
           uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
@@ -488,6 +522,7 @@ export class SignalHub {
           sendJson(receiver, { type: 'sender-reconnected', roomId: result.room.roomId });
         }
         await alarmSync;
+        await this.grantRelay(result.room.roomId);
         return;
       }
 
@@ -571,6 +606,7 @@ export class SignalHub {
         const alarmSync = this.persist();
         sendJson(ctx.peer, { type: 'sas-approve', roomId: ctx.roomId, from: 'sender' });
         await alarmSync;
+        await this.grantRelay(ctx.roomId);
         return;
       }
 
@@ -600,6 +636,7 @@ export class SignalHub {
             verified: true,
           });
           await alarmSync;
+          await this.grantRelay(ctx.roomId);
           return;
         }
         sendJson(ctx.peer, {

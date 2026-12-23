@@ -54,7 +54,13 @@ export interface IceSignal {
   };
 }
 
-export type SignalPayload = SdpSignal | IceSignal;
+/** Agrees on a route change that SDP cannot express. */
+export interface TransportSignal {
+  kind: 'transport';
+  action: 'use-relay' | 'restart-ice';
+}
+
+export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
 export type ClientMessage =
   | { type: 'create-room' }
@@ -106,6 +112,12 @@ export type ServerMessage =
       verified?: true;
     }
   | { type: 'signal'; roomId: string; from: PeerRole; lane?: number; signal: SignalPayload }
+  | {
+      type: 'lan-stream-token';
+      roomId: string;
+      token: string;
+      relay: { url: string; ticket: string };
+    }
   | { type: 'peer-left'; roomId: string; role: PeerRole }
   | { type: 'error'; code: ErrorCode; message: string; roomId?: string };
 
@@ -184,6 +196,12 @@ function parseSignalPayload(value: unknown): SignalPayload | null {
       return null;
     }
     return { kind: 'sdp', description: { type: desc.type, sdp: desc.sdp } };
+  }
+
+  if (value.kind === 'transport') {
+    if (!hasOnlyKeys(value, ['kind', 'action'])) return null;
+    if (value.action !== 'use-relay' && value.action !== 'restart-ice') return null;
+    return { kind: 'transport', action: value.action };
   }
 
   if (value.kind === 'ice') {

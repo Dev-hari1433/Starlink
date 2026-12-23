@@ -63,6 +63,8 @@ export interface BatchSummary {
   avgSpeedMbps: number;
   allVerified: boolean;
   transportVerifiedOnly?: boolean;
+  /** Receiver only: time from the last byte to a verified, saved file. */
+  verifyMs?: number;
   savedDirectly: boolean;
   routeKind: RouteKind;
   transportEngine: TransportEngine;

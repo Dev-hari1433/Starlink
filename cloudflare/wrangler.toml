@@ -4,6 +4,8 @@ compatibility_date = "2026-12-21"
 
 [vars]
 ALLOWED_ORIGINS = "*"
+# Optional high-speed relay (see ../relay). Set the matching key with: wrangler secret put RELAY_SECRET
+# RELAY_URL = "wss://relay.example.com"
 STUN_URLS = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302"
 
 # Single-URL deployment: serves the React SPA from Cloudflare's edge CDN (unlimited free

@@ -122,7 +122,7 @@ export function buildRtcConfiguration(
   serverIceServers?: RTCIceServer[] | null,
   isAuxiliary = false,
 ): RTCConfiguration {
-  const poolSize = isAuxiliary ? 0 : 4;
+  const poolSize = isAuxiliary ? 2 : 4;
   if (mode === 'lan') {
     return {
       iceServers: [],

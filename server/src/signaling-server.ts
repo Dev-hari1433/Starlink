@@ -13,6 +13,8 @@ import {
   type ServerMessage,
 } from './protocol.js';
 import { isValidRoomId, normalizeRoomId } from './room-id.js';
+import { mintRelayTicket } from './relay-ticket.js';
+import { createStaticHandler } from './static-files.js';
 import {
   DEFAULT_ROOM_TTL_MS,
   DEFAULT_SENDER_GRACE_MS,
@@ -55,12 +57,25 @@ export interface SignalingServerOptions {
   lanStreamMaxPayloadBytes?: number;
   allowedOrigins?: string[];
   enableCloudPipe?: boolean;
+  /** Public base URL of the standalone relay, e.g. `wss://relay.example.com`. */
+  relayUrl?: string;
+  /** HMAC key shared with that relay. Never sent to browsers. */
+  relaySecret?: string;
+  /** Built client to serve, so a LAN install needs a single port and no proxy hop. */
+  staticDir?: string;
   defaultStunUrls?: string[];
   cloudflareTurnKeyId?: string;
   cloudflareTurnApiToken?: string;
   fetchImpl?: typeof fetch;
   roomStore?: RoomStore<WebSocket>;
   logger?: Pick<Console, 'info' | 'warn' | 'error'>;
+}
+
+export interface UpgradeTarget {
+  on(
+    event: 'upgrade',
+    listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void,
+  ): unknown;
 }
 
 interface SocketMeta {
@@ -90,6 +105,11 @@ interface LanStreamMeta {
 
 export interface SignalingServerInstance {
   httpServer: http.Server;
+  /** Mounts the signaling + stream endpoints on an existing HTTP(S) server. */
+  attach(target: UpgradeTarget): void;
+  handleRequest(req: IncomingMessage, res: ServerResponse): void;
+  /** True for paths this server owns (WebSocket or HTTP). */
+  ownsPath(path: string): boolean;
   wss: WebSocketServer;
   lanStreamWss: WebSocketServer;
   roomStore: RoomStore<WebSocket>;
@@ -209,6 +229,10 @@ export function createSignalingServer(
     .map((origin) => origin.trim())
     .filter(Boolean);
   const enableCloudPipe = options.enableCloudPipe ?? true;
+  const relayUrl = options.relayUrl?.trim().replace(/\/+$/, '') || '';
+  const relaySecret = options.relaySecret?.trim() || '';
+  const relayEnabled = relayUrl !== '' && relaySecret !== '';
+  const serveStatic = options.staticDir ? createStaticHandler(options.staticDir) : null;
   const defaultStunUrls = sanitizeStunUrls(options.defaultStunUrls);
   const cloudflareTurnKeyId = options.cloudflareTurnKeyId?.trim() || '';
   const cloudflareTurnApiToken = options.cloudflareTurnApiToken?.trim() || '';
@@ -407,7 +431,7 @@ export function createSignalingServer(
           JSON.stringify({
             iceServers,
             turnEnabled,
-            cloudPipeEnabled: enableCloudPipe,
+            cloudPipeEnabled: enableCloudPipe || relayEnabled,
             maxLanes: MAX_SIGNAL_LANE + 1,
             ttlSeconds: turnEnabled ? 1800 : 0,
           }),
@@ -447,11 +471,17 @@ export function createSignalingServer(
           status: 'ok',
           rooms: roomStore.size(),
           lanStream: true,
-          cloudPipe: enableCloudPipe,
+          cloudPipe: enableCloudPipe || relayEnabled,
+          ...(relayEnabled ? { relayUrl } : {}),
           maxLanes: MAX_SIGNAL_LANE + 1,
           uptimeSec: Math.floor((Date.now() - startTime) / 1000),
         }),
       );
+      return;
+    }
+
+    if (serveStatic && (req.method === 'GET' || req.method === 'HEAD')) {
+      serveStatic(req, res);
       return;
     }
 
@@ -481,7 +511,7 @@ export function createSignalingServer(
       const room = roomStore.get(roomId);
       if (room && room.sender === ws) {
         resetMeta(ws);
-        closeRoomLanStreams(roomId, 1001, 'SENDER_AWAY');
+        // Stream sockets carry their own token: a signaling blip must not cut a live transfer.
         const updated = roomStore.markSenderDisconnected(roomId, senderGraceMs);
         if (updated?.receiver && updated.receiver.readyState === WebSocket.OPEN) {
           sendJson(updated.receiver, {
@@ -547,8 +577,22 @@ export function createSignalingServer(
   const maybeEmitStreamToken = (roomId: string, a: WebSocket, b: WebSocket): void => {
     const streamToken = roomStore.ensureStreamToken(roomId);
     if (streamToken) {
-      sendJson(a, { type: 'lan-stream-token', roomId, token: streamToken });
-      sendJson(b, { type: 'lan-stream-token', roomId, token: streamToken });
+      const room = roomStore.get(roomId);
+      const relay =
+        relayEnabled && room
+          ? {
+              url: relayUrl,
+              ticket: mintRelayTicket(relaySecret, roomId, Math.floor(room.expiresAt / 1000)),
+            }
+          : undefined;
+      const message: ServerMessage = {
+        type: 'lan-stream-token',
+        roomId,
+        token: streamToken,
+        ...(relay ? { relay } : {}),
+      };
+      sendJson(a, message);
+      sendJson(b, message);
     }
   };
 
@@ -866,8 +910,10 @@ export function createSignalingServer(
 
     const existing = role === 'sender' ? lane.sender : lane.receiver;
     if (existing && existing !== ws) {
-      ws.close(4009, 'LANE_ALREADY_CONNECTED');
-      return;
+      // The token already proves this is the same verified peer reconnecting.
+      if (role === 'sender') lane.sender = null;
+      else lane.receiver = null;
+      existing.close(4009, 'REPLACED');
     }
 
     const attachDrainResume = (
@@ -1063,7 +1109,7 @@ export function createSignalingServer(
     ws.on('error', cleanupLanePeer);
   };
 
-  httpServer.on('upgrade', (req, socket, head) => {
+  const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
     if (!isOriginAllowed(req)) {
       rejectUpgrade(socket, 403, 'Origin not allowed');
       return;
@@ -1130,7 +1176,21 @@ export function createSignalingServer(
     }
 
     rejectUpgrade(socket, 404, 'Not Found');
-  });
+  };
+  httpServer.on('upgrade', handleUpgrade);
+
+  const ownsPath = (path: string): boolean =>
+    path === '/ws' ||
+    path === '/health' ||
+    path.startsWith('/api/') ||
+    STREAM_PATH_PATTERN.test(path);
+
+  const attach = (target: UpgradeTarget): void => {
+    target.on('upgrade', (req, socket, head) => {
+      const path = (req.url ?? '/').split('?')[0]!;
+      if (ownsPath(path)) handleUpgrade(req, socket, head);
+    });
+  };
 
   const cleanupTimer = setInterval(() => {
     const expiredRooms = roomStore.cleanupExpired();
@@ -1165,7 +1225,8 @@ export function createSignalingServer(
     }
     for (const client of lanStreamWss.clients) {
       const meta = lanStreamMeta.get(client);
-      if (!meta) continue;
+      // A back-pressured socket is not being read, so its pongs cannot arrive.
+      if (!meta || client.isPaused) continue;
       if (!meta.isAlive) {
         client.terminate();
         continue;
@@ -1214,5 +1275,15 @@ export function createSignalingServer(
       });
     });
 
-  return { httpServer, wss, lanStreamWss, roomStore, start, close };
+  return {
+    httpServer,
+    attach,
+    handleRequest: handleHttpRequest,
+    ownsPath,
+    wss,
+    lanStreamWss,
+    roomStore,
+    start,
+    close,
+  };
 }

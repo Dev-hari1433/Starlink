@@ -6,6 +6,8 @@ import {
 } from './protocol.js';
 
 export const DEFAULT_ROOM_TTL_MS = 10 * 60 * 1000;
+/** Lifetime of a room once both peers are verified; ends early when either peer leaves. */
+export const PAIRED_ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 export const DEFAULT_SENDER_GRACE_MS = 60 * 1000;
 export const MAX_FAILED_JOINS_PER_MIN = 5;
 export const FAILED_JOIN_WINDOW_MS = 60 * 1000;
@@ -158,6 +160,7 @@ export class DurableRoomStore {
     const rec = this.rooms.get(roomId);
     if (!rec || !rec.hasReceiver) return false;
     rec.hasReceiver = false;
+    rec.expiresAt = this.now() + this.ttlMs;
     rec.authMode = 'secret';
     rec.senderSasApproved = false;
     rec.senderVerified = false;
@@ -169,6 +172,7 @@ export class DurableRoomStore {
     const rec = this.get(roomId);
     if (!rec || !rec.hasReceiver) return false;
     rec.senderSasApproved = true;
+    this.extendIfPaired(rec);
     return true;
   }
 
@@ -177,7 +181,15 @@ export class DurableRoomStore {
     if (!rec || !rec.hasReceiver) return false;
     if (verifiedRole === 'sender') rec.senderVerified = true;
     else rec.receiverVerified = true;
+    this.extendIfPaired(rec);
     return true;
+  }
+
+  /** The short TTL protects unused invitations. A paired room must outlive any transfer. */
+  private extendIfPaired(rec: DurableRoomRecord): void {
+    if (this.isFullyVerified(rec.roomId)) {
+      rec.expiresAt = Math.max(rec.expiresAt, this.now() + PAIRED_ROOM_TTL_MS);
+    }
   }
 
   isFullyVerified(roomId: string): boolean {

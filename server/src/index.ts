@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_ROOM_TTL_MS } from './room-store.js';
 import {
   DEFAULT_MAX_PAYLOAD_BYTES,
@@ -26,6 +29,12 @@ const defaultStunUrls = (process.env.STUN_URLS ?? '')
 const cloudflareTurnKeyId = process.env.CLOUDFLARE_TURN_KEY_ID?.trim() || undefined;
 const cloudflareTurnApiToken = process.env.CLOUDFLARE_TURN_API_TOKEN?.trim() || undefined;
 
+const defaultClientDir = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../client/dist',
+);
+const staticDir = process.env.STATIC_DIR?.trim() || defaultClientDir;
+
 const server = createSignalingServer({
   port,
   host,
@@ -33,6 +42,9 @@ const server = createSignalingServer({
   maxPayloadBytes,
   allowedOrigins,
   enableCloudPipe,
+  relayUrl: process.env.RELAY_URL,
+  relaySecret: process.env.RELAY_SECRET,
+  ...(fs.existsSync(path.join(staticDir, 'index.html')) ? { staticDir } : {}),
   ...(defaultStunUrls.length > 0 ? { defaultStunUrls } : {}),
   cloudflareTurnKeyId,
   cloudflareTurnApiToken,

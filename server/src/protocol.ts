@@ -35,7 +35,13 @@ export interface IceSignal {
   };
 }
 
-export type SignalPayload = SdpSignal | IceSignal;
+/** Agrees on a route change that SDP cannot express. */
+export interface TransportSignal {
+  kind: 'transport';
+  action: 'use-relay' | 'restart-ice';
+}
+
+export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
 export const MAX_SIGNAL_LANE = 7;
 
@@ -89,9 +95,15 @@ export type ServerMessage =
       verified?: true;
     }
   | { type: 'signal'; roomId: string; from: PeerRole; lane?: number; signal: SignalPayload }
-  | { type: 'lan-stream-token'; roomId: string; token: string }
+  | { type: 'lan-stream-token'; roomId: string; token: string; relay?: RelayGrant }
   | { type: 'peer-left'; roomId: string; role: PeerRole }
   | { type: 'error'; code: ErrorCode; message: string; roomId?: string };
+
+/** Access to the standalone E2EE relay (`/relay`), granted only to a verified pair. */
+export interface RelayGrant {
+  url: string;
+  ticket: string;
+}
 
 export type ParseResult =
   | { ok: true; message: ClientMessage }
@@ -142,6 +154,12 @@ function parseSignalPayload(value: unknown): SignalPayload | null {
       kind: 'sdp',
       description: { type: desc.type, sdp: desc.sdp },
     };
+  }
+
+  if (value.kind === 'transport') {
+    if (!hasOnlyKeys(value, ['kind', 'action'])) return null;
+    if (value.action !== 'use-relay' && value.action !== 'restart-ice') return null;
+    return { kind: 'transport', action: value.action };
   }
 
   if (value.kind === 'ice') {

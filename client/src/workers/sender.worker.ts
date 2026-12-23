@@ -6,10 +6,24 @@ import {
   LAN_FRAME_SLAB_COMPRESSED,
   LAN_SLAB_MAX_BYTES,
   LanFrameCipher,
+  PIPE_HOLD_OFF,
+  PIPE_HOLD_ON,
   encodeCompressedLanSlabFrame,
   encodeLanSlabFrame,
-  resolveStreamUrl,
 } from '../lib/lan-crypto.js';
+import {
+  PIPE_OPEN,
+  PipeSelector,
+  WEBTRANSPORT_LANES,
+  WEBTRANSPORT_LANE_BASE,
+  WebTransportLaneSocket,
+  buildLaneUrl,
+  openWebTransportSession,
+  type PipeEndpoint,
+  type PipeKind,
+  type PipeLoad,
+  type PipeSocket,
+} from '../lib/transport/pipe-socket.js';
 import {
   BlockMerkleAccumulator,
   EMPTY_SHA256_HEX,
@@ -39,7 +53,9 @@ interface WorkerScope {
 
 const ctx = self as unknown as WorkerScope;
 
-const WS_OPEN = 1;
+const DRAIN_POLL_MS = 4;
+const READ_AHEAD_BLOCKS = 2;
+const COMPRESSION_PROBE_BYTES = 256 * 1024;
 const LAN_TELEMETRY_INTERVAL_MS = 250;
 const BENCHMARK_SLAB_COUNT = 2;
 const PURE_JS_SHA256_MAX_BYTES = 32 * 1024 * 1024;
@@ -106,15 +122,13 @@ export type SenderWorkerCommand =
   | {
       type: 'lan-connect';
       roomId: string;
-      token: string;
       sessionSecret: string;
       laneCount: number;
       highWaterBytes: number;
       lowWaterBytes: number;
       maxInFlightEncryptsPerLane: number;
       slabBytes?: number;
-      streamPath?: 'lan-stream' | 'stream';
-      locationLike: { protocol: string; host: string };
+      endpoint: PipeEndpoint;
     }
   | {
       type: 'lan-send-control';
@@ -123,12 +137,17 @@ export type SenderWorkerCommand =
   | {
       type: 'lan-enqueue-files';
       batchTag?: number;
+      paused?: boolean;
       files: Array<{
         fileIndex: number;
         file: File;
         verifyIntegrity: boolean;
         compressionEnabled?: boolean;
         startOffset?: number;
+        /** Earlier holes to fill, as `[start, end)` byte ranges. */
+        gaps?: Array<[number, number]>;
+        /** Bytes the receiver already has (resumed transfers). */
+        deliveredBytes?: number;
         sequentialStream?: boolean;
         initialStreamWindowBytes?: number;
       }>;
@@ -200,9 +219,8 @@ export type SenderWorkerEvent =
       compressedWireBytes: number;
       fileBytes: Array<{ fileIndex: number; bytes: number }>;
       lanes: LanWorkerLaneSnapshot[];
+      pipe: PipeKind;
     }
-  | { type: 'lan-wait-drain' }
-  | { type: 'lan-drain-clear' }
   | {
       type: 'lan-benchmark-progress';
       enqueuedBytes: number;
@@ -290,7 +308,8 @@ let pumpEpoch = 0;
 // ---------- Direct Worker LAN TCP Turbo State (512 KB slabs, zero main-thread hop) ----------
 interface WorkerLanLane {
   laneId: number;
-  ws: WebSocket;
+  kind: PipeKind;
+  ws: PipeSocket;
   state: 'connecting' | 'open' | 'closed';
   error?: string;
   enqueuedBytes: number;
@@ -310,6 +329,8 @@ interface LanFileJob {
   merkle: BlockMerkleAccumulator | null;
   merkleHashedUpToByte: number;
   merkleEligible: boolean;
+  /** Runs alongside a resumed transfer so verification does not wait for it at the end. */
+  wholeFileHash: Promise<string | null> | null;
   maxByteOffset: number;
   compressor: AdaptiveSlabCompressor;
 }
@@ -352,7 +373,20 @@ const lanRequeueKeys = new Set<string>();
 let lanRrCursor = 0;
 let lanLastTelemetryMs = 0;
 let lanBenchmark: LanBenchmarkState | null = null;
-let lanCachedReadBlock: { fileIndex: number; startByte: number; endByte: number; bytes: Uint8Array } | null = null;
+let lanDrainTimer: ReturnType<typeof setInterval> | null = null;
+let lanPeerHold = false;
+let lanSelector = new PipeSelector();
+let lanActivePipe: PipeKind = 'websocket';
+let lanQuicSession: WebTransport | null = null;
+
+interface LanReadBlock {
+  fileIndex: number;
+  startByte: number;
+  endByte: number;
+  bytes: Promise<Uint8Array<ArrayBuffer>>;
+}
+/** Head is the block being sent; the rest are already being read from disk. */
+let lanReadQueue: LanReadBlock[] = [];
 
 function enqueueLanRequeueSlab(fileIndex: number, startOffset: number, endOffset: number): boolean {
   if (endOffset <= startOffset || lanRequeueSlabs.length >= MAX_LAN_REQUEUE_SLABS) {
@@ -415,7 +449,25 @@ function resetWebRtcState(): void {
 function setLanWaitingForDrain(waiting: boolean): void {
   if (lanWaitingForDrain === waiting) return;
   lanWaitingForDrain = waiting;
-  ctx.postMessage({ type: waiting ? 'lan-wait-drain' : 'lan-drain-clear' });
+  // Polled here, not on the page, so a busy or backgrounded tab cannot slow it down.
+  if (waiting) {
+    lanDrainTimer ??= setInterval(wakeLanPump, DRAIN_POLL_MS);
+  } else if (lanDrainTimer !== null) {
+    clearInterval(lanDrainTimer);
+    lanDrainTimer = null;
+  }
+}
+
+function wakeLanPump(): void {
+  if (lanWaitingForDrain) {
+    const anyLow = getOpenLanLanes().some((l) => l.ws.bufferedAmount <= lanLowWaterBytes);
+    if (!anyLow) return;
+  }
+  if (lanBenchmark?.active) {
+    pumpLanBenchmark();
+  } else if (lanJobs.length > 0 || lanRequeueSlabs.length > 0) {
+    void pumpLanDirect();
+  }
 }
 
 function snapshotLanLanes(): LanWorkerLaneSnapshot[] {
@@ -442,11 +494,11 @@ function emitLanTelemetry(force = false): void {
   let compressedWireBytes = 0;
   for (const lane of lanLanes.values()) {
     if (lane.state === 'open') {
-      totalBufferedBytes += lane.ws.bufferedAmount;
+      totalBufferedBytes += lane.ws.bufferedAmount + lane.inFlightBytes;
     }
-    totalEnqueuedBytes += lane.enqueuedBytes;
   }
   for (const job of lanJobs) {
+    totalEnqueuedBytes += Math.min(job.file.size, job.enqueuedBytes);
     totalReadBytes += job.nextOffset;
     compressedRawBytes += job.compressor.rawBytes;
     compressedWireBytes += job.compressor.wireBytes;
@@ -469,9 +521,25 @@ function emitLanTelemetry(force = false): void {
     totalReadBytes,
     compressedRawBytes,
     compressedWireBytes,
-    fileBytes: lanJobs.map((j) => ({ fileIndex: j.fileIndex, bytes: j.enqueuedBytes })),
+    fileBytes: lanJobs.map((j) => ({
+      fileIndex: j.fileIndex,
+      bytes: Math.min(j.file.size, j.enqueuedBytes),
+    })),
     lanes: snapshotLanLanes(),
+    pipe: lanActivePipe,
   });
+}
+
+/** Nothing is left to pump, but progress must keep following the bytes still leaving. */
+function reportUntilDrained(epoch: number, batchGen: number): void {
+  if (epoch !== lanEpoch || batchGen !== lanBatchEpoch || lanPaused) return;
+  emitLanTelemetry(true);
+  for (const lane of lanLanes.values()) {
+    if (isLaneOpen(lane) && lane.ws.bufferedAmount + lane.inFlightBytes > 0) {
+      setTimeout(() => reportUntilDrained(epoch, batchGen), 100);
+      return;
+    }
+  }
 }
 
 function closeLanSockets(): void {
@@ -480,13 +548,22 @@ function closeLanSockets(): void {
   lanActiveBatchTag = 0;
   setLanWaitingForDrain(false);
   lanBenchmark = null;
-  lanCachedReadBlock = null;
+  lanReadQueue = [];
   for (const job of lanJobs) {
     job.merkle?.clear();
     job.merkle = null;
   }
   lanJobs = [];
   lanPaused = false;
+  lanPeerHold = false;
+  lanSelector = new PipeSelector();
+  lanActivePipe = 'websocket';
+  try {
+    lanQuicSession?.close();
+  } catch {
+    // Already closed.
+  }
+  lanQuicSession = null;
   lanPumping = false;
   lanRepumpPending = false;
   lanRequeueSlabs = [];
@@ -494,7 +571,6 @@ function closeLanSockets(): void {
   for (const lane of lanLanes.values()) {
     lane.state = 'closed';
     lane.ws.onopen = null;
-    lane.ws.onmessage = null;
     lane.ws.onerror = null;
     lane.ws.onclose = null;
     try {
@@ -507,15 +583,27 @@ function closeLanSockets(): void {
   lanCipher = null;
 }
 
+function isLaneOpen(lane: WorkerLanLane): boolean {
+  return lane.state === 'open' && lane.ws.readyState === PIPE_OPEN;
+}
+
+/** Open lanes of whichever transport is currently carrying file data, by lane id. */
 function getOpenLanLanes(): WorkerLanLane[] {
+  const loads: Record<PipeKind, PipeLoad> = {
+    websocket: { open: false, drainedBytes: 0 },
+    webtransport: { open: false, drainedBytes: 0 },
+  };
+  for (const lane of lanLanes.values()) {
+    const load = loads[lane.kind];
+    if (isLaneOpen(lane)) load.open = true;
+    load.drainedBytes += Math.max(0, lane.enqueuedBytes - lane.inFlightBytes - lane.ws.bufferedAmount);
+  }
+  lanActivePipe = lanSelector.select(performance.now(), loads.webtransport, loads.websocket);
   const out: WorkerLanLane[] = [];
   for (const lane of lanLanes.values()) {
-    if (lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
-      out.push(lane);
-    }
+    if (lane.kind === lanActivePipe && isLaneOpen(lane)) out.push(lane);
   }
-  out.sort((a, b) => a.laneId - b.laneId);
-  return out;
+  return out.sort((a, b) => a.laneId - b.laneId);
 }
 
 function pickBestLanLane(openLanes: WorkerLanLane[], startCursor: number): { lane: WorkerLanLane; nextCursor: number } | null {
@@ -597,20 +685,13 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number, batchGen: number): v
     return;
   }
 
-  // Fallback for resumed LAN jobs that started mid-file: stream 4 MB blocks through hardware SHA-256.
+  // A resumed job started mid-file, so its hash comes from a separate pass over the whole file.
   const file = job.file;
   const fileIndex = job.fileIndex;
   void (async () => {
     try {
-      const m = new BlockMerkleAccumulator(file.size, 1, MERKLE_BLOCK_BYTES);
-      for (let off = 0; off < file.size; off += MERKLE_BLOCK_BYTES) {
-        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
-        const end = Math.min(off + MERKLE_BLOCK_BYTES, file.size);
-        const buf = await file.slice(off, end).arrayBuffer();
-        if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
-        m.pushSlice(off, new Uint8Array(buf));
-      }
-      const sha256 = await m.finalizeRootHex();
+      const sha256 = await (job.wholeFileHash ?? hashWholeFile(file, batchGen));
+      if (sha256 === null) return;
       if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
       ctx.postMessage({
         type: 'file-hash',
@@ -628,6 +709,17 @@ function finalizeLanJobHash(job: LanFileJob, epoch: number, batchGen: number): v
       });
     }
   })();
+}
+
+async function hashWholeFile(file: File, batchGen: number): Promise<string | null> {
+  const merkle = new BlockMerkleAccumulator(file.size, 1, MERKLE_BLOCK_BYTES);
+  for (let start = 0; start < file.size; start += MERKLE_BLOCK_BYTES) {
+    const end = Math.min(start + MERKLE_BLOCK_BYTES, file.size);
+    const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+    if (batchGen !== lanBatchEpoch) return null;
+    merkle.pushSlice(start, bytes, true);
+  }
+  return merkle.finalizeRootHex();
 }
 
 function pumpLanBenchmark(): void {
@@ -665,7 +757,7 @@ function pumpLanBenchmark(): void {
 
     void cipher.encrypt(LAN_FRAME_SLAB, lane.laneId, frame).then(
       (packet) => {
-        if (epoch === lanEpoch && lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
+        if (epoch === lanEpoch && lane.state === 'open' && lane.ws.readyState === PIPE_OPEN) {
           lane.ws.send(packet);
         }
       },
@@ -682,8 +774,45 @@ function pumpLanBenchmark(): void {
   emitLanTelemetry(bench.enqueuedBytes >= bench.totalBytes);
 }
 
+/** Reads files strictly in order, keeping the next blocks in flight while one is sent. */
+function lanBlockFor(job: LanFileJob): LanReadBlock {
+  const head = lanReadQueue[0];
+  if (!head || head.fileIndex !== job.fileIndex || head.startByte > job.nextOffset || head.endByte <= job.nextOffset) {
+    lanReadQueue = [];
+    startLanRead(job, job.nextOffset);
+  }
+  let jobIndex = lanJobs.indexOf(job);
+  while (lanReadQueue.length <= READ_AHEAD_BLOCKS) {
+    const last = lanReadQueue[lanReadQueue.length - 1]!;
+    const lastJob = lanJobs[jobIndex]!;
+    if (last.fileIndex !== lastJob.fileIndex) {
+      jobIndex = lanJobs.findIndex((j) => j.fileIndex === last.fileIndex);
+      continue;
+    }
+    if (last.endByte < lastJob.file.size) {
+      startLanRead(lastJob, last.endByte);
+      continue;
+    }
+    const next = lanJobs.slice(jobIndex + 1).find((j) => !j.sentEmitted && j.file.size > j.nextOffset);
+    if (!next) break;
+    startLanRead(next, next.nextOffset);
+  }
+  return lanReadQueue[0]!;
+}
+
+function startLanRead(job: LanFileJob, startByte: number): void {
+  const endByte = Math.min(startByte + configuredReadSlabBytes, job.file.size);
+  const bytes = job.file
+    .slice(startByte, endByte)
+    .arrayBuffer()
+    .then((raw) => new Uint8Array(raw));
+  // A read abandoned by a cancel must not surface as an unhandled rejection.
+  bytes.catch(() => {});
+  lanReadQueue.push({ fileIndex: job.fileIndex, startByte, endByte, bytes });
+}
+
 async function pumpLanDirect(): Promise<void> {
-  if (lanPaused || !lanCipher) return;
+  if (lanPaused || lanPeerHold || !lanCipher) return;
   if (lanPumping) {
     // Never drop a drain/encrypt-completion wakeup that fires mid-pump.
     lanRepumpPending = true;
@@ -696,7 +825,7 @@ async function pumpLanDirect(): Promise<void> {
   const batchTag = lanActiveBatchTag;
 
   try {
-    while (epoch === lanEpoch && batchGen === lanBatchEpoch && !lanPaused && lanCipher) {
+    while (epoch === lanEpoch && batchGen === lanBatchEpoch && !lanPaused && !lanPeerHold && lanCipher) {
       const openLanes = getOpenLanLanes();
       if (openLanes.length === 0) {
         setLanWaitingForDrain(false);
@@ -747,11 +876,12 @@ async function pumpLanDirect(): Promise<void> {
         lane.inFlightEncrypts += 1;
         lane.inFlightBytes += payloadLength;
         lane.enqueuedBytes += payloadLength;
+        requeueJob.enqueuedBytes += payloadLength;
 
         void cipher.encrypt(LAN_FRAME_SLAB, lane.laneId, plainFrame, batchTag).then(
           (packet) => {
             if (epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
-            if (lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
+            if (lane.state === 'open' && lane.ws.readyState === PIPE_OPEN) {
               lane.ws.send(packet);
             } else {
               enqueueLanRequeueSlab(ref.fileIndex, ref.startOffset, safeEnd);
@@ -780,13 +910,12 @@ async function pumpLanDirect(): Promise<void> {
       const job = lanJobs.find((j) => !j.sentEmitted);
       if (!job) {
         setLanWaitingForDrain(false);
-        emitLanTelemetry(true);
+        reportUntilDrained(epoch, batchGen);
         return;
       }
 
       if (job.file.size === 0 || job.nextOffset >= job.file.size) {
         job.sentEmitted = true;
-        lanCachedReadBlock = null;
         ctx.postMessage({
           type: 'file-sent',
           fileIndex: job.fileIndex,
@@ -814,27 +943,16 @@ async function pumpLanDirect(): Promise<void> {
       setLanWaitingForDrain(false);
 
       // Load a single aligned read slab (4 MB desktop / 1 MB mobile) and hash ONCE in RAM.
-      let block = lanCachedReadBlock;
-      if (
-        !block ||
-        block.fileIndex !== job.fileIndex ||
-        job.nextOffset < block.startByte ||
-        job.nextOffset >= block.endByte
-      ) {
-        const startByte = job.nextOffset;
-        const endByte = Math.min(startByte + configuredReadSlabBytes, job.file.size);
-        const raw = await job.file.slice(startByte, endByte).arrayBuffer();
+      const block = lanBlockFor(job);
+      const blockBytes = await block.bytes;
+      if (epoch !== lanEpoch || batchGen !== lanBatchEpoch || lanPaused || !lanCipher) return;
+      if (!job.compressor.isDecided) {
+        await job.compressor.probe(blockBytes.subarray(0, COMPRESSION_PROBE_BYTES));
         if (epoch !== lanEpoch || batchGen !== lanBatchEpoch || lanPaused || !lanCipher) return;
-        block = {
-          fileIndex: job.fileIndex,
-          startByte,
-          endByte,
-          bytes: new Uint8Array(raw),
-        };
-        lanCachedReadBlock = block;
-
+      }
+      if (block.endByte > job.merkleHashedUpToByte) {
         if (job.merkleEligible && job.merkle && block.startByte === job.merkleHashedUpToByte) {
-          job.merkle.pushSlice(block.startByte, block.bytes);
+          job.merkle.pushSlice(block.startByte, blockBytes, true);
           job.merkleHashedUpToByte = block.endByte;
         } else if (block.startByte > job.merkleHashedUpToByte) {
           job.merkleEligible = false;
@@ -845,7 +963,7 @@ async function pumpLanDirect(): Promise<void> {
 
       const cipher = lanCipher;
       let sentAnyInBlock = false;
-      while (job.nextOffset < block.endByte && epoch === lanEpoch && batchGen === lanBatchEpoch && !lanPaused) {
+      while (job.nextOffset < block.endByte && epoch === lanEpoch && batchGen === lanBatchEpoch && !lanPaused && !lanPeerHold) {
         const slabStart = job.nextOffset;
         const slabEnd = Math.min(slabStart + lanSlabBytes, block.endByte);
         if (slabEnd > job.maxByteOffset) {
@@ -866,7 +984,7 @@ async function pumpLanDirect(): Promise<void> {
 
         const relStart = slabStart - block.startByte;
         const relEnd = slabEnd - block.startByte;
-        const payload = block.bytes.subarray(relStart, relEnd);
+        const payload = blockBytes.subarray(relStart, relEnd);
         const payloadLength = payload.byteLength;
 
         job.nextOffset = slabEnd;
@@ -896,7 +1014,7 @@ async function pumpLanDirect(): Promise<void> {
         void sendPromise.then(
           (packet) => {
             if (!packet || epoch !== lanEpoch || batchGen !== lanBatchEpoch) return;
-            if (lane.state === 'open' && lane.ws.readyState === WS_OPEN) {
+            if (lane.state === 'open' && lane.ws.readyState === PIPE_OPEN) {
               lane.ws.send(packet);
             } else {
               // Lane closed while encrypting — recover exact byte range from disk.
@@ -921,13 +1039,12 @@ async function pumpLanDirect(): Promise<void> {
         });
       }
 
-      if (job.nextOffset >= block.endByte) {
-        lanCachedReadBlock = null;
+      if (job.nextOffset >= block.endByte && lanReadQueue[0] === block) {
+        lanReadQueue.shift();
       }
 
       if (job.nextOffset >= job.file.size) {
         job.sentEmitted = true;
-        lanCachedReadBlock = null;
         ctx.postMessage({
           type: 'file-sent',
           fileIndex: job.fileIndex,
@@ -988,23 +1105,14 @@ async function connectLanInWorker(cmd: Extract<SenderWorkerCommand, { type: 'lan
   lanCipher = cipher;
 
   const laneCount = Math.max(1, Math.min(8, Math.floor(cmd.laneCount)));
-  const streamPath = cmd.streamPath === 'stream' ? 'stream' : 'lan-stream';
-
   const openLane = (laneId: number): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      const url = resolveStreamUrl(
-        cmd.roomId,
-        laneId,
-        'sender',
-        cmd.token,
-        streamPath,
-        cmd.locationLike,
-      );
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(buildLaneUrl(cmd.endpoint, cmd.roomId, laneId, 'sender'));
       ws.binaryType = 'arraybuffer';
 
       const lane: WorkerLanLane = {
         laneId,
+        kind: 'websocket',
         ws,
         state: 'connecting',
         enqueuedBytes: 0,
@@ -1039,10 +1147,13 @@ async function connectLanInWorker(cmd: Extract<SenderWorkerCommand, { type: 'lan
           ({ msgType, plaintext }) => {
             if (epoch !== lanEpoch) return;
             if (msgType === LAN_FRAME_CONTROL) {
-              ctx.postMessage({
-                type: 'lan-control',
-                json: textDecoder.decode(new Uint8Array(plaintext)),
-              });
+              const json = textDecoder.decode(new Uint8Array(plaintext));
+              if (json === PIPE_HOLD_ON || json === PIPE_HOLD_OFF) {
+                lanPeerHold = json === PIPE_HOLD_ON;
+                if (!lanPeerHold) wakeLanPump();
+                return;
+              }
+              ctx.postMessage({ type: 'lan-control', json });
             }
           },
           () => {
@@ -1090,12 +1201,46 @@ async function connectLanInWorker(cmd: Extract<SenderWorkerCommand, { type: 'lan
   }
 
   if (epoch !== lanEpoch) return;
-  const openLanes = getOpenLanLanes().length;
+  if (cmd.endpoint.webTransport) void openQuicLanes(cmd.endpoint, cmd.roomId, epoch);
+  const openLanes = [...lanLanes.values()].filter(isLaneOpen).length;
   ctx.postMessage({
     type: 'lan-ready',
     openLanes,
     lanes: snapshotLanLanes(),
   });
+}
+
+/** QUIC lanes join a pipe that already works over TCP; failing to open them costs nothing. */
+async function openQuicLanes(endpoint: PipeEndpoint, roomId: string, epoch: number): Promise<void> {
+  try {
+    const session = await openWebTransportSession(endpoint, roomId, 'sender');
+    if (epoch !== lanEpoch) {
+      session.close();
+      return;
+    }
+    lanQuicSession = session;
+    for (let i = 0; i < WEBTRANSPORT_LANES; i += 1) {
+      const socket = await WebTransportLaneSocket.open(session);
+      if (epoch !== lanEpoch) return;
+      const lane: WorkerLanLane = {
+        laneId: WEBTRANSPORT_LANE_BASE + i,
+        kind: 'webtransport',
+        ws: socket,
+        state: 'open',
+        enqueuedBytes: 0,
+        inFlightEncrypts: 0,
+        inFlightBytes: 0,
+        controlChain: Promise.resolve(),
+      };
+      socket.onclose = () => {
+        lane.state = 'closed';
+      };
+      lanLanes.set(lane.laneId, lane);
+    }
+    wakeLanPump();
+  } catch (err) {
+    console.info('[Starlink][Pipe] QUIC unavailable, staying on TCP:', String(err));
+  }
 }
 
 // ---------- WebRTC Worker Prefetch & Block Merkle Hashing ----------
@@ -1875,16 +2020,16 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
     case 'lan-send-control': {
       const lane0 = lanLanes.get(0);
       const cipher = lanCipher;
-      if (!lane0 || !cipher || lane0.state !== 'open' || lane0.ws.readyState !== WS_OPEN) {
+      if (!lane0 || !cipher || lane0.state !== 'open' || lane0.ws.readyState !== PIPE_OPEN) {
         return;
       }
       const payload = textEncoder.encode(cmd.json);
       const epoch = lanEpoch;
       lane0.controlChain = lane0.controlChain
         .then(async () => {
-          if (epoch !== lanEpoch || lane0.ws.readyState !== WS_OPEN) return;
+          if (epoch !== lanEpoch || lane0.ws.readyState !== PIPE_OPEN) return;
           const packet = await cipher.encrypt(LAN_FRAME_CONTROL, 0, payload);
-          if (epoch === lanEpoch && lane0.ws.readyState === WS_OPEN) {
+          if (epoch === lanEpoch && lane0.ws.readyState === PIPE_OPEN) {
             lane0.ws.send(packet);
           }
         })
@@ -1900,8 +2045,10 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
           : 0;
       lanRequeueSlabs = [];
       lanRequeueKeys.clear();
-      lanCachedReadBlock = null;
-      lanPaused = false;
+      lanReadQueue = [];
+      lanSelector = new PipeSelector();
+      lanPaused = cmd.paused === true;
+      lanPeerHold = false;
       lanRepumpPending = false;
       for (const lane of lanLanes.values()) {
         lane.enqueuedBytes = 0;
@@ -1919,7 +2066,7 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
           file: item.file,
           verifyIntegrity: item.verifyIntegrity,
           nextOffset: startOff,
-          enqueuedBytes: startOff,
+          enqueuedBytes: item.deliveredBytes ?? startOff,
           sentEmitted: false,
           hashEmitted: false,
           merkle:
@@ -1932,6 +2079,10 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
               : null,
           merkleHashedUpToByte: 0,
           merkleEligible: item.verifyIntegrity && startOff === 0 && isHardwareHashSupported(),
+          wholeFileHash:
+            item.verifyIntegrity && startOff > 0 && isHardwareHashSupported()
+              ? hashWholeFile(item.file, lanBatchEpoch)
+              : null,
           maxByteOffset: item.sequentialStream ? startOff + windowBytes : Number.POSITIVE_INFINITY,
           compressor: new AdaptiveSlabCompressor(
             item.file.name,
@@ -1940,6 +2091,14 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
           ),
         };
       });
+      for (const job of lanJobs) job.wholeFileHash?.catch(() => {});
+      for (const item of cmd.files) {
+        for (const [start, end] of item.gaps ?? []) {
+          for (let at = start; at < end; at += lanSlabBytes) {
+            enqueueLanRequeueSlab(item.fileIndex, at, Math.min(end, at + lanSlabBytes));
+          }
+        }
+      }
       lanLastTelemetryMs = 0;
       void pumpLanDirect();
       return;
@@ -1963,7 +2122,8 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
       lanRepumpPending = false;
       lanRequeueSlabs = [];
       lanRequeueKeys.clear();
-      lanCachedReadBlock = null;
+      lanReadQueue = [];
+      lanPeerHold = false;
       for (const job of lanJobs) {
         job.merkle?.clear();
         job.merkle = null;
@@ -1982,7 +2142,8 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
         const to = Math.floor(endIdx);
         for (let idx = from; idx <= to; idx += 1) {
           const startOffset = idx * step;
-          if (startOffset >= job.file.size) break;
+          // Bytes past the read position are missing only because they were not sent yet.
+          if (startOffset >= Math.min(job.file.size, job.nextOffset)) break;
           const endOffset = Math.min(startOffset + step, job.file.size);
           if (enqueueLanRequeueSlab(job.fileIndex, startOffset, endOffset)) {
             added = true;
@@ -1997,17 +2158,9 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
       return;
     }
 
-    case 'lan-drain-tick': {
-      const openLanes = getOpenLanLanes();
-      const anyLow = openLanes.some((l) => l.ws.bufferedAmount <= lanLowWaterBytes);
-      if (lanWaitingForDrain && !anyLow) return;
-      if (lanBenchmark?.active) {
-        pumpLanBenchmark();
-      } else if (!lanPaused && (lanJobs.length > 0 || lanRequeueSlabs.length > 0)) {
-        void pumpLanDirect();
-      }
+    case 'lan-drain-tick':
+      wakeLanPump();
       return;
-    }
 
     case 'lan-benchmark-start': {
       for (const lane of lanLanes.values()) {

@@ -36,7 +36,13 @@ export interface IceSignal {
   };
 }
 
-export type SignalPayload = SdpSignal | IceSignal;
+/** Agrees on a route change that SDP cannot express. */
+export interface TransportSignal {
+  kind: 'transport';
+  action: 'use-relay' | 'restart-ice';
+}
+
+export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
 export type ClientSignalingMessage =
   | { type: 'create-room' }
@@ -88,7 +94,12 @@ export type ServerSignalingMessage =
       verified?: true;
     }
   | { type: 'signal'; roomId: string; from: PeerRole; lane?: number; signal: SignalPayload }
-  | { type: 'lan-stream-token'; roomId: string; token: string }
+  | {
+      type: 'lan-stream-token';
+      roomId: string;
+      token: string;
+      relay?: { url: string; ticket: string };
+    }
   | { type: 'peer-left'; roomId: string; role: PeerRole }
   | { type: 'error'; code: ErrorCode; message: string; roomId?: string };
 

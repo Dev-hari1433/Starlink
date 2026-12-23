@@ -713,7 +713,7 @@ export class ControlBatchQueue<T> {
 }
 
 export const ADAPTIVE_CHUNK_STEPS = [65536, 32768, 16384] as const;
-export const ADAPTIVE_RTT_SPIKE_MS = 120;
+export const ADAPTIVE_RTT_SPIKE_MS = 180;
 export const ADAPTIVE_RECOVERY_MAX_RTT_MS = 90;
 export const ADAPTIVE_RECOVERY_HEALTHY_STREAK = 2;
 export const ADAPTIVE_EVAL_INTERVAL_MS = 2000;

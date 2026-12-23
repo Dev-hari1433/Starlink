@@ -10,10 +10,12 @@ import {
 // Opt-in: BENCH=1 npx playwright test speed.bench. Prints end-to-end app throughput.
 test.skip(!process.env.BENCH, 'set BENCH=1 to run the speed benchmark');
 
+const SIZE_MB = Number(process.env.BENCH_MB ?? 100);
+
 for (const mode of ['wan', 'lan'] as const) {
   test(`app throughput (${mode})`, async ({ browser, baseURL }) => {
-    test.setTimeout(300_000);
-    const file = ensureRandomBinaryFixture('bench-200mb.bin', 200 * MB);
+    test.setTimeout(120_000);
+    const file = ensureRandomBinaryFixture(`bench-${SIZE_MB}mb.bin`, SIZE_MB * MB);
     const pair = await createPeerPair(browser, { baseURL: baseURL! });
     try {
       await pairViaCodeWithSas(pair.senderPage, pair.receiverPage, mode);
@@ -24,15 +26,14 @@ for (const mode of ['wan', 'lan'] as const) {
       const start = Date.now();
       await accept.click();
       await expect(pair.receiverPage.getByText(/SHA-256 Verified/i).first()).toBeVisible({
-        timeout: 240_000,
+        timeout: 90_000,
       });
       const seconds = (Date.now() - start) / 1000;
       console.log(
-        `[BENCH] ${mode}: ${((file.size * 8) / seconds / 1e6).toFixed(0)} Mbps (${seconds.toFixed(1)} s, 200 MB)`,
+        `[BENCH] ${mode}: ${((file.size * 8) / seconds / 1e6).toFixed(0)} Mbps (${seconds.toFixed(1)} s, ${SIZE_MB} MB)`,
       );
     } finally {
-      await pair.senderContext.close();
-      await pair.receiverContext.close();
+      await pair.close();
     }
   });
 }

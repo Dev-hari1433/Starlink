@@ -18,7 +18,7 @@ export const DEFAULT_SPEED_LANES = 6;
 export const SPEED_LANE_OPTIONS = [1, 2, 4, 6, 8] as const;
 export const DEFAULT_LAN_WEBRTC_CHUNK_SIZE: ChunkSizeOption = 32768;
 export const DEFAULT_WAN_WEBRTC_CHUNK_SIZE: ChunkSizeOption = 16384;
-export const WEBRTC_WAN_AUTO_CHUNK_SIZE: ChunkSizeOption = 32768;
+export const WEBRTC_WAN_AUTO_CHUNK_SIZE: ChunkSizeOption = 65536;
 export const WEBRTC_WAN_MAX_CHUNK_SIZE: ChunkSizeOption = 65536;
 export const WEBRTC_WAN_MAX_LANES = 6;
 export const WEBRTC_WAN_SPEED_LANE_OPTIONS = [1, 2, 3, 4, 6] as const;
@@ -31,8 +31,8 @@ export function resolveDefaultWebRtcChunkSize(mode: 'lan' | 'wan'): ChunkSizeOpt
 
 /**
  * Resolves the Auto starting chunk size tuned for reliable throughput:
- * 32 KB on both Anywhere WebRTC (adapting 16 <-> 32 <-> 64 KB with ordered lanes)
- * and Same Wi-Fi WebRTC.
+ * 64 KB in both modes. Lossy or high-latency links step the next transfer down
+ * to 32 KB and then 16 KB, and clean ones climb back.
  */
 export function resolveAutoChunkSizeForMode(_mode: 'lan' | 'wan'): ChunkSizeOption {
   return WEBRTC_WAN_AUTO_CHUNK_SIZE;

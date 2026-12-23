@@ -3,6 +3,8 @@ import type { AuthMode, PeerRole } from './protocol.js';
 import { generateRoomId } from './room-id.js';
 
 export const DEFAULT_ROOM_TTL_MS = 10 * 60 * 1000;
+/** Lifetime of a room once both peers are verified; ends early when either peer leaves. */
+export const PAIRED_ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 export const DEFAULT_SENDER_GRACE_MS = 60 * 1000;
 
 export interface RoomRecord<TPeer> {
@@ -190,6 +192,7 @@ export class InMemoryRoomStore<TPeer> implements RoomStore<TPeer> {
     }
     if (room.receiver === peer) {
       room.receiver = null;
+      room.expiresAt = this.now() + this.ttlMs;
       room.authMode = 'secret';
       room.senderSasApproved = false;
       room.senderVerified = false;
@@ -217,6 +220,9 @@ export class InMemoryRoomStore<TPeer> implements RoomStore<TPeer> {
     const room = this.get(roomId);
     if (!room || room.receiver === null) return false;
     room.senderSasApproved = true;
+    if (this.isFullyVerified(roomId)) {
+      room.expiresAt = Math.max(room.expiresAt, this.now() + PAIRED_ROOM_TTL_MS);
+    }
     return true;
   }
 
@@ -227,6 +233,10 @@ export class InMemoryRoomStore<TPeer> implements RoomStore<TPeer> {
       room.senderVerified = true;
     } else {
       room.receiverVerified = true;
+    }
+    // The short TTL protects unused invitations. A paired room must outlive any transfer.
+    if (this.isFullyVerified(roomId)) {
+      room.expiresAt = Math.max(room.expiresAt, this.now() + PAIRED_ROOM_TTL_MS);
     }
     return true;
   }

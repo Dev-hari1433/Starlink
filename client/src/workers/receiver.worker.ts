@@ -7,6 +7,7 @@ import {
 } from '../lib/chunk-frame.js';
 import { decompressDeflateRaw } from '../lib/compression.js';
 import { ByteIntervalTracker } from '../lib/byte-interval-tracker.js';
+import { BlockAssembler } from '../lib/block-assembler.js';
 import { ChunkTracker } from '../lib/chunk-tracker.js';
 import {
   LAN_FRAME_CONTROL,
@@ -17,8 +18,17 @@ import {
   LanFrameCipher,
   decodeCompressedLanSlabFrame,
   decodeLanSlabFrame,
-  resolveStreamUrl,
+  PIPE_HOLD_OFF,
+  PIPE_HOLD_ON,
 } from '../lib/lan-crypto.js';
+import {
+  PIPE_OPEN,
+  WEBTRANSPORT_LANE_BASE,
+  buildLaneUrl,
+  openWebTransportSession,
+  receiveWebTransportPackets,
+  type PipeEndpoint,
+} from '../lib/transport/pipe-socket.js';
 import {
   BlockMerkleAccumulator,
   EMPTY_SHA256_HEX,
@@ -39,10 +49,7 @@ import { SAFE_MEMORY_LIMIT_BYTES } from '../lib/storage/detect.js';
 import {
   RAM_POOL_BUDGET_BYTES,
   SMALL_FILE_RAM_LIMIT_BYTES,
-  StripedWriteCoalescer,
-  WRITE_BUFFER_BYTES,
   selectReceiverStorageTier,
-  type FlushedWriteBlock,
 } from '../lib/transfer-pipeline.js';
 import {
   BENCHMARK_FILE_INDEX,
@@ -69,19 +76,19 @@ interface WorkerScope {
 
 const ctx = self as unknown as WorkerScope;
 
-const WS_OPEN = 1;
+/** Unwritten bytes at which the sender is asked to hold, and at which it may continue. */
+const DISK_BACKLOG_HIGH_BYTES = 64 * 1024 * 1024;
+const DISK_BACKLOG_LOW_BYTES = 16 * 1024 * 1024;
+const MIN_OPEN_BLOCKS = 6;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
 const LAN_TELEMETRY_INTERVAL_MS = 250;
 const MAX_EARLY_CHUNKS = 1024;
 const DEFAULT_EARLY_MAX_BYTES = 64 * 1024 * 1024;
-const DEFAULT_OPFS_PERIODIC_FLUSH_BYTES = 16 * 1024 * 1024;
 
 let configuredSessionId = 's0';
-let configuredWriteBufferBytes = WRITE_BUFFER_BYTES;
 let configuredSmallFileRamLimitBytes = SMALL_FILE_RAM_LIMIT_BYTES;
 let configuredRamPoolBudgetBytes = RAM_POOL_BUDGET_BYTES;
 let configuredEarlyArrivalMaxBytes = DEFAULT_EARLY_MAX_BYTES;
-let configuredOpfsPeriodicFlushBytes = DEFAULT_OPFS_PERIODIC_FLUSH_BYTES;
 let configuredMaxActiveMerkleBlocks = 4;
 
 export interface ReceiverLanLaneSnapshot {
@@ -96,11 +103,9 @@ export type ReceiverWorkerCommand =
       type: 'configure';
       sessionId?: string;
       readSlabBytes: number;
-      writeBufferBytes: number;
       smallFileRamLimitBytes: number;
       ramPoolBudgetBytes: number;
       earlyArrivalMaxBytes: number;
-      opfsPeriodicFlushBytes: number;
       maxActiveMerkleBlocks?: number;
     }
   | { type: 'cleanup-stale-opfs'; activeSessionIds?: string[] }
@@ -125,12 +130,10 @@ export type ReceiverWorkerCommand =
   | {
       type: 'lan-connect';
       roomId: string;
-      token: string;
       sessionSecret: string;
       laneCount: number;
       slabBytes?: number;
-      streamPath?: 'lan-stream' | 'stream';
-      locationLike: { protocol: string; host: string };
+      endpoint: PipeEndpoint;
     }
   | { type: 'lan-send-control'; json: string }
   | { type: 'lan-close' }
@@ -242,11 +245,13 @@ interface ActiveReceiverFile {
   lanSlabTracker: ChunkTracker | null;
   coverage: ByteIntervalTracker | null;
   lanSlabSize: number;
+  /** Hashing for tiers that do not write whole blocks to disk. */
   merkle: BlockMerkleAccumulator | null;
+  /** Hashes and writes whole 4 MB blocks (FSA and OPFS tiers). */
+  assembler: BlockAssembler | null;
   bytesWritten: number;
   lastProgressEmitAt: number;
   backend: StorageBackendKind;
-  writeBuffer: StripedWriteCoalescer;
 
   // Fast contiguous RAM pool for small files
   ramBuffer?: Uint8Array<ArrayBuffer>;
@@ -263,7 +268,6 @@ interface ActiveReceiverFile {
   opfsHandle?: OpfsFileHandleLike;
   opfsSync?: SyncAccessHandleLike;
   opfsTempName?: string;
-  bytesSinceLastFlush: number;
 
   // Sparse in-memory fallback (only <= 500 MB if both FSA and OPFS fail)
   memoryChunks: Map<number, Uint8Array<ArrayBuffer>>;
@@ -317,12 +321,16 @@ interface WorkerRxLanLane {
   controlChain: Promise<void>;
 }
 
+let diskBacklogBytes = 0;
+let holdRequested = false;
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 let lanEpoch = 0;
 let lanCipher: LanFrameCipher | null = null;
 let lanLanes = new Map<number, WorkerRxLanLane>();
+let lanQuicSession: WebTransport | null = null;
 let lanSlabSize = LAN_SLAB_MAX_BYTES;
 let expectedLanBatchTag: number | null = null;
 let lanLastTelemetryMs = 0;
@@ -445,14 +453,49 @@ function closeLanSockets(): void {
   }
   lanLanes.clear();
   lanCipher = null;
+  holdRequested = false;
+  try {
+    lanQuicSession?.close();
+  } catch {
+    // Already closed.
+  }
+  lanQuicSession = null;
+}
+
+function sendLanControl(json: string): void {
+  const lane0 = lanLanes.get(0);
+  const cipher = lanCipher;
+  if (!lane0 || !cipher || lane0.state !== 'open' || lane0.ws.readyState !== PIPE_OPEN) return;
+  const payload = textEncoder.encode(json);
+  const epoch = lanEpoch;
+  lane0.controlChain = lane0.controlChain
+    .then(async () => {
+      if (epoch !== lanEpoch || lane0.ws.readyState !== PIPE_OPEN) return;
+      const packet = await cipher.encrypt(LAN_FRAME_CONTROL, 0, payload);
+      if (epoch === lanEpoch && lane0.ws.readyState === PIPE_OPEN) lane0.ws.send(packet);
+    })
+    .catch(() => {});
+}
+
+/** Browsers cannot stop reading a WebSocket, so a slow disk has to slow the sender instead. */
+function trackDiskBacklog(deltaBytes: number): void {
+  diskBacklogBytes = Math.max(0, diskBacklogBytes + deltaBytes);
+  if (!holdRequested && diskBacklogBytes >= DISK_BACKLOG_HIGH_BYTES) {
+    holdRequested = true;
+    sendLanControl(PIPE_HOLD_ON);
+  } else if (holdRequested && diskBacklogBytes <= DISK_BACKLOG_LOW_BYTES) {
+    holdRequested = false;
+    sendLanControl(PIPE_HOLD_OFF);
+  }
 }
 
 async function closeAndDiscard(state: ActiveReceiverFile): Promise<void> {
   state.failed = true;
   state.merkle?.clear();
   state.merkle = null;
+  state.assembler?.clear();
+  state.assembler = null;
   releaseRamPool(state);
-  state.writeBuffer.clear();
   state.memoryChunks.clear();
   state.memorySlabs.clear();
 
@@ -593,53 +636,40 @@ function emitFileComplete(
   });
 }
 
-function dispatchWriteBlocks(state: ActiveReceiverFile, blocks: FlushedWriteBlock[]): boolean {
-  if (blocks.length === 0) return true;
-
-  if (state.backend === 'fsa' && state.fsaWritable) {
-    const writable = state.fsaWritable;
-    for (const block of blocks) {
-      state.writeChain = state.writeChain
-        .then(async () => {
-          if (state.failed) return;
-          await writable.write({
-            type: 'write',
-            position: block.offset,
-            data: block.data,
-          });
-        })
-        .catch((err) => {
-          const error = err instanceof Error ? err : new Error('Direct disk write failed.');
-          if (!state.writeError) state.writeError = error;
-          failState(state, error.message);
-        });
-    }
-    return true;
-  }
-
-  if (state.backend === 'opfs' && state.opfsSync) {
+function writeToDisk(
+  state: ActiveReceiverFile,
+  offset: number,
+  bytes: Uint8Array<ArrayBuffer>,
+): void | Promise<void> {
+  if (state.failed) return;
+  if (state.opfsSync) {
+    // Synchronous: while this blocks, the socket's receive window closes by itself.
     try {
-      for (const block of blocks) {
-        const written = state.opfsSync.write(block.data, { at: block.offset });
-        if (written !== block.data.byteLength) {
-          throw new Error(
-            `OPFS short write at offset ${block.offset}: expected ${block.data.byteLength} bytes, wrote ${written}.`,
-          );
-        }
-        state.bytesSinceLastFlush += written;
-        if (state.bytesSinceLastFlush >= configuredOpfsPeriodicFlushBytes) {
-          state.opfsSync.flush();
-          state.bytesSinceLastFlush = 0;
-        }
+      const written = state.opfsSync.write(bytes, { at: offset });
+      if (written !== bytes.byteLength) {
+        throw new Error(
+          `OPFS short write at offset ${offset}: expected ${bytes.byteLength} bytes, wrote ${written}.`,
+        );
       }
-      return true;
     } catch (err) {
       failState(state, err instanceof Error ? err.message : 'OPFS disk write failed.');
-      return false;
     }
+    return;
   }
-
-  return true;
+  const writable = state.fsaWritable;
+  if (!writable) return;
+  trackDiskBacklog(bytes.byteLength);
+  state.writeChain = state.writeChain
+    .then(async () => {
+      if (!state.failed) await writable.write({ type: 'write', position: offset, data: bytes });
+    })
+    .catch((err) => {
+      const error = err instanceof Error ? err : new Error('Direct disk write failed.');
+      state.writeError ??= error;
+      failState(state, error.message);
+    })
+    .finally(() => trackDiskBacklog(-bytes.byteLength));
+  return state.writeChain;
 }
 
 function finalizeFile(state: ActiveReceiverFile): Promise<void> {
@@ -693,12 +723,7 @@ function finalizeFile(state: ActiveReceiverFile): Promise<void> {
         return;
       }
 
-      // Flush remaining coalesced tail block, wait for queued writes, and close disk handle.
-      if (state.backend === 'fsa' || state.backend === 'opfs') {
-        const tailBlocks = state.writeBuffer.flush();
-        if (!dispatchWriteBlocks(state, tailBlocks)) return;
-      }
-
+      state.assembler?.flush();
       await state.writeChain;
       if (state.writeError) throw state.writeError;
       if (state.failed) return;
@@ -715,7 +740,7 @@ function finalizeFile(state: ActiveReceiverFile): Promise<void> {
       }
 
       if (state.backend === 'opfs' && state.opfsSync) {
-        state.opfsSync.flush();
+        // No fsync: this is a temp file read back through the same OS cache.
         const persistedSize = state.opfsSync.getSize();
         state.opfsSync.close();
         state.opfsSync = undefined;
@@ -810,7 +835,10 @@ function finalizeFile(state: ActiveReceiverFile): Promise<void> {
       };
 
       let sha256: string;
-      if (merkle) {
+      if (state.assembler) {
+        sha256 = await state.assembler.finalizeRootHex(readEvictedBlock);
+        state.assembler = null;
+      } else if (merkle) {
         sha256 = await merkle.finalizeRootHex(readEvictedBlock);
       } else {
         const fallback = new BlockMerkleAccumulator(state.size, 1, MERKLE_BLOCK_BYTES);
@@ -1075,8 +1103,9 @@ async function openFile(
       lanSlabTracker: totalSlabs > 0 ? new ChunkTracker(totalSlabs) : null,
       coverage: null,
       lanSlabSize,
+      assembler: null,
       merkle:
-        verifyIntegrity && !ramBuffer && cmd.size > 0 && isHardwareHashSupported()
+        verifyIntegrity && !ramBuffer && backend !== 'fsa' && backend !== 'opfs' && cmd.size > 0 && isHardwareHashSupported()
           ? new BlockMerkleAccumulator(
               cmd.size,
               configuredMaxActiveMerkleBlocks,
@@ -1086,10 +1115,6 @@ async function openFile(
       bytesWritten: 0,
       lastProgressEmitAt: performance.now(),
       backend,
-      writeBuffer: new StripedWriteCoalescer(
-        Math.max(256 * 1024, Math.min(512 * 1024, Math.floor(configuredWriteBufferBytes / 4))),
-        configuredWriteBufferBytes >= 4 * 1024 * 1024 ? 16 : 8,
-      ),
       ramBuffer,
       ramReservedBytes,
       fsaHandle,
@@ -1100,7 +1125,6 @@ async function openFile(
       opfsHandle,
       opfsSync,
       opfsTempName,
-      bytesSinceLastFlush: 0,
       memoryChunks: new Map(),
       memorySlabs: new Map(),
       ...(storageFallbackReason ? { storageFallbackReason } : {}),
@@ -1109,6 +1133,14 @@ async function openFile(
       failed: false,
       finalizePromise: null,
     };
+
+    if (backend === 'fsa' || backend === 'opfs') {
+      state.assembler = new BlockAssembler(cmd.size, {
+        maxOpenBlocks: Math.max(MIN_OPEN_BLOCKS, configuredMaxActiveMerkleBlocks * 2),
+        hash: verifyIntegrity && isHardwareHashSupported(),
+        write: (offset, bytes) => writeToDisk(state, offset, bytes),
+      });
+    }
 
     files.set(state.fileIndex, state);
     if (opfsTempName) {
@@ -1208,9 +1240,9 @@ function writePayloadAt(state: ActiveReceiverFile, offsetBytes: number, payload:
       return false;
     }
   }
-  if (state.backend === 'fsa' || state.backend === 'opfs') {
-    const flushedBlocks = state.writeBuffer.push(offsetBytes, payload);
-    return dispatchWriteBlocks(state, flushedBlocks);
+  if (state.assembler) {
+    state.assembler.push(offsetBytes, payload);
+    return !state.failed;
   }
   const copy = new Uint8Array(payload.byteLength);
   copy.set(payload);
@@ -1557,6 +1589,58 @@ function handleCompressedSlabFrame(frame: ArrayBuffer): void {
   );
 }
 
+/** Decrypts one packet off-thread, then routes it. Packets of one lane may finish out of order. */
+function receiveLanPacket(packet: ArrayBuffer, epoch: number, lane: { laneId: number; bytesReceived: number }): void {
+  const cipher = lanCipher;
+  if (!cipher || epoch !== lanEpoch) return;
+  const bEpoch = batchEpoch;
+  void cipher.decrypt(packet).then(
+    ({ msgType, batchTag, plaintext }) => {
+      if (epoch !== lanEpoch) return;
+      if (msgType === LAN_FRAME_CONTROL) {
+        ctx.postMessage({
+          type: 'lan-control',
+          json: textDecoder.decode(new Uint8Array(plaintext)),
+        });
+        return;
+      }
+      if (bEpoch !== batchEpoch) return;
+      if (expectedLanBatchTag !== null && batchTag !== expectedLanBatchTag) return;
+      if (msgType === LAN_FRAME_SLAB_COMPRESSED) {
+        lane.bytesReceived += Math.max(0, plaintext.byteLength - 20);
+        handleCompressedSlabFrame(plaintext);
+      } else if (msgType === LAN_FRAME_SLAB) {
+        lane.bytesReceived += Math.max(0, plaintext.byteLength - 16);
+        handleSlabFrame(plaintext);
+      } else if (msgType === LAN_FRAME_CHUNK) {
+        lane.bytesReceived += Math.max(0, plaintext.byteLength - 12);
+        handleChunkFrame(plaintext);
+      }
+      emitLanTelemetry(false);
+    },
+    (err) => {
+      if (epoch === lanEpoch) {
+        console.warn('[FluxDrop][ReceiverWorker][Pipe] Decrypt failed:', { laneId: lane.laneId, err });
+      }
+    },
+  );
+}
+
+async function openQuicReceiver(endpoint: PipeEndpoint, roomId: string, epoch: number): Promise<void> {
+  try {
+    const session = await openWebTransportSession(endpoint, roomId, 'receiver');
+    if (epoch !== lanEpoch) {
+      session.close();
+      return;
+    }
+    lanQuicSession = session;
+    const lane = { laneId: WEBTRANSPORT_LANE_BASE, bytesReceived: 0 };
+    await receiveWebTransportPackets(session, (packet) => receiveLanPacket(packet, epoch, lane));
+  } catch (err) {
+    console.info('[Starlink][Pipe] QUIC unavailable, staying on TCP:', String(err));
+  }
+}
+
 async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'lan-connect' }>): Promise<void> {
   closeLanSockets();
   const epoch = lanEpoch;
@@ -1580,19 +1664,9 @@ async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'l
   lanCipher = cipher;
 
   const laneCount = Math.max(1, Math.min(8, Math.floor(cmd.laneCount)));
-  const streamPath = cmd.streamPath === 'stream' ? 'stream' : 'lan-stream';
-
   const openLane = (laneId: number): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      const url = resolveStreamUrl(
-        cmd.roomId,
-        laneId,
-        'receiver',
-        cmd.token,
-        streamPath,
-        cmd.locationLike,
-      );
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(buildLaneUrl(cmd.endpoint, cmd.roomId, laneId, 'receiver'));
       ws.binaryType = 'arraybuffer';
 
       const lane: WorkerRxLanLane = {
@@ -1621,43 +1695,8 @@ async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'l
       };
 
       ws.onmessage = (event) => {
-        if (epoch !== lanEpoch || !lanCipher) return;
-        const raw = event.data;
-        if (!(raw instanceof ArrayBuffer)) return;
-        const activeCipher = lanCipher;
-        const bEpoch = batchEpoch;
-        void activeCipher.decrypt(raw).then(
-          ({ msgType, batchTag, plaintext }) => {
-            if (epoch !== lanEpoch) return;
-            if (msgType === LAN_FRAME_CONTROL) {
-              ctx.postMessage({
-                type: 'lan-control',
-                json: textDecoder.decode(new Uint8Array(plaintext)),
-              });
-              return;
-            }
-            if (bEpoch !== batchEpoch) return;
-            if (expectedLanBatchTag !== null && batchTag !== expectedLanBatchTag) return;
-            if (msgType === LAN_FRAME_SLAB_COMPRESSED) {
-              lane.bytesReceived += Math.max(0, plaintext.byteLength - 20);
-              handleCompressedSlabFrame(plaintext);
-              emitLanTelemetry(false);
-            } else if (msgType === LAN_FRAME_SLAB) {
-              lane.bytesReceived += Math.max(0, plaintext.byteLength - 16);
-              handleSlabFrame(plaintext);
-              emitLanTelemetry(false);
-            } else if (msgType === LAN_FRAME_CHUNK) {
-              lane.bytesReceived += Math.max(0, plaintext.byteLength - 12);
-              handleChunkFrame(plaintext);
-              emitLanTelemetry(false);
-            }
-          },
-          (err) => {
-            if (epoch === lanEpoch) {
-              console.warn('[FluxDrop][ReceiverWorker][LanTCP] Decrypt failed:', { laneId, err });
-            }
-          },
-        );
+        if (epoch !== lanEpoch) return;
+        if (event.data instanceof ArrayBuffer) receiveLanPacket(event.data, epoch, lane);
       };
 
       ws.onerror = () => {
@@ -1699,6 +1738,7 @@ async function connectLanInWorker(cmd: Extract<ReceiverWorkerCommand, { type: 'l
   }
 
   if (epoch !== lanEpoch) return;
+  if (cmd.endpoint.webTransport) void openQuicReceiver(cmd.endpoint, cmd.roomId, epoch);
   const openLanes = [...lanLanes.values()].filter((l) => l.state === 'open').length;
   ctx.postMessage({
     type: 'lan-ready',
@@ -1741,9 +1781,6 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
       if (typeof cmd.sessionId === 'string' && cmd.sessionId.trim()) {
         configuredSessionId = cmd.sessionId.trim();
       }
-      if (Number.isFinite(cmd.writeBufferBytes) && cmd.writeBufferBytes >= 64 * 1024) {
-        configuredWriteBufferBytes = Math.floor(cmd.writeBufferBytes);
-      }
       if (Number.isFinite(cmd.smallFileRamLimitBytes) && cmd.smallFileRamLimitBytes >= 0) {
         configuredSmallFileRamLimitBytes = Math.floor(cmd.smallFileRamLimitBytes);
       }
@@ -1752,9 +1789,6 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
       }
       if (Number.isFinite(cmd.earlyArrivalMaxBytes) && cmd.earlyArrivalMaxBytes >= 1024 * 1024) {
         configuredEarlyArrivalMaxBytes = Math.floor(cmd.earlyArrivalMaxBytes);
-      }
-      if (Number.isFinite(cmd.opfsPeriodicFlushBytes) && cmd.opfsPeriodicFlushBytes >= 1024 * 1024) {
-        configuredOpfsPeriodicFlushBytes = Math.floor(cmd.opfsPeriodicFlushBytes);
       }
       if (
         typeof cmd.maxActiveMerkleBlocks === 'number' &&
@@ -1817,25 +1851,9 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
       void connectLanInWorker(cmd);
       return;
 
-    case 'lan-send-control': {
-      const lane0 = lanLanes.get(0);
-      const cipher = lanCipher;
-      if (!lane0 || !cipher || lane0.state !== 'open' || lane0.ws.readyState !== WS_OPEN) {
-        return;
-      }
-      const payload = textEncoder.encode(cmd.json);
-      const epoch = lanEpoch;
-      lane0.controlChain = lane0.controlChain
-        .then(async () => {
-          if (epoch !== lanEpoch || lane0.ws.readyState !== WS_OPEN) return;
-          const packet = await cipher.encrypt(LAN_FRAME_CONTROL, 0, payload);
-          if (epoch === lanEpoch && lane0.ws.readyState === WS_OPEN) {
-            lane0.ws.send(packet);
-          }
-        })
-        .catch(() => {});
+    case 'lan-send-control':
+      sendLanControl(cmd.json);
       return;
-    }
 
     case 'lan-close':
       closeLanSockets();

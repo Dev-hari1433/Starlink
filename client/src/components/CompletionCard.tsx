@@ -88,11 +88,18 @@ export function CompletionCard({
             </span>
           )}
           {summary.allVerified ? (
-            <div className="inline-flex items-center gap-1.5 rounded-full bg-ok-soft px-3.5 py-1.5 text-xs font-semibold text-ok">
+            <div
+              data-testid="verified-badge"
+              data-verify-ms={summary.verifyMs}
+              className="inline-flex items-center gap-1.5 rounded-full bg-ok-soft px-3.5 py-1.5 text-xs font-semibold text-ok"
+            >
               <ShieldCheck className="h-3.5 w-3.5" />
               {summary.transportVerifiedOnly
                 ? 'Verified (Encrypted Transport)'
                 : 'SHA-256 Verified'}
+              {summary.verifyMs !== undefined && (
+                <span className="tabular-nums font-normal">in {summary.verifyMs} ms</span>
+              )}
             </div>
           ) : (
             <div className="inline-flex items-center gap-1.5 rounded-full bg-surface-subtle px-3.5 py-1.5 text-xs font-medium text-ink-secondary">

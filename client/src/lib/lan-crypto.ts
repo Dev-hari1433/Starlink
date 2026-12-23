@@ -15,6 +15,10 @@ export const LAN_SLAB_MAX_BYTES = 512 * 1024;
 export const LAN_FRAME_HEADER_BYTES = 13; // 1 byte msgType + 12 byte AES-GCM IV
 export const AES_GCM_TAG_BYTES = 16;
 
+/** Worker-to-worker control frames: a receiver whose disk falls behind pauses the pump. */
+export const PIPE_HOLD_ON = '{"type":"pipe-hold","on":true}';
+export const PIPE_HOLD_OFF = '{"type":"pipe-hold","on":false}';
+
 export type LanFrameMsgType =
   | typeof LAN_FRAME_CONTROL
   | typeof LAN_FRAME_CHUNK
