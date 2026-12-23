@@ -34,8 +34,13 @@ export type SignalingMessageHandler = (message: ServerSignalingMessage) => void;
 export type SignalingCloseHandler = (event: CloseEvent) => void;
 export type SignalingErrorHandler = (event: Event) => void;
 
+const CONNECT_ATTEMPTS = 3;
+const SLOW_ATTEMPT_MS = 3000;
+const FAILED_ATTEMPT_DELAY_MS = 500;
+
 export class SignalingClient {
   private ws: WebSocket | null = null;
+  private generation = 0;
   private readonly url: string;
   private messageHandler: SignalingMessageHandler | null = null;
   private closeHandler: SignalingCloseHandler | null = null;
@@ -57,56 +62,74 @@ export class SignalingClient {
     this.errorHandler = handler;
   }
 
+  /**
+   * Opens the socket, starting another attempt when one is slow or fails. A single
+   * lost packet otherwise leaves the browser waiting about 20 s before it reports it.
+   */
   connect(): Promise<void> {
     this.close();
+    const generation = ++this.generation;
     return new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.url);
-      this.ws = ws;
+      let started = 0;
+      let failed = 0;
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
 
-      const onOpen = () => {
+      const attempt = (): void => {
+        clearTimeout(timer);
         if (settled) return;
-        settled = true;
-        resolve();
-      };
-
-      const onError = (event: Event) => {
-        if (!settled) {
+        if (generation !== this.generation) {
           settled = true;
-          reject(new Error(`Unable to connect to signaling server at ${this.url}.`));
+          reject(new Error('Signaling connection was closed before opening.'));
           return;
         }
-        this.errorHandler?.(event);
-      };
+        const ws = new WebSocket(this.url);
+        started += 1;
+        if (started < CONNECT_ATTEMPTS) timer = setTimeout(attempt, SLOW_ATTEMPT_MS);
 
-      const onMessage = (event: MessageEvent<unknown>) => {
-        if (typeof event.data !== 'string') return;
-        try {
-          const parsed = JSON.parse(event.data) as ServerSignalingMessage;
-          if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
-            this.messageHandler?.(parsed);
+        ws.addEventListener('open', () => {
+          if (settled || generation !== this.generation) {
+            ws.close();
+            return;
           }
-        } catch {
-          // Ignore malformed non-JSON server frames.
-        }
-      };
-
-      const onClose = (event: CloseEvent) => {
-        if (this.ws === ws) {
-          this.ws = null;
-        }
-        if (!settled) {
           settled = true;
-          reject(new Error('Signaling connection closed before opening.'));
-          return;
-        }
-        this.closeHandler?.(event);
+          clearTimeout(timer);
+          this.adopt(ws);
+          resolve();
+        });
+        ws.addEventListener('close', () => {
+          if (settled) return;
+          failed += 1;
+          if (started < CONNECT_ATTEMPTS) {
+            clearTimeout(timer);
+            timer = setTimeout(attempt, FAILED_ATTEMPT_DELAY_MS);
+          } else if (failed === started) {
+            settled = true;
+            reject(new Error(`Unable to connect to signaling server at ${this.url}.`));
+          }
+        });
       };
+      attempt();
+    });
+  }
 
-      ws.addEventListener('open', onOpen);
-      ws.addEventListener('error', onError);
-      ws.addEventListener('message', onMessage);
-      ws.addEventListener('close', onClose);
+  private adopt(ws: WebSocket): void {
+    this.ws = ws;
+    ws.addEventListener('message', (event: MessageEvent<unknown>) => {
+      if (typeof event.data !== 'string') return;
+      try {
+        const parsed = JSON.parse(event.data) as ServerSignalingMessage;
+        if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
+          this.messageHandler?.(parsed);
+        }
+      } catch {
+        // Ignore malformed non-JSON server frames.
+      }
+    });
+    ws.addEventListener('error', (event) => this.errorHandler?.(event));
+    ws.addEventListener('close', (event) => {
+      if (this.ws === ws) this.ws = null;
+      this.closeHandler?.(event);
     });
   }
 
@@ -122,6 +145,7 @@ export class SignalingClient {
   }
 
   close(): void {
+    this.generation += 1;
     if (!this.ws) return;
     const ws = this.ws;
     this.ws = null;
