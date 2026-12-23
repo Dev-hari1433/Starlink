@@ -256,7 +256,7 @@ describe('99% stall, 3.2 GB verification, instant cancel, and >500 MB storage sa
     assert.equal(requeueCmd.slabBytes, 512 * 1024);
   });
 
-  it('cancels and disconnects instantly (<50 ms) by terminating hanging workers immediately', () => {
+  it('cancels and disconnects instantly (<50 ms) by terminating hanging workers immediately', async () => {
     const origWindow = (globalThis as unknown as { window?: unknown }).window;
     const origBroadcastChannel = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
     const origRevoke = URL.revokeObjectURL;
@@ -366,7 +366,10 @@ describe('99% stall, 3.2 GB verification, instant cancel, and >500 MB storage sa
           assert.ok(elapsedMs < 50, `${action} took ${elapsedMs.toFixed(1)} ms (must be < 50 ms)`);
           assert.equal(sender.getTerminated(), 1, `${action} must immediately terminate senderWorker`);
           assert.equal(receiver.getTerminated(), 1, `${action} must immediately terminate receiverWorker`);
-          assert.equal(pcClosed, 1, `${action} must immediately close RTCPeerConnection`);
+          // Closing can block on the network thread, so it must not delay the page's reset.
+          assert.equal(pcClosed, 0, `${action} must reset the page before closing connections`);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          assert.equal(pcClosed, 1, `${action} must close RTCPeerConnection right after`);
           assert.ok(revokedUrls.includes(`blob:${action}-dl`), `${action} must revoke download URL immediately`);
           assert.ok(revokedUrls.includes(`blob:${action}-pv`), `${action} must revoke preview URL immediately`);
           assert.equal(latest!.phase, 'idle');

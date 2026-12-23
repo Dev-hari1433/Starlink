@@ -249,6 +249,7 @@ interface ActiveBatchContext {
   sentFiles: Set<number>;
   ackedFiles: Set<number>;
   senderHashes: Map<number, string>;
+  senderHashSchemes: Map<number, 'merkle-4m' | 'transport-only' | 'sha256'>;
   receiverCompletions: Map<number, Extract<ReceiverWorkerEvent, { type: 'file-complete' }>>;
   finalizedFiles: Set<number>;
   statusResolvers: Map<number, Array<(status: ReceiverFileStatus) => void>>;
@@ -316,6 +317,7 @@ const RELAY_RETRY_COOLDOWN_MS = 20_000;
 /** While transferring, the receiver reports every 500 ms; this much silence means it is gone. */
 const PEER_SILENCE_LIMIT_MS = 10_000;
 const RECOVERY_ATTEMPT_TIMEOUT_MS = 8000;
+const DUPLICATE_OFFER_WINDOW_MS = 3000;
 const PIPE_CONNECT_TIMEOUT_MS = 6000;
 const WAN_AUTO_BOOST_MIN_BYTES = 10 * 1024 * 1024;
 const WAN_AUTO_BOOST_MIN_MBPS = 25;
@@ -528,6 +530,7 @@ export class WebRTCSession {
   private lanStreamSupported = true;
   private relayRetryAfterMs = 0;
   private lastPeerMessageMs = 0;
+  private primaryOfferAtMs = Number.NEGATIVE_INFINITY;
   private recoveryTimer: number | null = null;
   /** The worker's queue was lost with its sockets and must be rebuilt from the BitSet. */
   private pipeReopened = false;
@@ -1918,6 +1921,7 @@ export class WebRTCSession {
       sentFiles: new Set(),
       ackedFiles: new Set(),
       senderHashes: new Map(),
+      senderHashSchemes: new Map(),
       receiverCompletions: new Map(),
       finalizedFiles: new Set(),
       statusResolvers: new Map(),
@@ -2756,6 +2760,7 @@ export class WebRTCSession {
       sentFiles: new Set(),
       ackedFiles: new Set(),
       senderHashes: new Map(),
+      senderHashSchemes: new Map(),
       receiverCompletions: new Map(),
       finalizedFiles: new Set(),
       statusResolvers: new Map(),
@@ -2915,41 +2920,25 @@ export class WebRTCSession {
 
   cancelTransfer(): void {
     const batchId = this.batch?.batchId ?? this.state.pendingOffer?.batchId;
-    if (batchId) {
-      const cancelMsg: ControlMessage = { type: 'cancel', batchId, reason: 'Cancelled by user' };
-      // A busy data link can hold a control message for seconds, so signaling carries it too.
-      // Whichever copy arrives second names a batch that is already gone.
-      this.sendTransportSignal({ action: 'cancel', batchId });
-      const dc0 = this.lanes.get(0)?.controlChannel;
-      if (this.state.transportEngine === 'cloud-pipe' && dc0?.readyState === 'open') {
-        try {
-          dc0.send(JSON.stringify(cancelMsg));
-        } catch {
-          try {
-            this.sendControl(cancelMsg);
-          } catch {
-            // Channel may already be closed.
-          }
-        }
-      } else {
-        try {
-          this.sendControl(cancelMsg);
-        } catch {
-          // Channel may already be closed.
-        }
-      }
-    }
+    const cancel: ControlMessage | null = batchId
+      ? { type: 'cancel', batchId, reason: 'Cancelled by user' }
+      : null;
+    // A busy data link can hold a control message for seconds, so signaling carries it too.
+    // Whichever copy arrives second names a batch that is already gone.
+    if (batchId) this.sendTransportSignal({ action: 'cancel', batchId });
 
     const stayConnected =
       this.isPrimaryTransportOpen() &&
       this.state.role !== null &&
       this.state.transferState !== 'idle';
-
     if (stayConnected) {
+      // The page resets first: sending on a congested channel can block for a while.
       this.instantCancelBatchInSession('Transfer cancelled.', 'cancelled');
+      if (cancel) this.trySendControl(cancel);
       return;
     }
 
+    if (cancel) this.trySendControl(cancel);
     this.instantAbortAndReset('Transfer cancelled.');
   }
 
@@ -3693,6 +3682,7 @@ export class WebRTCSession {
         const meta = activeBatch.files[event.fileIndex];
         if (!meta) return;
         activeBatch.senderHashes.set(event.fileIndex, event.sha256);
+        activeBatch.senderHashSchemes.set(event.fileIndex, event.hashScheme);
         activeBatch.ledger.markDirty(event.fileIndex, {
           sha256: event.sha256,
           hashScheme: event.hashScheme,
@@ -5527,6 +5517,8 @@ export class WebRTCSession {
           } else if (msg.signal.action === 'cancel') {
             this.handleControlMessage({ type: 'cancel', batchId: msg.signal.batchId });
           } else if (msg.signal.action === 'restart-ice' && this.state.role === 'sender') {
+            // Both sides notice the same outage: one fresh offer answers both.
+            if (performance.now() - this.primaryOfferAtMs < DUPLICATE_OFFER_WINDOW_MS) return;
             if (this.state.transferState !== 'reconnecting') this.triggerAutoResume(epoch);
             this.retryReconnect();
           }
@@ -6527,6 +6519,9 @@ export class WebRTCSession {
     if (signal.kind === 'transport') return;
 
     if (signal.kind === 'sdp') {
+      if (signal.description.type === 'answer' && lane.pc.signalingState !== 'have-local-offer') {
+        return; // Answers an offer that a newer one has already replaced.
+      }
       const filteredSdp = filterSdpCandidates(this.state.mode, signal.description.sdp);
       await lane.pc.setRemoteDescription({
         type: signal.description.type,
@@ -6677,7 +6672,39 @@ export class WebRTCSession {
     if (batch.turboLanes > 1 && this.signaling?.isOpen) {
       void this.openAuxiliaryTurboLanes(batch.turboLanes, epoch);
     }
+    this.repeatPossiblyLostControl(batch);
     this.sendDebouncedSyncRequests(batch, 0);
+  }
+
+  /** A channel accepts messages it never delivers when the link dies, so say them again. */
+  private repeatPossiblyLostControl(batch: ActiveBatchContext): void {
+    for (let offset = 0; offset < batch.files.length; offset += CONTROL_BATCH_SIZE) {
+      this.trySendControl({
+        type: 'file-start-batch',
+        batchId: batch.batchId,
+        items: batch.files.slice(offset, offset + CONTROL_BATCH_SIZE).map((meta, i) => ({
+          fileId: meta.id,
+          fileIndex: offset + i,
+          chunkSize: meta.chunkSize,
+          totalChunks: meta.totalChunks,
+        })),
+      });
+    }
+    for (const fileIndex of batch.senderHashes.keys()) this.resendFileHash(batch, fileIndex);
+  }
+
+  private resendFileHash(batch: ActiveBatchContext, fileIndex: number): void {
+    const meta = batch.files[fileIndex];
+    const sha256 = batch.senderHashes.get(fileIndex);
+    if (!meta || sha256 === undefined || batch.ackedFiles.has(fileIndex)) return;
+    this.trySendControl({
+      type: 'file-hash',
+      batchId: batch.batchId,
+      fileId: meta.id,
+      fileIndex,
+      sha256,
+      hashScheme: batch.senderHashSchemes.get(fileIndex),
+    });
   }
 
   private completeReceiverBatch(completedBatch: ActiveBatchContext): void {
@@ -6930,6 +6957,7 @@ export class WebRTCSession {
       lane0.dataChannel?.readyState !== 'closed' &&
       lane0.controlChannel?.readyState !== 'closed';
     if (!reusable) this.createLanePeer(0, epoch, true);
+    this.primaryOfferAtMs = performance.now();
     void this.createAndSendOffer(0, epoch, reusable).catch((err) => {
       console.warn('[Starlink][Recovery] Could not offer lane 0:', err);
     });
@@ -7146,7 +7174,8 @@ export class WebRTCSession {
         return;
       }
       if (this.state.transferState === 'reconnecting') return;
-      if (this.batch && this.signaling?.isOpen) {
+      if (this.batch) {
+        // Signaling often drops in the same outage; recovery reconnects both.
         this.triggerAutoResume(epoch);
         return;
       }
@@ -7591,7 +7620,12 @@ export class WebRTCSession {
         activeBatch.syncStatusWaiters!.delete(msg.fileIndex);
         for (const fn of waiters) fn(msg);
       }
-      if (msg.completed || activeBatch.ackedFiles.has(msg.fileIndex)) return;
+      if (msg.completed) {
+        // It has every byte but has not confirmed: the checksum may never have arrived.
+        this.resendFileHash(activeBatch, msg.fileIndex);
+        return;
+      }
+      if (activeBatch.ackedFiles.has(msg.fileIndex)) return;
       if (msg.missingRanges.length > 0) {
         if (msg.isLanSlab || this.isLanTcpActive()) {
           this.postSender({
@@ -7804,6 +7838,8 @@ export class WebRTCSession {
             this.tryFinalizeReceiverFile(activeBatch, entry.fileIndex);
             continue;
           }
+          // Repeated after a reconnect: reopening would discard what has already arrived.
+          if (activeBatch.fileOpenedSeen.has(entry.fileIndex)) continue;
           if (
             typeof entry.chunkSize === 'number' &&
             entry.chunkSize >= 1024 &&
@@ -8173,7 +8209,9 @@ export class WebRTCSession {
 
   private checkForStall(): void {
     const activeBatch = this.batch;
-    if (!activeBatch || this.state.transferState !== 'transferring') return;
+    if (!activeBatch) return;
+    const awaitingAck = this.state.role === 'sender' && this.state.transferState === 'verifying';
+    if (this.state.transferState !== 'transferring' && !awaitingAck) return;
     if (this.state.phase !== 'connected' || this.state.paused) return;
 
     const openLaneCount = this.countOpenDataLanes();
@@ -8960,13 +8998,17 @@ export class WebRTCSession {
     pc.onconnectionstatechange = null;
     pc.oniceconnectionstatechange = null;
     pc.ondatachannel = null;
-    for (const closable of [...channels, pc]) {
-      try {
-        closable?.close();
-      } catch {
-        // Already closed.
+    // Closing waits for the network thread, which can take hundreds of milliseconds under
+    // load. The lane is already detached, so let the page show its new state first.
+    setTimeout(() => {
+      for (const closable of [...channels, pc]) {
+        try {
+          closable?.close();
+        } catch {
+          // Already closed.
+        }
       }
-    }
+    }, 0);
   }
 
   private closeAuxiliaryLanes(): void {
