@@ -13,6 +13,9 @@ import {
   computePerFileDrainedBytes,
 } from '../src/lib/telemetry.js';
 import { WebRTCSession } from '../src/lib/webrtc-session.js';
+import { LaneScheduler, StripedWriteCoalescer } from '../src/lib/transfer-pipeline.js';
+import { parseControlMessage } from '../src/lib/transfer-protocol.js';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,7 +65,7 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
       { deadlockedAuxLanes: [], primaryDeadlocked: false, allStalled: false },
     );
 
-    // At 4s: flags deadlocked aux lane 1, primary lane 0, AND allStalled!
+    // At 8s: flags deadlocked aux lane 1, primary lane 0, AND allStalled!
     assert.deepEqual(
       breaker.evaluate(SCTP_DEADLOCK_HOLD_MS, [
         { laneId: 0, bufferedAmount: 2 * 1024 * 1024, drainedBytes: 56 * 1024 * 1024, speedBytesPerSec: 0, isOpen: true },
@@ -105,22 +108,22 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.equal(tracker.getSnapshot(3100).isStalled, true);
   });
 
-  it('locks WebRTCSession WAN defaults (4 lanes, ordered: true, 32 KB auto, <= 64 KB cap) without regressing LAN mode', () => {
+  it('locks WebRTCSession WAN defaults (4 lanes, ordered: false, 32 KB auto, <= 64 KB cap, up to 6 lanes) without regressing LAN mode', () => {
     const session = new WebRTCSession(() => {});
     const init = session.getSnapshot();
     assert.equal(init.mode, 'wan');
     assert.equal(init.turboLanes, 4);
-    assert.equal(init.orderedChannels, true);
+    assert.equal(init.orderedChannels, false);
     assert.equal(init.preferredChunkSize, 32_768);
     assert.equal(init.autoSpeedBoost, true);
     assert.equal(init.preferredWanEngine, 'webrtc');
     assert.equal(init.cloudPipeAvailable, false); // Hidden until /health confirms cloudPipe: true
 
-    // Rejects manual 256 KB & 8 lanes in WebRTC WAN mode.
+    // Rejects manual 256 KB & caps WebRTC WAN at 6 lanes (no NAT exhaustion).
     session.setPreferredChunkSize(262_144);
     assert.equal(session.getSnapshot().preferredChunkSize, 65_536);
     session.setTurboLanes(8);
-    assert.equal(session.getSnapshot().turboLanes, 4);
+    assert.equal(session.getSnapshot().turboLanes, 6);
 
     // Switching to Same Wi-Fi (LAN) preserves original LAN profile & defaults cleanly.
     const fresh = new WebRTCSession(() => {});
@@ -137,22 +140,22 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.equal(fresh.getSnapshot().preferredChunkSize, 262_144);
   });
 
-  it('staggers aux lanes 1..3 cleanly with iceCandidatePoolSize=2 and matching ordered flag', async () => {
+  it('staggers aux lanes cleanly with iceCandidatePoolSize=0 and matching ordered flag', async () => {
     const auxCfg = buildRtcConfiguration('wan', {}, null, true);
-    assert.equal(auxCfg.iceCandidatePoolSize, 2);
+    assert.equal(auxCfg.iceCandidatePoolSize, 0);
 
     // Verify source invariants: aux lanes inherit orderedChannels, queue remote ICE, stagger in WAN.
     const testDir = dirname(fileURLToPath(import.meta.url));
     const src = readFileSync(resolve(testDir, '../src/lib/webrtc-session.ts'), 'utf8');
     assert.match(
       src,
-      /this\.batch\?\.sequentialStream === true \|\|\s*\(this\.batch\?\.orderedChannels \?\? this\.state\.orderedChannels\)/,
-      'auxiliary DataChannels must honor orderedChannels instead of hardcoding unordered',
+      /this\.batch\?\.sequentialStream === true \|\|\s*\(this\.batch\?\.orderedChannels \?\?\s*this\.state\.pendingOffer\?\.orderedChannels \?\?\s*this\.state\.orderedChannels\)/,
+      'auxiliary DataChannels must honor orderedChannels and receiver pendingOffer instead of hardcoding',
     );
     assert.match(
       src,
       /buildRtcConfiguration\(\s*this\.state\.mode,\s*undefined,\s*this\.serverIceServers,\s*laneId > 0/,
-      'auxiliary PeerConnections must pass isAuxiliary=true (iceCandidatePoolSize: 2)',
+      'auxiliary PeerConnections must pass isAuxiliary=true (iceCandidatePoolSize: 0)',
     );
     assert.match(
       src,
@@ -306,5 +309,79 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
           (globalThis as Record<string, unknown>).window = prevWindow;
         }
       });
+  });
+
+  it('prunes acked in-flight chunks, drops dead lanes cleanly, coalesces 4-lane interleaved writes, and validates rx-stats ackedFiles', () => {
+    const scheduler = new LaneScheduler();
+    for (let c = 0; c < 100; c += 1) {
+      scheduler.recordDispatched(c % 4, { fileIndex: 0, chunkIndex: c, payloadLength: 65536 }, 1000);
+    }
+    assert.equal(scheduler.hasRecentlyDispatched(0, 50, 2000, 3000), true);
+    assert.equal(scheduler.hasRecentlyDispatched(0, 50, 5000, 3000), false);
+    assert.equal(scheduler.pruneAckedUpTo(0, 80), 80);
+    assert.equal(scheduler.hasRecentlyDispatched(0, 10, 1500, 3000), false);
+    assert.equal(scheduler.hasRecentlyDispatched(0, 85, 1500, 3000), true);
+    // Dropping lane 1 removes only the 5 remaining unacked chunks on lane 1 (81,85,89,93,97).
+    assert.equal(scheduler.dropLane(1), 5);
+    assert.equal(scheduler.hasRecentlyDispatched(0, 85, 1500, 3000), false);
+    assert.equal(scheduler.hasRecentlyDispatched(0, 84, 1500, 3000), true);
+
+    // StripedWriteCoalescer turns 64 interleaved 64 KB chunks across 4 lanes into <= 12 disk writes with exact bytes.
+    const chunkSize = 64 * 1024;
+    const totalChunks = 64; // 4 MB
+    const source = new Uint8Array(totalChunks * chunkSize);
+    for (let i = 0; i < source.length; i += 1) source[i] = (i * 31 + (i >>> 10)) & 0xff;
+    const expected = createHash('sha256').update(source).digest('hex');
+
+    const coalescer = new StripedWriteCoalescer(512 * 1024, 8);
+    const disk = new Uint8Array(source.length);
+    let writeCount = 0;
+    const apply = (blocks: Array<{ offset: number; data: Uint8Array }>) => {
+      for (const blk of blocks) {
+        disk.set(blk.data, blk.offset);
+        writeCount += 1;
+      }
+    };
+    // Simulate 4 parallel lanes delivering contiguous runs of 16 chunks interleaved round-robin.
+    for (let step = 0; step < 16; step += 1) {
+      for (let lane = 0; lane < 4; lane += 1) {
+        const chunkIdx = lane * 16 + step;
+        const start = chunkIdx * chunkSize;
+        apply(coalescer.push(start, source.subarray(start, start + chunkSize)));
+      }
+    }
+    apply(coalescer.flush());
+    assert.ok(writeCount <= 12, `expected <= 12 coalesced writes for 4 interleaved lanes, got ${writeCount}`);
+    assert.equal(createHash('sha256').update(disk).digest('hex'), expected);
+
+    // rx-stats ackedFiles validation.
+    const valid = parseControlMessage(
+      JSON.stringify({
+        type: 'rx-stats',
+        batchId: 'b1',
+        bytesPerSec: 12000000,
+        mbps: 96,
+        ackedFiles: [{ fileIndex: 0, nextChunk: 512 }],
+      }),
+    );
+    assert.deepEqual(valid, {
+      type: 'rx-stats',
+      batchId: 'b1',
+      bytesPerSec: 12000000,
+      mbps: 96,
+      ackedFiles: [{ fileIndex: 0, nextChunk: 512 }],
+    });
+    assert.equal(
+      parseControlMessage(
+        JSON.stringify({
+          type: 'rx-stats',
+          batchId: 'b1',
+          bytesPerSec: 1,
+          mbps: 1,
+          ackedFiles: [{ fileIndex: -1, nextChunk: 10 }],
+        }),
+      ),
+      null,
+    );
   });
 });

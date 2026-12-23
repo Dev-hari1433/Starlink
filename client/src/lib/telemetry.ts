@@ -276,11 +276,11 @@ export function formatRouteLabel(
 }
 
 export const SLOW_LANE_EVAL_INTERVAL_MS = 3000;
-export const SLOW_LANE_HOLD_MS = 6000;
+export const SLOW_LANE_HOLD_MS = 10_000;
 export const SLOW_LANE_MEDIAN_RATIO = 0.2;
 export const SLOW_LANE_ABS_FLOOR_BPS = 250 * 1024;
 export const SLOW_LANE_BUFFERED_FLOOR_BYTES = 512 * 1024;
-export const SLOW_LANE_COOLDOWN_MS = 12_000;
+export const SLOW_LANE_COOLDOWN_MS = 20_000;
 
 export interface LaneHealthSample {
   laneId: number;
@@ -361,8 +361,8 @@ export class SlowLaneRecycler {
 }
 
 export const SCTP_DEADLOCK_BUFFERED_MIN_BYTES = 512 * 1024;
-export const SCTP_DEADLOCK_HOLD_MS = 4000;
-export const SCTP_DEADLOCK_COOLDOWN_MS = 6000;
+export const SCTP_DEADLOCK_HOLD_MS = 8000;
+export const SCTP_DEADLOCK_COOLDOWN_MS = 15_000;
 export const SCTP_ALL_STALL_MIN_BPS = 1024 * 1024;
 
 export interface SctpLaneHealthSample {

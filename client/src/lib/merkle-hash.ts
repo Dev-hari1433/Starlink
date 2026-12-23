@@ -145,7 +145,7 @@ export class BlockMerkleAccumulator {
    * Feeds a unique (deduplicated) byte range `[offset, offset + data.byteLength)`
    * which may span 1 or more 4 MB block boundaries and arrive in any order.
    */
-  pushSlice(offset: number, data: Uint8Array): void {
+  pushSlice(offset: number, data: Uint8Array, skipCopy = false): void {
     if (this.fileSize === 0 || data.byteLength === 0 || this.hashError) return;
 
     let pos = 0;
@@ -163,9 +163,20 @@ export class BlockMerkleAccumulator {
       if (!this.blockHashes[blockIndex] && !this.evictedBlockIndices.has(blockIndex)) {
         // Fast path: full single-block payload arrives at once — hash directly without allocating an assembly buffer.
         if (relOffset === 0 && take === expectedBytes && !this.activeBlocks.has(blockIndex)) {
-          const copy = new Uint8Array(take);
-          copy.set(data.subarray(pos, pos + take));
-          this.scheduleBlockHash(blockIndex, copy);
+          if (
+            skipCopy &&
+            pos === 0 &&
+            take === data.byteLength &&
+            data.buffer instanceof ArrayBuffer &&
+            data.byteOffset === 0 &&
+            data.byteLength === data.buffer.byteLength
+          ) {
+            this.scheduleBlockHash(blockIndex, data as Uint8Array<ArrayBuffer>);
+          } else {
+            const copy = new Uint8Array(take);
+            copy.set(data.subarray(pos, pos + take));
+            this.scheduleBlockHash(blockIndex, copy);
+          }
         } else {
           let active = this.activeBlocks.get(blockIndex);
           if (!active) {

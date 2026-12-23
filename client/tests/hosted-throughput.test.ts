@@ -91,7 +91,7 @@ describe('E2E hosted throughput architecture', () => {
     assert.ok(DEFAULT_STUN_URLS.includes('stun:stun.l.google.com:19302'));
 
     const cfg = buildRtcConfiguration('wan', {});
-    assert.equal(cfg.iceCandidatePoolSize, 8);
+    assert.equal(cfg.iceCandidatePoolSize, 4);
     assert.ok(Array.isArray(cfg.iceServers) && cfg.iceServers.length >= 1);
 
     const serverData = await fetchServerIceConfig(async () =>
@@ -245,22 +245,24 @@ describe('E2E hosted throughput architecture', () => {
     const desktopWan = getEffectiveTransferProfile('wan', DESKTOP_DEVICE_PROFILE);
     assert.equal(desktopWan, DESKTOP_WAN_DEVICE_PROFILE);
     assert.equal(desktopWan.defaultLanes, 4);
-    assert.equal(desktopWan.maxLanes, 4);
+    assert.equal(desktopWan.maxLanes, 6);
     assert.equal(desktopWan.highWaterBytes, 4 * 1024 * 1024);
-    assert.equal(desktopWan.lowWaterBytes, 1536 * 1024);
-    assert.equal(desktopWan.prefetchWindowBytes, 20 * 1024 * 1024);
+    assert.equal(desktopWan.lowWaterBytes, 2 * 1024 * 1024);
+    assert.equal(desktopWan.prefetchWindowBytes, 24 * 1024 * 1024);
     assert.equal(desktopWan.readSlabBytes, 4 * 1024 * 1024);
     assert.equal(desktopWan.maxInFlightEncryptsPerLane, 16);
     assert.equal(desktopWan.earlyArrivalMaxBytes, 32 * 1024 * 1024);
+    assert.equal(desktopWan.maxActiveMerkleBlocks, 8);
 
     const mobileWan = getEffectiveTransferProfile('wan', MOBILE_DEVICE_PROFILE);
     assert.equal(mobileWan, MOBILE_WAN_DEVICE_PROFILE);
-    assert.equal(mobileWan.defaultLanes, 3);
-    assert.equal(mobileWan.maxLanes, 4);
+    assert.equal(mobileWan.defaultLanes, 4);
+    assert.equal(mobileWan.maxLanes, 6);
     assert.equal(mobileWan.highWaterBytes, 2 * 1024 * 1024);
-    assert.equal(mobileWan.lowWaterBytes, 768 * 1024);
-    assert.equal(mobileWan.prefetchWindowBytes, 8 * 1024 * 1024);
+    assert.equal(mobileWan.lowWaterBytes, 1 * 1024 * 1024);
+    assert.equal(mobileWan.prefetchWindowBytes, 12 * 1024 * 1024);
     assert.equal(mobileWan.readSlabBytes, 1 * 1024 * 1024);
+    assert.equal(mobileWan.maxActiveMerkleBlocks, 4);
 
     assert.equal(CLOUD_PIPE_DEFAULT_LANES, 4);
     assert.equal(CLOUD_PIPE_SLAB_BYTES, 256 * 1024);
@@ -269,7 +271,7 @@ describe('E2E hosted throughput architecture', () => {
 
     assert.equal(WEBRTC_WAN_AUTO_CHUNK_SIZE, 32_768);
     assert.equal(WEBRTC_WAN_MAX_CHUNK_SIZE, 65_536);
-    assert.equal(WEBRTC_WAN_MAX_LANES, 4);
+    assert.equal(WEBRTC_WAN_MAX_LANES, 6);
     assert.equal(WAN_MAX_THROUGHPUT_CHUNK_SIZE, 32_768);
     assert.equal(resolveAutoChunkSizeForMode('wan'), 32_768);
     assert.equal(resolveAutoChunkSizeForMode('lan'), 32_768);
@@ -278,8 +280,8 @@ describe('E2E hosted throughput architecture', () => {
     assert.equal(clampWebRtcWanChunkSize(32_768), 32_768);
     assert.equal(clampWebRtcWanChunkSize(16_384), 16_384);
 
-    assert.equal(buildRtcConfiguration('wan', {}, null, false).iceCandidatePoolSize, 8);
-    assert.equal(buildRtcConfiguration('wan', {}, null, true).iceCandidatePoolSize, 2);
+    assert.equal(buildRtcConfiguration('wan', {}, null, false).iceCandidatePoolSize, 4);
+    assert.equal(buildRtcConfiguration('wan', {}, null, true).iceCandidatePoolSize, 0);
 
     const switch4 = parseControlMessage(
       JSON.stringify({

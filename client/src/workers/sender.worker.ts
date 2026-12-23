@@ -1402,7 +1402,7 @@ function hashSequentialBlockInline(
         MERKLE_BLOCK_BYTES,
       );
     }
-    entry.merkle.pushSlice(block.startByte, block.bytes);
+    entry.merkle.pushSlice(block.startByte, block.bytes, true);
     entry.merkleHashedUpToByte = block.endByte;
 
     if (entry.merkleHashedUpToByte >= entry.file.size) {
@@ -1454,23 +1454,6 @@ function emitFileSent(entry: SenderFileEntry): void {
   }
 }
 
-function hasSiblingRequeueInBlock(
-  fileIndex: number,
-  blockIndex: number,
-  chunksPerBlock: number,
-): boolean {
-  for (let i = 0; i < requeueQueue.length; i++) {
-    const candidate = requeueQueue[i]!;
-    if (
-      candidate.fileIndex === fileIndex &&
-      Math.floor(candidate.chunkIndex / chunksPerBlock) === blockIndex
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 async function processRequeueBatch(
   epoch: number,
   setActiveErrorFileIndex: (fileIndex: number | null) => void,
@@ -1479,6 +1462,12 @@ async function processRequeueBatch(
   const transferables: Transferable[] = [];
   let requeueScratchBlock: CachedSuperBlock | null = null;
   let batchBytes = 0;
+
+  // Sort once per batch so sibling chunks in the same 4 MB disk block are read
+  // together in O(N) instead of O(N^2) scanning of requeueQueue.
+  if (requeueQueue.length > 1) {
+    requeueQueue.sort((a, b) => a.fileIndex - b.fileIndex || a.chunkIndex - b.chunkIndex);
+  }
 
   while (requeueQueue.length > 0 && epoch === pumpEpoch && !webrtcPaused) {
     const item = requeueQueue.shift()!;
@@ -1509,7 +1498,12 @@ async function processRequeueBatch(
     } else {
       const chunksPerBlock = getChunksPerBlock(entry.chunkSize);
       const blockIndex = Math.floor(item.chunkIndex / chunksPerBlock);
-      if (hasSiblingRequeueInBlock(entry.fileIndex, blockIndex, chunksPerBlock)) {
+      const nextQueued = requeueQueue[0];
+      const hasSibling =
+        nextQueued !== undefined &&
+        nextQueued.fileIndex === entry.fileIndex &&
+        Math.floor(nextQueued.chunkIndex / chunksPerBlock) === blockIndex;
+      if (hasSibling) {
         const blockStart = blockIndex * getBlockSpanBytes(entry.chunkSize);
         const blockEnd = Math.min(blockStart + getBlockSpanBytes(entry.chunkSize), entry.file.size);
         const rawBlock = await entry.file.slice(blockStart, blockEnd).arrayBuffer();
@@ -1569,6 +1563,18 @@ async function processRequeueBatch(
   return true;
 }
 
+/** Macrotask yield without timers (timers are throttled in background tabs). */
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
 async function pump(): Promise<void> {
   if (pumping || webrtcPaused) return;
   pumping = true;
@@ -1582,6 +1588,11 @@ async function pump(): Promise<void> {
           errorFileIndex = fileIndex;
         });
         if (!ok || webrtcPaused) return;
+        // Yield a macrotask between requeue batches so cancel/pause/pull commands never starve.
+        if (requeueQueue.length > 0) {
+          await yieldMacrotask();
+          if (epoch !== pumpEpoch || webrtcPaused) return;
+        }
         continue;
       }
 

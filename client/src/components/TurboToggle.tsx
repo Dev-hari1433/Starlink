@@ -38,12 +38,11 @@ const LAN_SPEED_LANE_OPTIONS = [1, 2, 4, 6, 8] as const;
 function formatLaneLabel(
   count: number,
   mode: NetworkMode = 'wan',
-  effectiveMaxLanes?: number,
+  _effectiveMaxLanes?: number,
   preferredWanEngine: 'webrtc' | 'cloud-pipe' = 'webrtc',
 ): string {
   if (mode === 'wan' && preferredWanEngine !== 'cloud-pipe') {
-    const autoCount = effectiveMaxLanes !== undefined && effectiveMaxLanes <= 3 ? 3 : 4;
-    return count === autoCount ? `Auto (${autoCount})` : String(count);
+    return count === 4 ? 'Auto (4)' : String(count);
   }
   return count === 6 ? 'Auto (6)' : String(count);
 }
@@ -76,7 +75,7 @@ export function TurboToggle({
 }: TurboToggleProps) {
   const [expanded, setExpanded] = useState(false);
   const isWebRtcWan = mode === 'wan' && preferredWanEngine !== 'cloud-pipe';
-  const effectiveMaxLanes = isWebRtcWan ? Math.min(maxLanes ?? 4, 4) : (maxLanes ?? 8);
+  const effectiveMaxLanes = isWebRtcWan ? Math.min(maxLanes ?? 6, 6) : (maxLanes ?? 8);
   const laneOptions = isWebRtcWan ? WEBRTC_WAN_SPEED_LANE_OPTIONS : LAN_SPEED_LANE_OPTIONS;
   const chunkOptions = isWebRtcWan ? WEBRTC_WAN_CHUNK_SIZE_OPTIONS : CHUNK_SIZE_OPTIONS;
   const panelId = useId();

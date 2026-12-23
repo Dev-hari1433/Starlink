@@ -58,7 +58,7 @@ import {
   type DeviceProfile,
 } from './device-profile.js';
 import {
-  attachEventDrainWatcher,
+  attachDrainWatcher,
   resolveBackpressureThresholds,
 } from './flow-control.js';
 import {
@@ -298,10 +298,13 @@ const LAN_TCP_TOKEN_WAIT_MS = 600;
 const ICE_DISCONNECT_GRACE_MS = 2000;
 const MAX_AUTO_RESUME_ATTEMPTS = 5;
 const MAX_SCTP_MESSAGE_SIZE_CAP = 16_777_216;
-const MAX_REQUEUE_EXPAND_CHUNKS = 4096;
+const MAX_REQUEUE_EXPAND_CHUNKS = 256;
 const MIN_PULL_CHUNKS = 16;
 const MAX_PULL_CHUNKS = 1024;
 const MIN_REFILL_HEADROOM_BYTES = 1024 * 1024;
+const SYNC_REQUEST_DEBOUNCE_MS = 1500;
+const DEADLOCK_SYNC_DEBOUNCE_MS = 4000;
+const DRAIN_SAFETY_POLL_MS = 20;
 const CHUNK_HEADER_BYTES = 12;
 const BENCHMARK_POOL_SIZE = 4;
 const RECEIVER_IPC_BATCH_SIZE = 16;
@@ -462,6 +465,8 @@ export class WebRTCSession {
   private workerPullInFlightChunks = 0;
   private workerAllFilesSent = false;
   private pendingRequeueKeys = new Set<string>();
+  private pendingDispatchKeys = new Set<string>();
+  private lastSyncRequestByFile = new Map<number, number>();
   private senderWorker: Worker | null = null;
   private receiverWorker: Worker | null = null;
   private statsTimer: number | null = null;
@@ -625,7 +630,7 @@ export class WebRTCSession {
       chunkSizePreference: DEFAULT_CHUNK_SIZE_PREFERENCE,
       preferredChunkSize: initialChunkSize,
       adaptiveChunkNotice: null,
-      orderedChannels: true,
+      orderedChannels: false,
       lanTcpEnabled: true,
       compressionEnabled: true,
       autoSpeedBoost: true,
@@ -639,7 +644,7 @@ export class WebRTCSession {
       storageStatusNote: null,
       security: emptySecurity(),
       telemetry: {
-        ...emptyTelemetry(initialWanProfile.defaultLanes, true, 'webrtc'),
+        ...emptyTelemetry(initialWanProfile.defaultLanes, false, 'webrtc'),
         chunkSizeBytes: initialChunkSize - CHUNK_HEADER_BYTES,
       },
       benchmark: emptyBenchmark(),
@@ -831,7 +836,7 @@ export class WebRTCSession {
           : this.state.preferredChunkSize;
     const nextOrderedChannels = this.userCustomizedOrderedChannels
       ? this.state.orderedChannels
-      : mode === 'wan';
+      : false;
     const nextAutoSpeedBoost = this.userCustomizedAutoSpeedBoost
       ? this.state.autoSpeedBoost
       : mode === 'wan';
@@ -3625,6 +3630,7 @@ export class WebRTCSession {
               payloadLength: chunk.payloadLength,
               frame: chunk.frame,
             });
+            this.pendingDispatchKeys.add(requeueKey);
             this.pendingDispatchBytes += chunk.payloadLength;
           }
         }
@@ -4421,6 +4427,8 @@ export class WebRTCSession {
     this.workerPullInFlightChunks = 0;
     this.workerAllFilesSent = false;
     this.pendingRequeueKeys.clear();
+    this.pendingDispatchKeys.clear();
+    this.lastSyncRequestByFile.clear();
     this.laneScheduler.clear();
     for (const lane of this.lanes.values()) {
       this.cancelLaneDrain(lane);
@@ -4495,26 +4503,14 @@ export class WebRTCSession {
     }
 
     let totalBuffered = 0;
-    let totalEnqueued = 0;
-    let sumStatsDrained = 0;
-    let hasStatsDelta = false;
 
     for (const lane of this.lanes.values()) {
       const buf = lane.dataChannel?.readyState === 'open' ? lane.dataChannel.bufferedAmount : 0;
       totalBuffered += buf;
-      totalEnqueued += lane.enqueuedBytes;
 
-      const laneStatsDelta = Math.max(0, lane.statsBytesSent - lane.statsBytesBaseline);
-      if (laneStatsDelta > 0) {
-        hasStatsDelta = true;
-        sumStatsDrained += laneStatsDelta;
-      }
-
-      const laneDrained = computeDrainedBytes(
-        lane.enqueuedBytes,
-        buf,
-        Math.max(lane.drainedBytes, Math.min(lane.enqueuedBytes, laneStatsDelta)),
-      );
+      // Never let RTCDataChannelStats.bytesSent or duplicate retransmits inflate
+      // drainedBytes past (enqueuedBytes - bufferedAmount).
+      const laneDrained = computeDrainedBytes(lane.enqueuedBytes, buf, lane.drainedBytes);
       if (laneDrained !== lane.drainedBytes) {
         lane.drainedBytes = laneDrained;
       }
@@ -4523,27 +4519,28 @@ export class WebRTCSession {
 
     const activeBatch = this.batch;
     if (activeBatch) {
-      activeBatch.totalEnqueuedBytes = totalEnqueued;
-      let nextDrained = computeDrainedBytes(totalEnqueued, totalBuffered, activeBatch.drainedBytes);
-      if (hasStatsDelta) {
-        nextDrained = Math.max(nextDrained, Math.min(totalEnqueued, sumStatsDrained));
-      }
-      activeBatch.drainedBytes = Math.min(activeBatch.totalBytes, nextDrained);
+      // Strictly use deduplicated unique bytes enqueued (activeBatch.totalEnqueuedBytes)
+      // so retransmits on lost/recycled lanes never fabricate fake batch progress.
+      const uniqueEnqueued = activeBatch.totalEnqueuedBytes;
+      const clampedBuffered = Math.min(uniqueEnqueued, totalBuffered);
+      activeBatch.drainedBytes = Math.min(
+        activeBatch.totalBytes,
+        computeDrainedBytes(uniqueEnqueued, clampedBuffered, activeBatch.drainedBytes),
+      );
       this.maybeEnterSenderVerifying(activeBatch, totalBuffered);
       return { totalDrained: activeBatch.drainedBytes, totalBuffered };
     }
 
     const activeBench = this.benchmark;
     if (activeBench && activeBench.role === 'sender') {
-      let nextDrained = computeDrainedBytes(
-        activeBench.enqueuedBytes,
-        totalBuffered,
-        activeBench.drainedBytes,
+      activeBench.drainedBytes = Math.min(
+        activeBench.totalBytes,
+        computeDrainedBytes(
+          activeBench.enqueuedBytes,
+          Math.min(activeBench.enqueuedBytes, totalBuffered),
+          activeBench.drainedBytes,
+        ),
       );
-      if (hasStatsDelta) {
-        nextDrained = Math.max(nextDrained, Math.min(activeBench.enqueuedBytes, sumStatsDrained));
-      }
-      activeBench.drainedBytes = Math.min(activeBench.totalBytes, nextDrained);
       return { totalDrained: activeBench.drainedBytes, totalBuffered };
     }
 
@@ -4555,6 +4552,10 @@ export class WebRTCSession {
   }
 
   private popPendingDispatchHead(): void {
+    const popped = this.pendingDispatchQueue[this.pendingDispatchHead];
+    if (popped) {
+      this.pendingDispatchKeys.delete(`${popped.fileIndex}:${popped.chunkIndex}`);
+    }
     this.pendingDispatchHead += 1;
     if (this.pendingDispatchHead >= this.pendingDispatchQueue.length) {
       this.pendingDispatchQueue = [];
@@ -4608,6 +4609,9 @@ export class WebRTCSession {
         if (thresholds.highWater > maxHighWater) maxHighWater = thresholds.highWater;
       }
     }
+
+    const dispatchNowMs = performance.now();
+    let sentAny = false;
 
     while (this.pendingDispatchHead < this.pendingDispatchQueue.length) {
       const head = this.pendingDispatchQueue[this.pendingDispatchHead];
@@ -4691,17 +4695,33 @@ export class WebRTCSession {
       if (nextBuffered >= thresholds.highWater) {
         const idx = eligibleIds.indexOf(chosenLaneId);
         if (idx >= 0) eligibleIds.splice(idx, 1);
+        this.ensureDrainWatcher(lane);
       }
 
       this.popPendingDispatchHead();
       this.pendingDispatchBytes = Math.max(0, this.pendingDispatchBytes - head.payloadLength);
 
-      this.laneScheduler.recordDispatched(lane.laneId, {
-        fileIndex: head.fileIndex,
-        chunkIndex: head.chunkIndex,
-        payloadLength: head.payloadLength,
-      });
-      this.recordSentFrame(lane, head.fileIndex, head.chunkIndex, head.payloadLength);
+      this.laneScheduler.recordDispatched(
+        lane.laneId,
+        {
+          fileIndex: head.fileIndex,
+          chunkIndex: head.chunkIndex,
+          payloadLength: head.payloadLength,
+        },
+        dispatchNowMs,
+      );
+      this.recordEnqueuedFrame(lane, head.fileIndex, head.chunkIndex, head.payloadLength);
+      sentAny = true;
+    }
+
+    // Batch telemetry/ledger refresh ONCE per dispatch burst instead of per chunk
+    // (eliminates 50,000–200,000 redundant bufferedAmount reads & allocations on 3 GB files).
+    if (sentAny) {
+      const now = performance.now();
+      this.lastPayloadActivityMs = now;
+      const { totalDrained } = this.refreshSenderDrainedBytes(now);
+      this.syncSenderLedgerWithDrainedBytes(activeBatch, totalDrained, now);
+      this.emitSenderTelemetry(activeBatch, totalDrained, now, false);
     }
 
     // Keep the worker prefetch window filled continuously even while lanes drain.
@@ -4831,27 +4851,32 @@ export class WebRTCSession {
     const { lowWater } = this.getBackpressureThresholds(lane.pc.sctp?.maxMessageSize);
     lane.waitingForDrain = true;
 
-    lane.cancelDrain = attachEventDrainWatcher(dc, lowWater, () => {
-      lane.waitingForDrain = false;
-      lane.cancelDrain = null;
-      if (this.state.phase !== 'connected') return;
+    lane.cancelDrain = attachDrainWatcher(
+      dc,
+      lowWater,
+      () => {
+        lane.waitingForDrain = false;
+        lane.cancelDrain = null;
+        if (this.state.phase !== 'connected') return;
 
-      const now = performance.now();
-      if (this.benchmark && this.benchmark.role === 'sender') {
-        this.pumpBenchmark();
-        this.emitSenderBenchmarkTelemetry(now, false);
-        return;
-      }
+        const now = performance.now();
+        if (this.benchmark && this.benchmark.role === 'sender') {
+          this.pumpBenchmark();
+          this.emitSenderBenchmarkTelemetry(now, false);
+          return;
+        }
 
-      if (this.batch && !this.state.paused) {
-        const { totalDrained } = this.refreshSenderDrainedBytes(now);
-        this.emitSenderTelemetry(this.batch, totalDrained, now, false);
-        this.dispatchQueuedFrames();
-      }
-    });
+        if (this.batch && !this.state.paused) {
+          const { totalDrained } = this.refreshSenderDrainedBytes(now);
+          this.emitSenderTelemetry(this.batch, totalDrained, now, false);
+          this.dispatchQueuedFrames();
+        }
+      },
+      DRAIN_SAFETY_POLL_MS,
+    );
   }
 
-  private recordSentFrame(
+  private recordEnqueuedFrame(
     lane: LanePeer,
     fileIndex: number,
     chunkIndex: number,
@@ -4879,12 +4904,6 @@ export class WebRTCSession {
       }
       activeBatch.totalEnqueuedBytes += payloadLength;
     }
-
-    const now = performance.now();
-    this.lastPayloadActivityMs = now;
-    const { totalDrained } = this.refreshSenderDrainedBytes(now);
-    this.syncSenderLedgerWithDrainedBytes(activeBatch, totalDrained, now);
-    this.emitSenderTelemetry(activeBatch, totalDrained, now, false);
   }
 
   private syncSenderLedgerWithDrainedBytes(
@@ -6131,7 +6150,9 @@ export class WebRTCSession {
     if (laneId > 0) {
       const ordered =
         this.batch?.sequentialStream === true ||
-        (this.batch?.orderedChannels ?? this.state.orderedChannels);
+        (this.batch?.orderedChannels ??
+          this.state.pendingOffer?.orderedChannels ??
+          this.state.orderedChannels);
       const data = pc.createDataChannel(`data-${laneId}`, {
         negotiated: true,
         id: 1,
@@ -6317,27 +6338,39 @@ export class WebRTCSession {
 
     const activeBatch = this.batch;
     if (activeBatch && this.state.role === 'sender') {
-      const lost = this.laneScheduler.requeueLane(laneId);
-      const pendingCount = this.laneScheduler.getPendingRetransmitCount();
-      if (pendingCount > 0) {
-        this.laneScheduler.drainRetransmitQueue(pendingCount);
-      }
-
-      const unique = new Map<string, { fileIndex: number; chunkIndex: number }>();
-      for (const ref of lost) {
-        if (activeBatch.ackedFiles.has(ref.fileIndex)) continue;
-        unique.set(`${ref.fileIndex}:${ref.chunkIndex}`, {
-          fileIndex: ref.fileIndex,
-          chunkIndex: ref.chunkIndex,
-        });
-      }
-
-      if (unique.size > 0) {
-        const chunks = [...unique.values()];
-        for (const ref of chunks) {
-          this.pendingRequeueKeys.add(`${ref.fileIndex}:${ref.chunkIndex}`);
+      const controlOpen = this.lanes.get(0)?.controlChannel?.readyState === 'open';
+      if (controlOpen && this.state.phase === 'connected') {
+        // Drop dead lane's in-flight tracking and ask the receiver's BitSet for
+        // the exact few chunks actually missing — never blindly re-sending tens
+        // or hundreds of MB of already-received data on a 3 GB file.
+        this.laneScheduler.dropLane(laneId);
+        this.sendDebouncedSyncRequests(activeBatch, SYNC_REQUEST_DEBOUNCE_MS);
+      } else {
+        const lost = this.laneScheduler.requeueLane(laneId);
+        const pendingCount = this.laneScheduler.getPendingRetransmitCount();
+        if (pendingCount > 0) {
+          this.laneScheduler.drainRetransmitQueue(pendingCount);
         }
-        this.postSender({ type: 'requeue-chunks', chunks });
+
+        const unique = new Map<string, { fileIndex: number; chunkIndex: number }>();
+        for (const ref of lost) {
+          if (activeBatch.ackedFiles.has(ref.fileIndex)) continue;
+          const key = `${ref.fileIndex}:${ref.chunkIndex}`;
+          if (this.pendingDispatchKeys.has(key) || this.pendingRequeueKeys.has(key)) continue;
+          unique.set(key, {
+            fileIndex: ref.fileIndex,
+            chunkIndex: ref.chunkIndex,
+          });
+          if (unique.size >= MAX_REQUEUE_EXPAND_CHUNKS) break;
+        }
+
+        if (unique.size > 0) {
+          const chunks = [...unique.values()];
+          for (const ref of chunks) {
+            this.pendingRequeueKeys.add(`${ref.fileIndex}:${ref.chunkIndex}`);
+          }
+          this.postSender({ type: 'requeue-chunks', chunks });
+        }
       }
     }
 
@@ -7126,6 +7159,25 @@ export class WebRTCSession {
     }
   }
 
+  private sendDebouncedSyncRequests(activeBatch: ActiveBatchContext, minIntervalMs: number): void {
+    const now = performance.now();
+    for (let i = 0; i < activeBatch.files.length; i += 1) {
+      if (activeBatch.ackedFiles.has(i)) continue;
+      const last = this.lastSyncRequestByFile.get(i) ?? 0;
+      if (last > 0 && now - last < minIntervalMs) continue;
+      this.lastSyncRequestByFile.set(i, now);
+      try {
+        this.sendControl({
+          type: 'sync-request',
+          batchId: activeBatch.batchId,
+          fileIndex: i,
+        });
+      } catch {
+        break;
+      }
+    }
+  }
+
   private requeueMissingRanges(
     activeBatch: ActiveBatchContext,
     fileIndex: number,
@@ -7135,13 +7187,35 @@ export class WebRTCSession {
     const meta = activeBatch.files[fileIndex];
     if (!meta || missingRanges.length === 0) return;
 
-    const chunks = expandMissingRanges(fileIndex, missingRanges, meta.totalChunks);
-    if (chunks.length === 0) return;
+    const expanded = expandMissingRanges(fileIndex, missingRanges, meta.totalChunks, MAX_REQUEUE_EXPAND_CHUNKS * 4);
+    if (expanded.length === 0) return;
 
-    for (const ref of chunks) {
-      this.pendingRequeueKeys.add(`${ref.fileIndex}:${ref.chunkIndex}`);
+    const now = performance.now();
+    const graceMs = Math.max(3000, Math.round((this.state.telemetry.rttMs ?? 80) * 6));
+    const highestEnqueuedChunks =
+      meta.chunkSize > 0
+        ? Math.ceil((activeBatch.enqueuedByFile[fileIndex] ?? 0) / meta.chunkSize)
+        : 0;
+
+    const chunks: Array<{ fileIndex: number; chunkIndex: number }> = [];
+    for (let i = 0; i < expanded.length; i += 1) {
+      const ref = expanded[i]!;
+      // Never requeue chunks that haven't even been dispatched yet (beyond current read frontier).
+      if (ref.chunkIndex >= highestEnqueuedChunks) continue;
+      const key = `${ref.fileIndex}:${ref.chunkIndex}`;
+      if (this.pendingRequeueKeys.has(key) || this.pendingDispatchKeys.has(key)) continue;
+      // Skip chunks actively in flight on an open lane within the RTT grace window.
+      if (this.laneScheduler.hasRecentlyDispatched(ref.fileIndex, ref.chunkIndex, now, graceMs)) {
+        continue;
+      }
+      this.pendingRequeueKeys.add(key);
+      chunks.push(ref);
+      if (chunks.length >= MAX_REQUEUE_EXPAND_CHUNKS) break;
     }
-    this.postSender({ type: 'requeue-chunks', chunks });
+
+    if (chunks.length > 0) {
+      this.postSender({ type: 'requeue-chunks', chunks });
+    }
   }
 
   private handleControlMessage(msg: ControlMessage): void {
@@ -7194,6 +7268,21 @@ export class WebRTCSession {
 
     if (msg.type === 'rx-stats' && this.state.role === 'sender' && this.batch) {
       if (msg.batchId !== this.batch.batchId) return;
+      if (!this.isLanTcpActive() && msg.ackedFiles && msg.ackedFiles.length > 0) {
+        for (let i = 0; i < msg.ackedFiles.length; i += 1) {
+          const ack = msg.ackedFiles[i]!;
+          if (ack.nextChunk <= 0) continue;
+          this.laneScheduler.pruneAckedUpTo(ack.fileIndex, ack.nextChunk);
+          const prefix = `${ack.fileIndex}:`;
+          for (const key of this.pendingRequeueKeys) {
+            if (!key.startsWith(prefix)) continue;
+            const idx = Number.parseInt(key.slice(prefix.length), 10);
+            if (Number.isFinite(idx) && idx < ack.nextChunk) {
+              this.pendingRequeueKeys.delete(key);
+            }
+          }
+        }
+      }
       this.patch({
         telemetry: {
           ...this.state.telemetry,
@@ -8025,6 +8114,9 @@ export class WebRTCSession {
     }
 
     for (const fileIndex of unfinishedIndices) {
+      const last = this.lastSyncRequestByFile.get(fileIndex) ?? 0;
+      if (last > 0 && now - last < SYNC_REQUEST_DEBOUNCE_MS) continue;
+      this.lastSyncRequestByFile.set(fileIndex, now);
       try {
         this.sendControl({
           type: 'sync-request',
@@ -8394,11 +8486,19 @@ export class WebRTCSession {
 
     if (this.state.role === 'receiver' && activeBatch && !this.state.paused) {
       try {
+        const ackedFiles: Array<{ fileIndex: number; nextChunk: number }> = [];
+        for (const [fileIndex, nextChunk] of activeBatch.lastContiguousByFile) {
+          if (nextChunk > 0 && !activeBatch.finalizedFiles.has(fileIndex)) {
+            ackedFiles.push({ fileIndex, nextChunk });
+            if (ackedFiles.length >= 64) break;
+          }
+        }
         this.sendControl({
           type: 'rx-stats',
           batchId: activeBatch.batchId,
           bytesPerSec: speedSnap.bytesPerSec,
           mbps: speedSnap.mbps,
+          ...(ackedFiles.length > 0 ? { ackedFiles } : {}),
         });
       } catch {
         // Ignore.
@@ -8470,31 +8570,23 @@ export class WebRTCSession {
           console.warn('[Starlink][DeadlockBreaker] All WebRTC lanes stalled; triggering Cloud Pipe boost.');
           void this.boostToCloudPipe();
         } else {
-          // Real recovery when Cloud Pipe is unavailable: clear drain watchers, request BitSet sync,
-          // requeue pending frames, and reopen missing auxiliary lanes (with cooldown).
+          // Real recovery when Cloud Pipe is unavailable: clear drain watchers, drain queued
+          // frames, send debounced BitSet sync-requests, and reopen missing auxiliary lanes.
           console.warn('[Starlink][DeadlockBreaker] Attempting real recovery without Cloud Pipe.');
           for (const lane of this.getOpenDataLanes()) {
             this.cancelLaneDrain(lane);
           }
-          this.dispatchQueuedFrames();
-          this.maybePullFromWorker(true);
-          for (let i = 0; i < activeBatch.files.length; i += 1) {
-            if (activeBatch.ackedFiles.has(i)) continue;
-            try {
-              this.sendControl({
-                type: 'sync-request',
-                batchId: activeBatch.batchId,
-                fileIndex: i,
-              });
-            } catch {
-              break;
-            }
+          if (this.pendingDispatchCount() > 0) {
+            this.dispatchQueuedFrames();
+          } else if (!this.workerAllFilesSent) {
+            this.maybePullFromWorker(true);
           }
+          this.sendDebouncedSyncRequests(activeBatch, DEADLOCK_SYNC_DEBOUNCE_MS);
           if (
             activeBatch.turboLanes > 1 &&
             this.countOpenDataLanes() < activeBatch.turboLanes &&
             this.signaling?.isOpen &&
-            now - this.lastAuxRetryMs >= 8000
+            now - this.lastAuxRetryMs >= 12_000
           ) {
             this.lastAuxRetryMs = now;
             for (let laneId = 1; laneId < activeBatch.turboLanes; laneId += 1) {

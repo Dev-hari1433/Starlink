@@ -62,6 +62,7 @@ export interface ScheduledChunkRef {
   fileIndex: number;
   chunkIndex: number;
   payloadLength: number;
+  dispatchedAtMs?: number;
 }
 
 export function shouldOpenParallelLanes(
@@ -91,7 +92,7 @@ export class LaneScheduler {
   private retransmitHead = 0;
   private rrCursor = 0;
 
-  recordDispatched(laneId: number, ref: ScheduledChunkRef): void {
+  recordDispatched(laneId: number, ref: ScheduledChunkRef, nowMs: number = 0): void {
     let byFile = this.inFlightByLane.get(laneId);
     if (!byFile) {
       byFile = new Map();
@@ -106,7 +107,95 @@ export class LaneScheduler {
       fileIndex: ref.fileIndex,
       chunkIndex: ref.chunkIndex,
       payloadLength: ref.payloadLength,
+      dispatchedAtMs: ref.dispatchedAtMs ?? nowMs,
     });
+  }
+
+  /**
+   * Prunes every tracked chunk `< nextContiguousChunk` that the receiver has
+   * already confirmed durably received, keeping memory bounded to the active
+   * in-flight window instead of growing to an entire multi-GB file.
+   */
+  pruneAckedUpTo(fileIndex: number, nextContiguousChunk: number): number {
+    if (!Number.isFinite(nextContiguousChunk) || nextContiguousChunk <= 0) return 0;
+    const cutoff = Math.floor(nextContiguousChunk);
+    let removed = 0;
+    for (const [laneId, byFile] of this.inFlightByLane) {
+      const byChunk = byFile.get(fileIndex);
+      if (!byChunk) continue;
+      for (const chunkIndex of byChunk.keys()) {
+        if (chunkIndex < cutoff) {
+          byChunk.delete(chunkIndex);
+          removed += 1;
+        }
+      }
+      if (byChunk.size === 0) {
+        byFile.delete(fileIndex);
+      }
+      if (byFile.size === 0) {
+        this.inFlightByLane.delete(laneId);
+      }
+    }
+    const rtSet = this.retransmitKeys.get(fileIndex);
+    if (rtSet && rtSet.size > 0) {
+      let droppedAny = false;
+      for (const chunkIndex of rtSet) {
+        if (chunkIndex < cutoff) {
+          rtSet.delete(chunkIndex);
+          droppedAny = true;
+        }
+      }
+      if (rtSet.size === 0) {
+        this.retransmitKeys.delete(fileIndex);
+      }
+      if (droppedAny) {
+        const remaining: ScheduledChunkRef[] = [];
+        for (let i = this.retransmitHead; i < this.retransmitQueue.length; i += 1) {
+          const entry = this.retransmitQueue[i]!;
+          if (entry.fileIndex !== fileIndex || entry.chunkIndex >= cutoff) {
+            remaining.push(entry);
+          }
+        }
+        this.retransmitQueue = remaining;
+        this.retransmitHead = 0;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Drops in-flight tracking for a closed/recycled lane without blindly
+   * requeueing its entire history (callers issue a targeted BitSet sync-request
+   * so only genuinely missing chunks are ever retransmitted).
+   */
+  dropLane(laneId: number): number {
+    const byFile = this.inFlightByLane.get(laneId);
+    if (!byFile) return 0;
+    let count = 0;
+    for (const byChunk of byFile.values()) {
+      count += byChunk.size;
+    }
+    this.inFlightByLane.delete(laneId);
+    return count;
+  }
+
+  /**
+   * Returns true if this chunk is still tracked as in-flight on an open lane
+   * and was dispatched within `graceMs`, preventing duplicate sync-status waves.
+   */
+  hasRecentlyDispatched(
+    fileIndex: number,
+    chunkIndex: number,
+    nowMs: number,
+    graceMs: number,
+  ): boolean {
+    for (const byFile of this.inFlightByLane.values()) {
+      const ref = byFile.get(fileIndex)?.get(chunkIndex);
+      if (ref && ref.dispatchedAtMs !== undefined && nowMs - ref.dispatchedAtMs < graceMs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   acknowledgeFile(fileIndex: number): void {
@@ -137,7 +226,9 @@ export class LaneScheduler {
     const requeued: ScheduledChunkRef[] = [];
     for (const byChunk of byFile.values()) {
       for (const ref of byChunk.values()) {
-        requeued.push(ref);
+        // Metadata only: the dispatch timestamp must not survive into the retransmit queue.
+        const { dispatchedAtMs: _sentAt, ...meta } = ref;
+        requeued.push(meta);
       }
     }
     requeued.sort((a, b) => a.fileIndex - b.fileIndex || a.chunkIndex - b.chunkIndex);
@@ -337,6 +428,154 @@ export class CoalescingWriteBuffer {
     this.startOffset = -1;
     this.length = 0;
     return { offset, data };
+  }
+}
+
+interface WriteCoalesceSlot {
+  startOffset: number;
+  length: number;
+  lastSeq: number;
+  buffer: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Multi-slot LRU coalescing writer for parallel multi-lane WebRTC reception.
+ *
+ * Unlike a single-cursor CoalescingWriteBuffer (which flushes on every single
+ * chunk when 4–6 lanes arrive interleaved), StripedWriteCoalescer maintains up
+ * to `maxSlots` active contiguous runs so each lane coalesces 512 KB–1 MB
+ * before issuing a single sequential disk/IPC write — cutting syscalls and
+ * FileSystemWritableFileStream IPC hops by 10x–30x.
+ */
+export class StripedWriteCoalescer {
+  private readonly slotCapacity: number;
+  private readonly maxSlots: number;
+  private readonly slots: WriteCoalesceSlot[] = [];
+  private seq = 0;
+
+  constructor(slotCapacity: number = 512 * 1024, maxSlots: number = 16) {
+    this.slotCapacity = Math.max(16 * 1024, Math.floor(slotCapacity));
+    this.maxSlots = Math.max(1, Math.floor(maxSlots));
+  }
+
+  get bufferedBytes(): number {
+    let total = 0;
+    for (let i = 0; i < this.slots.length; i += 1) {
+      total += this.slots[i]!.length;
+    }
+    return total;
+  }
+
+  get activeSlotCount(): number {
+    return this.slots.length;
+  }
+
+  push(offset: number, data: Uint8Array): FlushedWriteBlock[] {
+    if (data.byteLength === 0) return [];
+    const out: FlushedWriteBlock[] = [];
+    this.seq += 1;
+
+    if (data.byteLength >= this.slotCapacity) {
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      out.push({ offset, data: copy });
+      return out;
+    }
+
+    // First look for a slot whose contiguous end matches this chunk's offset.
+    for (let i = 0; i < this.slots.length; i += 1) {
+      const slot = this.slots[i]!;
+      if (slot.startOffset + slot.length !== offset) continue;
+
+      if (slot.length + data.byteLength <= this.slotCapacity) {
+        slot.buffer.set(data, slot.length);
+        slot.length += data.byteLength;
+        slot.lastSeq = this.seq;
+        if (slot.length >= this.slotCapacity) {
+          out.push(this.drainSlotAt(i));
+        }
+        return out;
+      }
+
+      // Slot is nearly full; flush it cleanly and reuse it for this new chunk.
+      out.push({
+        offset: slot.startOffset,
+        data: slot.buffer.slice(0, slot.length),
+      });
+      slot.buffer.set(data, 0);
+      slot.startOffset = offset;
+      slot.length = data.byteLength;
+      slot.lastSeq = this.seq;
+      return out;
+    }
+
+    // No contiguous slot matched; allocate a new slot or recycle the LRU slot.
+    let targetSlot: WriteCoalesceSlot;
+    if (this.slots.length < this.maxSlots) {
+      targetSlot = {
+        startOffset: offset,
+        length: 0,
+        lastSeq: this.seq,
+        buffer: new Uint8Array(this.slotCapacity),
+      };
+      this.slots.push(targetSlot);
+    } else {
+      let oldestIdx = 0;
+      let oldestSeq = this.slots[0]!.lastSeq;
+      for (let i = 1; i < this.slots.length; i += 1) {
+        if (this.slots[i]!.lastSeq < oldestSeq) {
+          oldestSeq = this.slots[i]!.lastSeq;
+          oldestIdx = i;
+        }
+      }
+      targetSlot = this.slots[oldestIdx]!;
+      if (targetSlot.length > 0) {
+        out.push({
+          offset: targetSlot.startOffset,
+          data: targetSlot.buffer.slice(0, targetSlot.length),
+        });
+      }
+    }
+
+    targetSlot.startOffset = offset;
+    targetSlot.buffer.set(data, 0);
+    targetSlot.length = data.byteLength;
+    targetSlot.lastSeq = this.seq;
+    return out;
+  }
+
+  flush(): FlushedWriteBlock[] {
+    if (this.slots.length === 0) return [];
+    const out: FlushedWriteBlock[] = [];
+    // Flush in ascending byte-offset order for optimal sequential disk locality.
+    const sorted = this.slots
+      .filter((slot) => slot.length > 0)
+      .sort((a, b) => a.startOffset - b.startOffset);
+    for (let i = 0; i < sorted.length; i += 1) {
+      const slot = sorted[i]!;
+      out.push({
+        offset: slot.startOffset,
+        data: slot.buffer.slice(0, slot.length),
+      });
+      slot.length = 0;
+      slot.startOffset = -1;
+    }
+    this.slots.length = 0;
+    return out;
+  }
+
+  clear(): void {
+    this.slots.length = 0;
+  }
+
+  private drainSlotAt(index: number): FlushedWriteBlock {
+    const slot = this.slots[index]!;
+    const block: FlushedWriteBlock = {
+      offset: slot.startOffset,
+      data: slot.buffer.slice(0, slot.length),
+    };
+    this.slots.splice(index, 1);
+    return block;
   }
 }
 

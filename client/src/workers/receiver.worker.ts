@@ -37,9 +37,9 @@ import {
 } from '../lib/opfs-cleanup.js';
 import { SAFE_MEMORY_LIMIT_BYTES } from '../lib/storage/detect.js';
 import {
-  CoalescingWriteBuffer,
   RAM_POOL_BUDGET_BYTES,
   SMALL_FILE_RAM_LIMIT_BYTES,
+  StripedWriteCoalescer,
   WRITE_BUFFER_BYTES,
   selectReceiverStorageTier,
   type FlushedWriteBlock,
@@ -246,7 +246,7 @@ interface ActiveReceiverFile {
   bytesWritten: number;
   lastProgressEmitAt: number;
   backend: StorageBackendKind;
-  writeBuffer: CoalescingWriteBuffer;
+  writeBuffer: StripedWriteCoalescer;
 
   // Fast contiguous RAM pool for small files
   ramBuffer?: Uint8Array<ArrayBuffer>;
@@ -1086,7 +1086,10 @@ async function openFile(
       bytesWritten: 0,
       lastProgressEmitAt: performance.now(),
       backend,
-      writeBuffer: new CoalescingWriteBuffer(configuredWriteBufferBytes),
+      writeBuffer: new StripedWriteCoalescer(
+        Math.max(256 * 1024, Math.min(512 * 1024, Math.floor(configuredWriteBufferBytes / 4))),
+        configuredWriteBufferBytes >= 4 * 1024 * 1024 ? 16 : 8,
+      ),
       ramBuffer,
       ramReservedBytes,
       fsaHandle,

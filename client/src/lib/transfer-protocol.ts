@@ -20,8 +20,8 @@ export const DEFAULT_LAN_WEBRTC_CHUNK_SIZE: ChunkSizeOption = 32768;
 export const DEFAULT_WAN_WEBRTC_CHUNK_SIZE: ChunkSizeOption = 16384;
 export const WEBRTC_WAN_AUTO_CHUNK_SIZE: ChunkSizeOption = 32768;
 export const WEBRTC_WAN_MAX_CHUNK_SIZE: ChunkSizeOption = 65536;
-export const WEBRTC_WAN_MAX_LANES = 4;
-export const WEBRTC_WAN_SPEED_LANE_OPTIONS = [1, 2, 3, 4] as const;
+export const WEBRTC_WAN_MAX_LANES = 6;
+export const WEBRTC_WAN_SPEED_LANE_OPTIONS = [1, 2, 3, 4, 6] as const;
 export const WEBRTC_WAN_CHUNK_SIZE_OPTIONS = [16384, 32768, 65536] as const;
 export const WAN_MAX_THROUGHPUT_CHUNK_SIZE: ChunkSizeOption = WEBRTC_WAN_AUTO_CHUNK_SIZE;
 
@@ -790,11 +790,32 @@ export function parseControlMessage(raw: string): ControlMessage | null {
       ) {
         return null;
       }
+      let ackedFiles: Array<{ fileIndex: number; nextChunk: number }> | undefined;
+      if (data.ackedFiles !== undefined) {
+        if (!Array.isArray(data.ackedFiles) || data.ackedFiles.length > 64) {
+          return null;
+        }
+        ackedFiles = [];
+        for (const entry of data.ackedFiles) {
+          if (
+            !isRecord(entry) ||
+            !isNonNegativeInt(entry.fileIndex) ||
+            !isNonNegativeInt(entry.nextChunk)
+          ) {
+            return null;
+          }
+          ackedFiles.push({
+            fileIndex: entry.fileIndex,
+            nextChunk: entry.nextChunk,
+          });
+        }
+      }
       return {
         type: 'rx-stats',
         batchId: data.batchId,
         bytesPerSec: data.bytesPerSec,
         mbps: data.mbps,
+        ...(ackedFiles !== undefined ? { ackedFiles } : {}),
       };
     }
 

@@ -236,6 +236,7 @@ export type ControlMessage =
       batchId: string;
       bytesPerSec: number;
       mbps: number;
+      ackedFiles?: Array<{ fileIndex: number; nextChunk: number }>;
     }
   | { type: 'benchmark-start'; batchId: string; totalBytes: number; chunkSize: number }
   | { type: 'benchmark-ready'; batchId: string }

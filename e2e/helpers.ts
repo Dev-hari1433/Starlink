@@ -581,10 +581,10 @@ export async function monitorTransferUntilComplete(
     // so fast ~2s transfers never finish before activeLanes is sampled.
     if (!drawerToggled && !senderDone) {
       const statsBtn = senderPage.locator('[data-testid="transfer-stats-toggle"]');
-      if (await statsBtn.isVisible().catch(() => false)) {
-        const expanded = await statsBtn.getAttribute('aria-expanded');
+      const expanded = await statsBtn.getAttribute('aria-expanded', { timeout: 250 }).catch(() => null);
+      if (expanded !== null) {
         if (expanded === 'false') {
-          await statsBtn.click().catch(() => {});
+          await statsBtn.click({ timeout: 250 }).catch(() => {});
         }
         drawerToggled = true;
       }
