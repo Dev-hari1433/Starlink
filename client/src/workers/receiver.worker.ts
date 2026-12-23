@@ -20,6 +20,7 @@ import {
   decodeLanSlabFrame,
   PIPE_HOLD_OFF,
   PIPE_HOLD_ON,
+  type PipeDeliveryReport,
 } from '../lib/lan-crypto.js';
 import {
   PIPE_OPEN,
@@ -333,6 +334,7 @@ let lanEpoch = 0;
 let lanCipher: LanFrameCipher | null = null;
 let lanLanes = new Map<number, WorkerRxLanLane>();
 let lanQuicSession: WebTransport | null = null;
+let quicBytesReceived = 0;
 let lanSlabSize = LAN_SLAB_MAX_BYTES;
 let expectedLanBatchTag: number | null = null;
 let lanLastTelemetryMs = 0;
@@ -432,6 +434,14 @@ function emitLanTelemetry(force = false): void {
   const now = performance.now();
   if (!force && now - lanLastTelemetryMs < LAN_TELEMETRY_INTERVAL_MS) return;
   lanLastTelemetryMs = now;
+  if (lanQuicSession) {
+    const report: PipeDeliveryReport = {
+      type: 'pipe-delivered',
+      webtransport: quicBytesReceived,
+      websocket: [...lanLanes.values()].reduce((sum, lane) => sum + lane.bytesReceived, 0),
+    };
+    sendLanControl(JSON.stringify(report));
+  }
   ctx.postMessage({
     type: 'lan-telemetry',
     lanes: snapshotLanLanes(),
@@ -456,6 +466,7 @@ function closeLanSockets(): void {
   lanLanes.clear();
   lanCipher = null;
   holdRequested = false;
+  quicBytesReceived = 0;
   try {
     lanQuicSession?.close();
   } catch {
@@ -1646,7 +1657,10 @@ async function openQuicReceiver(endpoint: PipeEndpoint, roomId: string, epoch: n
     }
     lanQuicSession = session;
     const lane = { laneId: WEBTRANSPORT_LANE_BASE, bytesReceived: 0 };
-    await receiveWebTransportPackets(session, (packet) => receiveLanPacket(packet, epoch, lane));
+    await receiveWebTransportPackets(session, (packet) => {
+      quicBytesReceived += packet.byteLength;
+      receiveLanPacket(packet, epoch, lane);
+    });
   } catch (err) {
     console.info('[Starlink][Pipe] QUIC unavailable, staying on TCP:', String(err));
   }

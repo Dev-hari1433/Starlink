@@ -142,14 +142,14 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
         if (reply.exceptionDetails) throw new Error(JSON.stringify(reply.exceptionDetails));
         return (reply.result as { value: T }).value;
       };
-      return {
+      const page: RawPage = {
         errors,
         log,
         evaluate,
         async goto(url) {
           await send('Page.navigate', { url }, sessionId);
           await new Promise((r) => setTimeout(r, 300));
-          await this.waitFor(`document.readyState === 'complete'`);
+          await page.waitFor(`document.readyState === 'complete'`);
         },
         async setFile(selector, filePath) {
           const { result } = await send(
@@ -173,6 +173,7 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
           }
         },
       };
+      return page;
     },
     async close() {
       const exited = new Promise((resolve) => proc.once('exit', resolve));
@@ -272,7 +273,7 @@ export async function measureThroughput(options: {
         if (badge) {
           clearInterval(timer);
           resolve({ total: performance.now() - start, verify: badge.dataset.verifyMs ?? '-1' });
-        } else if (performance.now() - start > 60000) {
+        } else if (performance.now() - start > 40000) {
           clearInterval(timer);
           reject(new Error(document.body.innerText.slice(0, 800)));
         }
@@ -289,6 +290,9 @@ export async function measureThroughput(options: {
       route: route.trim(),
       errors: [...sender.errors, ...receiver.errors],
     };
+  } catch (err) {
+    const tail = (page: RawPage) => page.log.slice(-20).join('\n');
+    throw new Error(`${String(err)}\n--- sender\n${tail(sender)}\n--- receiver\n${tail(receiver)}`);
   } finally {
     await browser.close();
   }

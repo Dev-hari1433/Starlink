@@ -199,16 +199,18 @@ export async function receiveWebTransportPackets(
 
 export interface PipeLoad {
   open: boolean;
-  /** Bytes that have left this device over that transport in this batch. */
-  drainedBytes: number;
+  /** Bytes the receiver reports over that transport. Local send queues look faster than the link. */
+  deliveredBytes: number;
 }
 
 const PROBE_MS = 1500;
+const STALL_MS = 3000;
 
 /**
  * Picks the faster pipe by measurement. QUIC goes first because it copes best
  * with lossy, high-latency links; TCP then gets the same trial, and the quicker
- * one carries the rest. With only one transport open there is nothing to decide.
+ * one carries the rest. A pipe that stops delivering is abandoned for the other.
+ * With only one transport open there is nothing to decide.
  */
 export class PipeSelector {
   private phase: 'quic-trial' | 'tcp-trial' | 'decided' = 'quic-trial';
@@ -216,23 +218,37 @@ export class PipeSelector {
   private trialStartBytes = 0;
   private quicRate = 0;
   private winner: PipeKind = 'websocket';
+  private progressMs = 0;
+  private progressBytes = -1;
 
   select(nowMs: number, quic: PipeLoad, tcp: PipeLoad): PipeKind {
     if (!quic.open) return 'websocket';
     if (!tcp.open) return 'webtransport';
+
+    const total = quic.deliveredBytes + tcp.deliveredBytes;
+    if (total !== this.progressBytes) {
+      this.progressBytes = total;
+      this.progressMs = nowMs;
+    }
+    if (nowMs - this.progressMs > STALL_MS) {
+      const stuck = this.phase === 'decided' ? this.winner : this.trialKind();
+      this.winner = stuck === 'webtransport' ? 'websocket' : 'webtransport';
+      this.phase = 'decided';
+      this.progressMs = nowMs;
+    }
     if (this.phase === 'decided') return this.winner;
 
-    const current: PipeKind = this.phase === 'quic-trial' ? 'webtransport' : 'websocket';
+    const current = this.trialKind();
     const load = this.phase === 'quic-trial' ? quic : tcp;
     if (this.trialStartMs === null) {
       this.trialStartMs = nowMs;
-      this.trialStartBytes = load.drainedBytes;
+      this.trialStartBytes = load.deliveredBytes;
       return current;
     }
     const elapsed = nowMs - this.trialStartMs;
     if (elapsed < PROBE_MS) return current;
 
-    const rate = (load.drainedBytes - this.trialStartBytes) / elapsed;
+    const rate = (load.deliveredBytes - this.trialStartBytes) / elapsed;
     this.trialStartMs = null;
     if (this.phase === 'quic-trial') {
       this.quicRate = rate;
@@ -242,5 +258,14 @@ export class PipeSelector {
     this.phase = 'decided';
     this.winner = this.quicRate >= rate ? 'webtransport' : 'websocket';
     return this.winner;
+  }
+
+  /** After a pause, silence so far says nothing about the pipe. */
+  resumed(): void {
+    this.progressBytes = -1;
+  }
+
+  private trialKind(): PipeKind {
+    return this.phase === 'quic-trial' ? 'webtransport' : 'websocket';
   }
 }

@@ -174,14 +174,14 @@ describe('PacketDeframer', () => {
 describe('PipeSelector', () => {
   const run = (quicRate: number, tcpRate: number) => {
     const selector = new PipeSelector();
-    const quic = { open: true, drainedBytes: 0 };
-    const tcp = { open: true, drainedBytes: 0 };
+    const quic = { open: true, deliveredBytes: 0 };
+    const tcp = { open: true, deliveredBytes: 0 };
     const picks: string[] = [];
     for (let now = 0; now <= 6000; now += 100) {
       const pick = selector.select(now, quic, tcp);
       picks.push(pick);
-      if (pick === 'webtransport') quic.drainedBytes += quicRate;
-      else tcp.drainedBytes += tcpRate;
+      if (pick === 'webtransport') quic.deliveredBytes += quicRate;
+      else tcp.deliveredBytes += tcpRate;
     }
     return picks;
   };
@@ -192,9 +192,27 @@ describe('PipeSelector', () => {
     assert.equal(run(5, 50).at(-1), 'websocket');
   });
 
+  it('abandons a pipe that stops delivering, but not one that was merely paused', () => {
+    const selector = new PipeSelector();
+    const quic = { open: true, deliveredBytes: 1 };
+    const tcp = { open: true, deliveredBytes: 0 };
+    let now = 0;
+    for (; now < 1000; now += 100) assert.equal(selector.select(now, quic, tcp), 'webtransport');
+    now += 60_000; // paused by the user
+    selector.resumed();
+    // The QUIC trial has run its time, so TCP's trial is next; nothing was abandoned.
+    assert.equal(selector.select(now, quic, tcp), 'websocket');
+
+    const stuck = new PipeSelector();
+    const picks: string[] = [];
+    for (let t = 0; t < 12_000; t += 100) picks.push(stuck.select(t, quic, tcp));
+    assert.equal(picks[0], 'webtransport');
+    assert.notEqual(picks[40], picks[80], 'keeps alternating until something moves');
+  });
+
   it('uses the only open pipe without a trial', () => {
-    const closed = { open: false, drainedBytes: 0 };
-    const open = { open: true, drainedBytes: 0 };
+    const closed = { open: false, deliveredBytes: 0 };
+    const open = { open: true, deliveredBytes: 0 };
     assert.equal(new PipeSelector().select(0, closed, open), 'websocket');
     assert.equal(new PipeSelector().select(0, open, closed), 'webtransport');
   });

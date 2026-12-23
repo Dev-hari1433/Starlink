@@ -13,7 +13,6 @@ import {
 } from '@playwright/test';
 
 export const MB = 1024 * 1024;
-export const TARGET_25MB = 25 * MB;
 export const E2E_TARGET = process.env.E2E_TARGET === 'worker' ? 'worker' : 'node';
 
 export function resolveScreenshotDir(): string {
@@ -694,40 +693,6 @@ export async function getOpfsStats(
 
     await walk(root, '');
     return { fileCount, totalBytes, files };
-  });
-}
-
-export async function assertNoContradictoryStates(
-  page: Page,
-  expected: 'paused' | 'reconnecting' | 'ready' | 'transferring' | 'completed',
-): Promise<void> {
-  const body = await page.evaluate(() => document.body.innerText);
-  const hasPaused = /\bPaused\b/.test(body);
-  const hasInterrupted = /Connection interrupted/i.test(body);
-  const hasRetryNow = /\bRetry Now\b/i.test(body);
-
-  if (expected === 'paused') {
-    expect(hasPaused, 'Expected Paused indicator').toBe(true);
-    expect(hasInterrupted, 'Paused state must NOT show Connection interrupted').toBe(false);
-    expect(hasRetryNow, 'Paused state must NOT show Retry Now').toBe(false);
-    expect(/\bCancelled\b/.test(body), 'Paused state must NOT show Cancelled').toBe(false);
-  } else if (expected === 'reconnecting') {
-    expect(hasInterrupted, 'Expected Connection interrupted banner').toBe(true);
-    expect(hasRetryNow, 'Expected Retry Now button').toBe(true);
-    expect(hasPaused, 'Reconnecting state must NOT show Paused').toBe(false);
-  } else if (expected === 'ready') {
-    expect(hasPaused, 'Clean ready state must NOT retain Paused').toBe(false);
-    expect(hasInterrupted, 'Clean ready state must NOT retain Connection interrupted').toBe(false);
-    expect(hasRetryNow, 'Clean ready state must NOT retain Retry Now').toBe(false);
-  }
-}
-
-export async function readDisplayedSpeedValue(page: Page): Promise<number> {
-  return page.evaluate(() => {
-    const matches = Array.from(document.body.innerText.matchAll(/(\d+(?:\.\d+)?)\s*(B\/s|KB\/s|MB\/s|GB\/s|Mbps)/gi));
-    if (matches.length === 0) return 0;
-    const primary = matches[0]!;
-    return Number.parseFloat(primary[1]!);
   });
 }
 

@@ -19,6 +19,19 @@ export const AES_GCM_TAG_BYTES = 16;
 export const PIPE_HOLD_ON = '{"type":"pipe-hold","on":true}';
 export const PIPE_HOLD_OFF = '{"type":"pipe-hold","on":false}';
 
+/** Worker-to-worker report of bytes received per transport, while both are open. */
+export interface PipeDeliveryReport {
+  type: 'pipe-delivered';
+  webtransport: number;
+  websocket: number;
+}
+
+export function parsePipeDelivery(json: string): PipeDeliveryReport | null {
+  if (!json.startsWith('{"type":"pipe-delivered"')) return null;
+  const report = JSON.parse(json) as PipeDeliveryReport;
+  return Number.isFinite(report.webtransport) && Number.isFinite(report.websocket) ? report : null;
+}
+
 export type LanFrameMsgType =
   | typeof LAN_FRAME_CONTROL
   | typeof LAN_FRAME_CHUNK

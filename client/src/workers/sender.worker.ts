@@ -10,6 +10,7 @@ import {
   PIPE_HOLD_ON,
   encodeCompressedLanSlabFrame,
   encodeLanSlabFrame,
+  parsePipeDelivery,
 } from '../lib/lan-crypto.js';
 import {
   PIPE_OPEN,
@@ -54,6 +55,8 @@ interface WorkerScope {
 const ctx = self as unknown as WorkerScope;
 
 const DRAIN_POLL_MS = 4;
+/** QUIC keeps its own in-flight window, so this queue only has to hide encryption latency. */
+const QUIC_HIGH_WATER_BYTES = 1024 * 1024;
 const READ_AHEAD_BLOCKS = 2;
 const COMPRESSION_PROBE_BYTES = 256 * 1024;
 const LAN_TELEMETRY_INTERVAL_MS = 250;
@@ -375,6 +378,7 @@ let lanLastTelemetryMs = 0;
 let lanBenchmark: LanBenchmarkState | null = null;
 let lanDrainTimer: ReturnType<typeof setInterval> | null = null;
 let lanPeerHold = false;
+let lanDelivered: Record<PipeKind, number> = { websocket: 0, webtransport: 0 };
 let lanSelector = new PipeSelector();
 let lanActivePipe: PipeKind = 'websocket';
 let lanQuicSession: WebTransport | null = null;
@@ -556,6 +560,7 @@ function closeLanSockets(): void {
   lanJobs = [];
   lanPaused = false;
   lanPeerHold = false;
+  lanDelivered = { websocket: 0, webtransport: 0 };
   lanSelector = new PipeSelector();
   lanActivePipe = 'websocket';
   try {
@@ -590,13 +595,11 @@ function isLaneOpen(lane: WorkerLanLane): boolean {
 /** Open lanes of whichever transport is currently carrying file data, by lane id. */
 function getOpenLanLanes(): WorkerLanLane[] {
   const loads: Record<PipeKind, PipeLoad> = {
-    websocket: { open: false, drainedBytes: 0 },
-    webtransport: { open: false, drainedBytes: 0 },
+    websocket: { open: false, deliveredBytes: lanDelivered.websocket },
+    webtransport: { open: false, deliveredBytes: lanDelivered.webtransport },
   };
   for (const lane of lanLanes.values()) {
-    const load = loads[lane.kind];
-    if (isLaneOpen(lane)) load.open = true;
-    load.drainedBytes += Math.max(0, lane.enqueuedBytes - lane.inFlightBytes - lane.ws.bufferedAmount);
+    if (isLaneOpen(lane)) loads[lane.kind].open = true;
   }
   lanActivePipe = lanSelector.select(performance.now(), loads.webtransport, loads.websocket);
   const out: WorkerLanLane[] = [];
@@ -616,7 +619,8 @@ function pickBestLanLane(openLanes: WorkerLanLane[], startCursor: number): { lan
     const idx = (startCursor + i) % openLanes.length;
     const candidate = openLanes[idx]!;
     if (candidate.inFlightEncrypts >= lanMaxInFlightEncrypts) continue;
-    if (candidate.ws.bufferedAmount + candidate.inFlightBytes >= lanHighWaterBytes) continue;
+    const highWater = candidate.kind === 'webtransport' ? QUIC_HIGH_WATER_BYTES : lanHighWaterBytes;
+    if (candidate.ws.bufferedAmount + candidate.inFlightBytes >= highWater) continue;
     const load = candidate.ws.bufferedAmount + candidate.inFlightBytes;
     if (load < bestLoad) {
       bestLoad = load;
@@ -1150,7 +1154,15 @@ async function connectLanInWorker(cmd: Extract<SenderWorkerCommand, { type: 'lan
               const json = textDecoder.decode(new Uint8Array(plaintext));
               if (json === PIPE_HOLD_ON || json === PIPE_HOLD_OFF) {
                 lanPeerHold = json === PIPE_HOLD_ON;
-                if (!lanPeerHold) wakeLanPump();
+                if (!lanPeerHold) {
+                  lanSelector.resumed();
+                  wakeLanPump();
+                }
+                return;
+              }
+              const delivery = parsePipeDelivery(json);
+              if (delivery) {
+                lanDelivered = delivery;
                 return;
               }
               ctx.postMessage({ type: 'lan-control', json });
@@ -2111,6 +2123,7 @@ function handleSenderWorkerCommand(cmd: SenderWorkerCommand): void {
 
     case 'lan-resume':
       lanPaused = false;
+      lanSelector.resumed();
       void pumpLanDirect();
       return;
 
