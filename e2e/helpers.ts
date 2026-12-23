@@ -16,16 +16,10 @@ export const MB = 1024 * 1024;
 export const TARGET_25MB = 25 * MB;
 export const E2E_TARGET = process.env.E2E_TARGET === 'worker' ? 'worker' : 'node';
 
-const DEFAULT_BRAIN_SCREENSHOT_DIR =
-  'C:\\Users\\hhari\\.gemini\\antigravity\\brain\\de8aacda-0e42-4856-a1af-66b86efb3131';
-
 export function resolveScreenshotDir(): string {
   if (process.env.E2E_SCREENSHOT_DIR) {
     fs.mkdirSync(process.env.E2E_SCREENSHOT_DIR, { recursive: true });
     return process.env.E2E_SCREENSHOT_DIR;
-  }
-  if (fs.existsSync(DEFAULT_BRAIN_SCREENSHOT_DIR)) {
-    return DEFAULT_BRAIN_SCREENSHOT_DIR;
   }
   const fallback = path.join(process.cwd(), 'test-results', 'screenshots');
   fs.mkdirSync(fallback, { recursive: true });
@@ -176,11 +170,17 @@ export function attachErrorCollector(
 ): ErrorCollector {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
+  let warnings = 0;
 
   page.on('console', (msg: ConsoleMessage) => {
+    if (process.env.E2E_DEBUG || /Resuming from receiver BitSet/.test(msg.text())) {
+      console.log(`[E2E DIAG][${label}] ${(performance.now() / 1000).toFixed(1)}s ${msg.text()}`);
+    }
     if (msg.type() === 'error') {
       consoleErrors.push(`[${label} console.error] ${msg.text()}`);
-    } else if (msg.type() === 'warning' && /starlink|fluxdrop|webrtc|cloud-pipe|signaling|ws/i.test(msg.text())) {
+    } else if (msg.type() === 'warning' && /starlink|fluxdrop/i.test(msg.text())) {
+      warnings += 1;
+      if (warnings > 12) return;
       console.log(`[E2E DIAG][${label} warn] ${msg.text()}`);
     }
   });
@@ -387,9 +387,12 @@ export async function pairViaCodeWithSas(
   senderPage: Page,
   receiverPage: Page,
   mode: 'lan' | 'wan',
+  options: { keepPage?: boolean } = {},
 ): Promise<{ roomId: string; sasCode: string }> {
-  await senderPage.goto('/send');
-  await selectMode(senderPage, mode);
+  if (!options.keepPage) {
+    await senderPage.goto('/send');
+    await selectMode(senderPage, mode);
+  }
   await senderPage.getByRole('button', { name: /Create Share Link & QR/i }).click();
   const { roomId } = await readRoomCodeAndShareUrl(senderPage);
 
@@ -506,7 +509,7 @@ export async function monitorTransferUntilComplete(
       const routeMatch =
         routePillText ||
         body.match(
-          /(Direct LAN · TCP Turbo|Direct LAN · WebRTC|Direct P2P · WebRTC|Encrypted Relay \(TURN\)|E2EE Cloud Pipe \(Port 443\)|Negotiating route…)/i,
+          /(Direct LAN · TCP Turbo|Direct LAN · WebRTC|Direct P2P · WebRTC|Encrypted Relay \(TURN\)|E2EE Turbo Relay \(Port 443\)|Negotiating route…)/i,
         )?.[1] ||
         'unknown';
       const speedSource = speedBtnText || body;
@@ -606,7 +609,7 @@ export async function clickControlMidTransfer(
   buttonText: 'Pause' | 'Cancel',
   minPct = 15,
   timeoutMs = 30_000,
-): Promise<{ clickedAtPct: number }> {
+): Promise<{ clickedAtPct: number; clickedAtMs: number }> {
   const result = await page.evaluate(
     async ({ label, minPercent, timeout }) => {
       const start = Date.now();
@@ -622,20 +625,21 @@ export async function clickControlMidTransfer(
             Number.parseInt(m[1]!, 10),
           );
           const pct = pctMatches.find((p) => p >= 0 && p <= 99) ?? 0;
-          if (pct >= minPercent || Date.now() - start > 600) {
+          if (pct >= minPercent) {
+            const clickedAtMs = performance.timeOrigin + performance.now();
             btn.click();
-            return { ok: true, clickedAtPct: pct };
+            return { ok: true, clickedAtPct: pct, clickedAtMs };
           }
         }
         await new Promise((r) => setTimeout(r, 15));
       }
-      return { ok: false, clickedAtPct: -1 };
+      return { ok: false, clickedAtPct: -1, clickedAtMs: 0 };
     },
     { label: buttonText, minPercent: minPct, timeout: timeoutMs },
   );
 
   expect(result.ok, `Could not click ${buttonText} mid-transfer (transfer may have finished too fast or never started)`).toBe(true);
-  return { clickedAtPct: result.clickedAtPct };
+  return { clickedAtPct: result.clickedAtPct, clickedAtMs: result.clickedAtMs };
 }
 
 export async function verifyDownloadedFile(

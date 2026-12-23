@@ -146,6 +146,8 @@ export function SendPanel() {
   const setAutoSpeedBoost = useTransferStore((s) => s.setAutoSpeedBoost);
   const setPreferredWanEngine = useTransferStore((s) => s.setPreferredWanEngine);
   const boostToCloudPipe = useTransferStore((s) => s.boostToCloudPipe);
+  const prepare = useTransferStore((s) => s.prepare);
+  useEffect(() => prepare(), [prepare]);
   const setVerifyIntegrity = useTransferStore((s) => s.setVerifyIntegrity);
   const runSpeedBenchmark = useTransferStore((s) => s.runSpeedBenchmark);
   const stopSpeedBenchmark = useTransferStore((s) => s.stopSpeedBenchmark);
@@ -829,9 +831,10 @@ export function SendPanel() {
           chunkSize={preferredChunkSize}
           lanTcpEnabled={lanTcpEnabled}
           compressionEnabled={compressionEnabled}
-          autoSpeedBoost={autoSpeedBoost}
           cloudPipeAvailable={cloudPipeAvailable}
-          preferredWanEngine={preferredWanEngine}
+          wanRoute={
+            preferredWanEngine === 'cloud-pipe' ? 'relay' : autoSpeedBoost ? 'auto' : 'direct'
+          }
           verifyIntegrity={verifyIntegrity}
           disabled={isBatchInFlight || benchmark.status === 'running'}
           sessionActive={isSenderActive}
@@ -839,8 +842,10 @@ export function SendPanel() {
           onChangeChunkSize={setPreferredChunkSize}
           onToggleLanTcp={setLanTcpEnabled}
           onToggleCompression={setCompressionEnabled}
-          onToggleAutoSpeedBoost={setAutoSpeedBoost}
-          onChangePreferredWanEngine={setPreferredWanEngine}
+          onChangeWanRoute={(route) => {
+            setPreferredWanEngine(route === 'relay' ? 'cloud-pipe' : 'webrtc');
+            setAutoSpeedBoost(route === 'auto');
+          }}
           onToggleVerifyIntegrity={setVerifyIntegrity}
         />
 

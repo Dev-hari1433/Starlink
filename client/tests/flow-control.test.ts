@@ -163,21 +163,22 @@ describe('flow-control', () => {
     }
   });
 
-  it('keeps sender and receiver workers completely free of setTimeout/setInterval', () => {
+  // Page timers are throttled to 1 Hz in background tabs; dedicated worker timers are not.
+  // A WebSocket has no drain event, so the one allowed poll lives in the sender worker and
+  // runs only while every lane is full. The receive path must stay purely event driven.
+  it('keeps the receiver worker free of timers and the sender poll limited to back-pressure', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
-    const workers = [
-      resolve(testDir, '../src/workers/sender.worker.ts'),
-      resolve(testDir, '../src/workers/receiver.worker.ts'),
-    ];
-    for (const workerPath of workers) {
-      const source = readFileSync(workerPath, 'utf8');
-      const stripped = source.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
-      assert.equal(
-        /\b(?:setTimeout|setInterval)\b/.test(stripped),
-        false,
-        `expected zero setTimeout/setInterval references in ${workerPath}`,
+    const read = (name: string) =>
+      readFileSync(resolve(testDir, '../src/workers', name), 'utf8').replace(
+        /\/\*[\s\S]*?\*\/|\/\/.*$/gm,
+        '',
       );
-    }
+    assert.equal(/\b(?:setTimeout|setInterval)\(/.test(read('receiver.worker.ts')), false);
+    const sender = read('sender.worker.ts');
+    assert.equal(sender.match(/\bsetInterval\(/g)?.length, 1);
+    assert.match(sender, /if \(waiting\) \{\s*lanDrainTimer \?\?= setInterval\(wakeLanPump/);
+    const session = readFileSync(resolve(testDir, '../src/lib/webrtc-session.ts'), 'utf8');
+    assert.equal(/setInterval\([^)]*lan-drain-tick/.test(session), false);
   });
 
   it('recovers via default 25 ms safety poll when bufferedamountlow event is missed', async () => {

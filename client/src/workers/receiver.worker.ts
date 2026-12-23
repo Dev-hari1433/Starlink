@@ -80,6 +80,8 @@ const ctx = self as unknown as WorkerScope;
 const DISK_BACKLOG_HIGH_BYTES = 64 * 1024 * 1024;
 const DISK_BACKLOG_LOW_BYTES = 16 * 1024 * 1024;
 const MIN_OPEN_BLOCKS = 6;
+/** The most a `sync-status` message may carry. */
+const MAX_REPORTED_RANGES = 512;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
 const LAN_TELEMETRY_INTERVAL_MS = 250;
 const MAX_EARLY_CHUNKS = 1024;
@@ -1139,6 +1141,15 @@ async function openFile(
         maxOpenBlocks: Math.max(MIN_OPEN_BLOCKS, configuredMaxActiveMerkleBlocks * 2),
         hash: verifyIntegrity && isHardwareHashSupported(),
         write: (offset, bytes) => writeToDisk(state, offset, bytes),
+        ...(opfsSync
+          ? {
+              readWritten: (offset: number, length: number) => {
+                const bytes = new Uint8Array(length);
+                opfsSync.read(bytes, { at: offset });
+                return bytes;
+              },
+            }
+          : {}),
       });
     }
 
@@ -1863,14 +1874,17 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
       const state = files.get(cmd.fileIndex);
       if (state) {
         if (state.coverage) {
+          // After a WebRTC phase, one lagging lane leaves a small hole in nearly every
+          // 512 KB slab. Reporting in WebRTC chunks keeps the resend to the real holes.
+          const unit = state.tracker.receivedCount > 0 ? state.chunkSize : state.lanSlabSize;
           ctx.postMessage({
             type: 'file-status',
             fileIndex: cmd.fileIndex,
-            nextChunkIndex: Math.floor(state.coverage.contiguousPrefixEnd / Math.max(1, state.lanSlabSize)),
-            missingRanges: state.coverage.getMissingBlockRanges(state.lanSlabSize),
+            nextChunkIndex: Math.floor(state.coverage.contiguousPrefixEnd / Math.max(1, unit)),
+            missingRanges: state.coverage.getMissingBlockRanges(unit, MAX_REPORTED_RANGES),
             completed: state.coverage.isComplete,
             isLanSlab: true,
-            slabSize: state.lanSlabSize,
+            slabSize: unit,
           });
           return;
         }
@@ -1882,7 +1896,7 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
             type: 'file-status',
             fileIndex: cmd.fileIndex,
             nextChunkIndex: state.lanSlabTracker.nextContiguousChunk,
-            missingRanges: state.lanSlabTracker.getMissingRanges(),
+            missingRanges: state.lanSlabTracker.getMissingRanges(MAX_REPORTED_RANGES),
             completed: state.lanSlabTracker.isComplete || state.bytesWritten >= state.size,
             isLanSlab: true,
             slabSize: state.lanSlabSize,
@@ -1893,7 +1907,7 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
           type: 'file-status',
           fileIndex: cmd.fileIndex,
           nextChunkIndex: state.tracker.nextContiguousChunk,
-          missingRanges: state.tracker.getMissingRanges(),
+          missingRanges: state.tracker.getMissingRanges(MAX_REPORTED_RANGES),
           completed: state.tracker.isComplete,
           isLanSlab: false,
         });

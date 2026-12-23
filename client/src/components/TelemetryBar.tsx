@@ -477,7 +477,7 @@ export function TelemetryBar({
                       {telemetry.transportEngine === 'lan-tcp'
                         ? 'LAN TCP Turbo'
                         : telemetry.transportEngine === 'cloud-pipe'
-                          ? 'E2EE Cloud Pipe (Port 443)'
+                          ? 'E2EE Turbo Relay (Port 443)'
                           : `WebRTC ${telemetry.targetLanes}-Lane`}
                     </dd>
                   </div>
@@ -690,7 +690,7 @@ export function TelemetryBar({
                     className="fd-btn-cobalt inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2 px-5 text-xs font-medium"
                   >
                     <Gauge className="h-4 w-4" />
-                    Boost Speed (E2EE Cloud Pipe · Port 443)
+                    Switch to Turbo Relay
                   </button>
                 )}
 
@@ -895,7 +895,7 @@ export function TelemetryBar({
                               className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-line bg-surface px-4 text-xs font-semibold text-ink transition-colors hover:border-ink/40 hover:bg-surface-subtle"
                             >
                               <Gauge className="h-3.5 w-3.5" />
-                              Test Cloud Pipe (256 MB)
+                              Test Turbo Relay (256 MB)
                             </button>
                           )}
                         </div>

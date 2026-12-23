@@ -222,7 +222,7 @@ describe('E2E hosted throughput architecture', () => {
     assert.equal(formatRouteLabel('lan-direct', 'lan-tcp'), 'Direct LAN · TCP Turbo');
     assert.equal(formatRouteLabel('lan-direct', 'webrtc'), 'Direct LAN · WebRTC');
     assert.equal(formatRouteLabel('p2p-direct', 'webrtc'), 'Direct P2P · WebRTC');
-    assert.equal(formatRouteLabel('cloud-pipe', 'cloud-pipe'), 'E2EE Cloud Pipe (Port 443)');
+    assert.equal(formatRouteLabel('cloud-pipe', 'cloud-pipe'), 'E2EE Turbo Relay (Port 443)');
     assert.equal(formatRouteLabel('turn-relay', 'webrtc'), 'Encrypted Relay (TURN)');
 
     const tunnelDiag = computeBottleneckStatus({
@@ -238,7 +238,7 @@ describe('E2E hosted throughput architecture', () => {
     assert.match(tunnelDiag.status, /Cloudflare Quick Tunnel/i);
   });
 
-  it('enforces deadlock-free Anywhere (WAN) WebRTC profiles, 32 KB Auto / 64 KB cap, and 4-lane Cloud Pipe switch while keeping LAN 8-lane TCP intact', async () => {
+  it('enforces deadlock-free Anywhere (WAN) WebRTC profiles, 64 KB Auto and cap, and the 6-lane relay while keeping LAN 8-lane TCP intact', async () => {
     assert.equal(getEffectiveTransferProfile('lan', DESKTOP_DEVICE_PROFILE), DESKTOP_DEVICE_PROFILE);
     assert.equal(getEffectiveTransferProfile('lan', MOBILE_DEVICE_PROFILE), MOBILE_DEVICE_PROFILE);
 
@@ -246,8 +246,6 @@ describe('E2E hosted throughput architecture', () => {
     assert.equal(desktopWan, DESKTOP_WAN_DEVICE_PROFILE);
     assert.equal(desktopWan.defaultLanes, 4);
     assert.equal(desktopWan.maxLanes, 6);
-    assert.equal(desktopWan.highWaterBytes, 4 * 1024 * 1024);
-    assert.equal(desktopWan.lowWaterBytes, 2 * 1024 * 1024);
     assert.equal(desktopWan.prefetchWindowBytes, 24 * 1024 * 1024);
     assert.equal(desktopWan.readSlabBytes, 4 * 1024 * 1024);
     assert.equal(desktopWan.maxInFlightEncryptsPerLane, 16);
@@ -258,30 +256,28 @@ describe('E2E hosted throughput architecture', () => {
     assert.equal(mobileWan, MOBILE_WAN_DEVICE_PROFILE);
     assert.equal(mobileWan.defaultLanes, 4);
     assert.equal(mobileWan.maxLanes, 6);
-    assert.equal(mobileWan.highWaterBytes, 2 * 1024 * 1024);
-    assert.equal(mobileWan.lowWaterBytes, 1 * 1024 * 1024);
     assert.equal(mobileWan.prefetchWindowBytes, 12 * 1024 * 1024);
     assert.equal(mobileWan.readSlabBytes, 1 * 1024 * 1024);
     assert.equal(mobileWan.maxActiveMerkleBlocks, 4);
 
-    assert.equal(CLOUD_PIPE_DEFAULT_LANES, 4);
-    assert.equal(CLOUD_PIPE_SLAB_BYTES, 256 * 1024);
-    assert.equal(CLOUD_PIPE_HIGH_WATER_BYTES, 4 * 1024 * 1024);
+    assert.equal(CLOUD_PIPE_DEFAULT_LANES, 6);
+    assert.equal(CLOUD_PIPE_SLAB_BYTES, 512 * 1024);
+    assert.equal(CLOUD_PIPE_HIGH_WATER_BYTES, 2 * 1024 * 1024);
     assert.equal(CLOUD_PIPE_LOW_WATER_BYTES, 1 * 1024 * 1024);
 
-    assert.equal(WEBRTC_WAN_AUTO_CHUNK_SIZE, 32_768);
+    assert.equal(WEBRTC_WAN_AUTO_CHUNK_SIZE, 65_536);
     assert.equal(WEBRTC_WAN_MAX_CHUNK_SIZE, 65_536);
     assert.equal(WEBRTC_WAN_MAX_LANES, 6);
-    assert.equal(WAN_MAX_THROUGHPUT_CHUNK_SIZE, 32_768);
-    assert.equal(resolveAutoChunkSizeForMode('wan'), 32_768);
-    assert.equal(resolveAutoChunkSizeForMode('lan'), 32_768);
+    assert.equal(WAN_MAX_THROUGHPUT_CHUNK_SIZE, 65_536);
+    assert.equal(resolveAutoChunkSizeForMode('wan'), 65_536);
+    assert.equal(resolveAutoChunkSizeForMode('lan'), 65_536);
     assert.equal(clampWebRtcWanChunkSize(262_144), 65_536);
     assert.equal(clampWebRtcWanChunkSize(131_072), 65_536);
     assert.equal(clampWebRtcWanChunkSize(32_768), 32_768);
     assert.equal(clampWebRtcWanChunkSize(16_384), 16_384);
 
     assert.equal(buildRtcConfiguration('wan', {}, null, false).iceCandidatePoolSize, 4);
-    assert.equal(buildRtcConfiguration('wan', {}, null, true).iceCandidatePoolSize, 0);
+    assert.equal(buildRtcConfiguration('wan', {}, null, true).iceCandidatePoolSize, 2);
 
     const switch4 = parseControlMessage(
       JSON.stringify({

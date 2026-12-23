@@ -357,13 +357,10 @@ describe('multi-GB disk streaming across desktop Chromium, Firefox Private, and 
     assert.equal(abortedReason, null);
   });
 
-  it('proxies /ws, /lan-stream, /api/lan-ip, and /health with secure: false in Vite config and ships /fluxdrop-sw.js', () => {
+  it('hosts signaling and LAN streams inside Vite on the page origin and ships /fluxdrop-sw.js', () => {
     const viteSrc = fs.readFileSync(path.join(CLIENT_ROOT, 'vite.config.ts'), 'utf8');
-    assert.ok(viteSrc.includes("'/ws'"));
-    assert.ok(viteSrc.includes("'/lan-stream'"));
-    assert.ok(viteSrc.includes("'/api/lan-ip'"));
-    assert.ok(viteSrc.includes("'/health'"));
-    assert.ok((viteSrc.match(/secure:\s*false/g) ?? []).length >= 8);
+    assert.match(viteSrc, /configureServer: mount, configurePreviewServer: mount/);
+    assert.equal(viteSrc.includes('proxy:'), false, 'a proxy hop halves LAN throughput');
 
     const swSrc = fs.readFileSync(path.join(CLIENT_ROOT, 'public/fluxdrop-sw.js'), 'utf8');
     assert.ok(swSrc.includes('/fluxdrop-stream-download/'));

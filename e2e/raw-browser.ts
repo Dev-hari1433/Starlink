@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,8 @@ export interface RawPage {
   /** Polls until the expression is truthy and returns its value. */
   waitFor<T>(expression: string, timeoutMs?: number): Promise<T>;
   readonly errors: string[];
+  /** Console output, for explaining a failure. */
+  readonly log: string[];
 }
 
 export interface RawBrowser {
@@ -61,6 +64,7 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
       '--remote-debugging-port=0',
       `--user-data-dir=${profile}`,
       '--no-first-run',
+      '--disable-features=WebRtcHideLocalIpsWithMdns',
       '--no-default-browser-check',
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
@@ -113,10 +117,14 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
       const attached = await send('Target.attachToTarget', { targetId, flatten: true });
       const sessionId = attached.sessionId as string;
       const errors: string[] = [];
+      const log: string[] = [];
       listeners.set(sessionId, ({ method, params }) => {
         if (method === 'Runtime.exceptionThrown') errors.push(JSON.stringify(params));
-        if (method === 'Runtime.consoleAPICalled' && params?.type === 'error') {
-          errors.push(JSON.stringify(params.args));
+        if (method === 'Runtime.consoleAPICalled') {
+          const args = params?.args as Array<{ value?: unknown; preview?: unknown }>;
+          const text = args.map((a) => String(a.value ?? JSON.stringify(a.preview))).join(' ');
+          if (params?.type === 'error') errors.push(text);
+          log.push(`${(performance.now() / 1000).toFixed(1)}s ${text}`);
         }
       });
       await send('Runtime.enable', {}, sessionId);
@@ -136,6 +144,7 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
       };
       return {
         errors,
+        log,
         evaluate,
         async goto(url) {
           await send('Page.navigate', { url }, sessionId);
@@ -184,29 +193,22 @@ const HIDE_PICKERS = `
 
 const button = (pattern: string): string =>
   `[...document.querySelectorAll('button')].find((b) => !b.disabled && ${pattern}.test(b.textContent.trim()))`;
-const clickWhenReady = (page: RawPage, pattern: string): Promise<boolean> =>
+export const clickWhenReady = (page: RawPage, pattern: string): Promise<boolean> =>
   page.waitFor<boolean>(`(() => { const b = ${button(pattern)}; if (b) b.click(); return !!b; })()`);
 
-export interface ThroughputResult {
-  mbps: number;
-  peakLanes: number;
-  route: string;
-  transferMs: number;
-  verifyMs: number;
-  errors: string[];
+export interface RawPair {
+  browser: RawBrowser;
+  sender: RawPage;
+  receiver: RawPage;
 }
 
-/**
- * Pairs two isolated contexts by share link, sends one file and times it from the
- * receiver accepting to the receiver showing the verified result.
- */
-export async function measureThroughput(options: {
+/** Pairs two isolated contexts by share link and leaves one file waiting to be accepted. */
+export async function offerFile(options: {
   baseURL: string;
   mode: 'lan' | 'wan';
   filePath: string;
-  size: number;
   engine?: RegExp;
-}): Promise<ThroughputResult> {
+}): Promise<RawPair> {
   const browser = await launchRawBrowser();
   try {
     const sender = await browser.newPage(HIDE_PICKERS);
@@ -223,13 +225,37 @@ export async function measureThroughput(options: {
     await sender.evaluate(`navigator.clipboard.writeText = async (t) => { window.__link = t; }`);
     await clickWhenReady(sender, '/Create Share Link/i');
     await clickWhenReady(sender, '/^Copy Link$/i');
-    const link = await sender.waitFor<string>('window.__link');
-    await receiver.goto(link);
+    await receiver.goto(await sender.waitFor<string>('window.__link'));
     await receiver.waitFor(`/Connected — waiting for files/i.test(document.body.innerText)`);
     await sender.setFile('input[type=file]:not([webkitdirectory])', options.filePath);
     await clickWhenReady(sender, '/Send 1 Item/i');
     await receiver.waitFor(`!!${button('/Accept & Save/i')}`);
+    return { browser, sender, receiver };
+  } catch (err) {
+    await browser.close();
+    throw err;
+  }
+}
 
+export interface ThroughputResult {
+  mbps: number;
+  peakLanes: number;
+  route: string;
+  transferMs: number;
+  verifyMs: number;
+  errors: string[];
+}
+
+/** Times one file from the receiver accepting to the receiver showing the verified result. */
+export async function measureThroughput(options: {
+  baseURL: string;
+  mode: 'lan' | 'wan';
+  filePath: string;
+  size: number;
+  engine?: RegExp;
+}): Promise<ThroughputResult> {
+  const { browser, sender, receiver } = await offerFile(options);
+  try {
     await sender.evaluate(`(() => {
       window.__lanes = 0; window.__route = '';
       setInterval(() => {
@@ -242,13 +268,14 @@ export async function measureThroughput(options: {
       const start = performance.now();
       ${button('/Accept & Save/i')}.click();
       const timer = setInterval(() => {
-        const text = document.body.innerText;
-        if (!/SHA-256 Verified/i.test(text)) {
-          if (performance.now() - start > 90000) { clearInterval(timer); reject(new Error(text.slice(0, 800))); }
-          return;
+        const badge = document.querySelector('[data-testid="verified-badge"]');
+        if (badge) {
+          clearInterval(timer);
+          resolve({ total: performance.now() - start, verify: badge.dataset.verifyMs ?? '-1' });
+        } else if (performance.now() - start > 60000) {
+          clearInterval(timer);
+          reject(new Error(document.body.innerText.slice(0, 800)));
         }
-        clearInterval(timer);
-        resolve({ total: performance.now() - start, verify: document.querySelector('[data-verify-ms]')?.dataset.verifyMs ?? '-1' });
       }, 10);
     })`);
     const [peakLanes, route] = await sender.evaluate<[number, string]>(
@@ -265,4 +292,60 @@ export async function measureThroughput(options: {
   } finally {
     await browser.close();
   }
+}
+
+/** What a page currently claims, for checking that every label tells the same story. */
+export const PAGE_STATE = `({
+  state: document.querySelector('[data-testid="signal-bridge"]')?.dataset.transferState ?? null,
+  speed: document.querySelector('[data-testid="telemetry-speed-btn"]')?.innerText.trim() ?? null,
+  paused: /\\bPaused\\b/.test(document.body.innerText),
+  cancelled: /\\bCancelled\\b/.test(document.body.innerText),
+  interrupted: !!document.querySelector('[data-testid="reconnecting-banner"]'),
+  retry: !!document.querySelector('[data-testid="retry-now-btn"]'),
+  progress: Number(/(\\d{1,3})%/.exec(document.body.innerText)?.[1] ?? 0),
+  verifyMs: Number(document.querySelector('[data-testid="verified-badge"]')?.dataset.verifyMs ?? -1),
+})`;
+
+export interface PageState {
+  state: string | null;
+  speed: string | null;
+  paused: boolean;
+  cancelled: boolean;
+  interrupted: boolean;
+  retry: boolean;
+  progress: number;
+  verifyMs: number;
+}
+
+const DIGEST_PART = 8 * 1024 * 1024;
+
+/** SHA-256 over the SHA-256 of each 8 MB part, so a large file never sits in RAM whole. */
+export function digestFile(filePath: string): string {
+  const parts: Buffer[] = [];
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(DIGEST_PART);
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      parts.push(crypto.createHash('sha256').update(buffer.subarray(0, read)).digest());
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return crypto.createHash('sha256').update(Buffer.concat(parts)).digest('hex');
+}
+
+/** The same digest over the file behind the receiver's Save link. */
+export function digestReceived(page: RawPage): Promise<string> {
+  return page.evaluate<string>(`(async () => {
+    const blob = await (await fetch(document.querySelector('a[download]').href)).blob();
+    const parts = [];
+    for (let at = 0; at < blob.size; at += ${DIGEST_PART}) {
+      const bytes = await blob.slice(at, at + ${DIGEST_PART}).arrayBuffer();
+      parts.push(...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+    }
+    const root = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(parts)));
+    return [...root].map((b) => b.toString(16).padStart(2, '0')).join('');
+  })()`);
 }

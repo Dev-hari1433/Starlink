@@ -911,8 +911,18 @@ export function createSignalingServer(
     const existing = role === 'sender' ? lane.sender : lane.receiver;
     if (existing && existing !== ws) {
       // The token already proves this is the same verified peer reconnecting.
-      if (role === 'sender') lane.sender = null;
-      else lane.receiver = null;
+      // Frames of the old socket are dropped: the app resends from the receiver's BitSet.
+      if (role === 'sender') {
+        lane.sender = null;
+        lane.senderPaused = false;
+        lane.pendingToReceiver.length = 0;
+        lane.s2rPendingBytes = 0;
+      } else {
+        lane.receiver = null;
+        lane.receiverPaused = false;
+        lane.pendingToSender.length = 0;
+        lane.r2sPendingBytes = 0;
+      }
       existing.close(4009, 'REPLACED');
     }
 

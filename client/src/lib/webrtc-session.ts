@@ -238,6 +238,8 @@ interface ActiveBatchContext {
   totalBytes: number;
   totalEnqueuedBytes: number;
   enqueuedByFile: Float64Array;
+  /** Bytes thrown away with a closed lane's send buffer and not sent again yet. */
+  discardedBytes: number;
   drainedBytes: number;
   ledger: BatchTransferLedger<TransferItem>;
   lastContiguousByFile: Map<number, number>;
@@ -303,6 +305,7 @@ const WAN_AUX_LANE_ANSWER_WAIT_MS = 1500;
 const AUX_LANE_PREWARM_WAIT_MS = 350;
 const AUX_LANE_DISCONNECT_GRACE_MS = 2000;
 const LAN_CONNECT_TIMEOUT_MS = 6000;
+/** Further time after the first 5 s, once the relay is ruled out and ICE was restarted. */
 const WAN_DIRECT_CONNECT_TIMEOUT_MS = 20_000;
 const MAX_EARLY_SIGNALS = 64;
 const WAN_RELAY_FAILOVER_MS = 5000;
@@ -1171,14 +1174,19 @@ export class WebRTCSession {
       // Queued frames are kept: if the relay cannot open, WebRTC carries on from them.
       this.postSender({ type: 'pause' });
       const receiverReady = this.waitForStreamSwitchReady(switchId, RELAY_SWITCH_TIMEOUT_MS);
-      this.sendControl({
-        type: 'stream-switch',
-        batchId: switchId,
-        target: 'cloud-pipe',
-        resumeFrom: [],
-        laneCount: CLOUD_PIPE_DEFAULT_LANES,
-        slabBytes: CLOUD_PIPE_SLAB_BYTES,
-      });
+      if (this.signaling?.isOpen) {
+        // The control channel shares the congested link this is trying to escape.
+        this.sendTransportSignal('use-relay');
+      } else {
+        this.sendControl({
+          type: 'stream-switch',
+          batchId: switchId,
+          target: 'cloud-pipe',
+          resumeFrom: [],
+          laneCount: CLOUD_PIPE_DEFAULT_LANES,
+          slabBytes: CLOUD_PIPE_SLAB_BYTES,
+        });
+      }
       const opened = await this.openStreamPipeTransport(epoch, 'cloud-pipe');
       // The receiver answers over the relay itself, which proves the whole path works.
       const ready = opened > 0 && (await receiverReady);
@@ -1250,6 +1258,7 @@ export class WebRTCSession {
       totalBytes: batch.totalBytes,
     });
     // Progress restarts from what truly arrived, which can be less than what was buffered.
+    batch.discardedBytes = 0;
     batch.drainedBytes = delivered;
     batch.totalEnqueuedBytes = delivered;
     this.workerAllFilesSent = false;
@@ -1897,6 +1906,7 @@ export class WebRTCSession {
       totalBytes,
       totalEnqueuedBytes: 0,
       enqueuedByFile: new Float64Array(manifest.length),
+      discardedBytes: 0,
       drainedBytes: 0,
       ledger: new BatchTransferLedger<TransferItem>(manifest.length),
       lastContiguousByFile: new Map(),
@@ -2734,6 +2744,7 @@ export class WebRTCSession {
       totalBytes: offer.totalSize,
       totalEnqueuedBytes: 0,
       enqueuedByFile: new Float64Array(negotiatedFiles.length),
+      discardedBytes: 0,
       drainedBytes: 0,
       ledger,
       lastContiguousByFile: new Map(),
@@ -4521,7 +4532,10 @@ export class WebRTCSession {
     if (activeBatch) {
       // Strictly use deduplicated unique bytes enqueued (activeBatch.totalEnqueuedBytes)
       // so retransmits on lost/recycled lanes never fabricate fake batch progress.
-      const uniqueEnqueued = activeBatch.totalEnqueuedBytes;
+      const uniqueEnqueued = Math.max(
+        0,
+        activeBatch.totalEnqueuedBytes - activeBatch.discardedBytes,
+      );
       const clampedBuffered = Math.min(uniqueEnqueued, totalBuffered);
       activeBatch.drainedBytes = Math.min(
         activeBatch.totalBytes,
@@ -4899,6 +4913,8 @@ export class WebRTCSession {
         activeBatch.enqueuedByFile[fileIndex] = enqueuedForFile;
       }
       activeBatch.totalEnqueuedBytes += payloadLength;
+    } else {
+      activeBatch.discardedBytes = Math.max(0, activeBatch.discardedBytes - payloadLength);
     }
   }
 
@@ -5325,10 +5341,9 @@ export class WebRTCSession {
           void this.beginEcdhAuth(epoch);
           return;
         }
+        if (msg.peerConnected && this.isRejoiningSession()) this.beginMutualAuth();
         if (msg.peerConnected && this.batch) {
-          if (this.state.transferState === 'reconnecting') {
-            this.attemptRecovery(epoch);
-          } else if (
+          if (
             !this.pipeEngine &&
             this.state.transferState === 'transferring' &&
             this.batch.turboLanes > 1 &&
@@ -5344,10 +5359,10 @@ export class WebRTCSession {
         const authMode = msg.authMode ?? 'secret';
         if (this.state.role === 'receiver' && !msg.peerJoined) {
           const senderOnline = msg.senderOnline !== false;
-          if (this.webrtcStarted && this.state.sessionSecret && senderOnline) {
-            // Signaling came back while the peer link lived on (or is being recovered).
-            this.patch({ authMode, senderAway: false });
-            this.beginMutualAuth();
+          if (this.isRejoiningSession()) {
+            // If the sender is away too, its return starts the verification instead.
+            this.patch({ authMode, senderAway: !senderOnline });
+            if (senderOnline) this.beginMutualAuth();
             return;
           }
           this.patch({
@@ -5371,8 +5386,8 @@ export class WebRTCSession {
           return;
         }
         if (this.state.role === 'sender' && msg.peerJoined) {
-          if (this.batch && this.webrtcStarted && authMode === 'secret') {
-            // Same receiver returning mid-transfer: re-verify it, but keep the batch.
+          if (this.isRejoiningSession() && authMode === 'secret') {
+            // Only the same receiver can pass verification, so its transfer is kept.
             this.patch({ authMode });
             this.beginMutualAuth();
             return;
@@ -5432,6 +5447,10 @@ export class WebRTCSession {
           senderAway: false,
           notice: 'Sender returned. Resuming connection…',
         });
+        if (this.isRejoiningSession()) {
+          this.beginMutualAuth();
+          return;
+        }
         if (
           !this.auth.remoteMacVerified &&
           !this.webrtcStarted &&
@@ -5475,7 +5494,9 @@ export class WebRTCSession {
         if (msg.signal.kind === 'transport') {
           if (msg.signal.action === 'use-relay' && this.state.role === 'receiver') {
             void this.joinRelay(epoch).then((opened) => {
-              if (opened) this.closeWebRtcLanes();
+              if (!opened) return;
+              if (this.batch) this.announceRelayReady(this.batch.batchId);
+              else this.announceRelayReady('idle');
             });
           } else if (msg.signal.action === 'restart-ice' && this.state.role === 'sender') {
             if (this.state.transferState !== 'reconnecting') this.triggerAutoResume(epoch);
@@ -5491,6 +5512,8 @@ export class WebRTCSession {
       case 'lan-stream-token': {
         this.lanStreamToken = msg.token;
         if (msg.relay) void this.adoptRelayGrant(msg.relay, epoch);
+        // A pipe can only reopen with the ticket issued after re-verification.
+        if (this.pipeEngine) this.attemptRecovery(epoch);
         if (
           this.auth.remoteMacVerified &&
           this.auth.remoteConfirmedUs &&
@@ -5644,6 +5667,15 @@ export class WebRTCSession {
     }
   }
 
+  /** Signaling returned to a session whose peer link is alive or being recovered. */
+  private isRejoiningSession(): boolean {
+    return (
+      this.webrtcStarted &&
+      this.state.sessionSecret !== null &&
+      (this.batch !== null || this.isPrimaryTransportOpen())
+    );
+  }
+
   private beginMutualAuth(): void {
     const roomId = this.state.roomId;
     if (!roomId || !this.signaling?.isOpen) return;
@@ -5727,10 +5759,10 @@ export class WebRTCSession {
       this.auth.remoteMacVerified &&
       this.auth.remoteConfirmedUs &&
       (this.state.authMode !== 'ecdh' || this.sasApprovedBySender);
-    if (verified && this.batch && this.webrtcStarted) {
-      // The peer re-joined during a transfer: signaling is trusted again.
+    if (verified && this.webrtcStarted) {
+      // Both sides re-joined an existing session: signaling is trusted again.
       this.replayEarlySignals(epoch);
-      this.attemptRecovery(epoch);
+      if (!this.pipeEngine) this.attemptRecovery(epoch);
       return;
     }
     if (
@@ -5940,8 +5972,11 @@ export class WebRTCSession {
       this.clearLanTimeout();
       const chunkSizeBytes = pipeSlabBytes;
       const routeKind = engine === 'cloud-pipe' ? 'cloud-pipe' : 'lan-direct';
+      const recovering = this.state.transferState === 'reconnecting';
       this.patch({
-        phase: 'connected',
+        // While recovering, only restoreConnectionAfterReconnect() may leave that state:
+        // it is what makes the sender ask for the BitSet and refill the emptied queue.
+        ...(recovering ? {} : { phase: 'connected' as const }),
         transportEngine: engine,
         cloudPipeSuggested: false,
         notice:
@@ -6331,10 +6366,14 @@ export class WebRTCSession {
     if (laneId <= 0) return;
     if (!this.lanes.has(laneId)) return;
 
+    const activeBatch = this.batch;
+    if (activeBatch) {
+      // Emptying a buffer by closing it is not the same as sending it.
+      activeBatch.discardedBytes += this.lanes.get(laneId)?.dataChannel?.bufferedAmount ?? 0;
+    }
     this.laneErrors.set(laneId, reason);
     this.closeLane(laneId);
 
-    const activeBatch = this.batch;
     if (activeBatch && this.state.role === 'sender') {
       const controlOpen = this.lanes.get(0)?.controlChannel?.readyState === 'open';
       if (controlOpen && this.state.phase === 'connected') {
@@ -6824,6 +6863,12 @@ export class WebRTCSession {
   private attemptRecovery(epoch: number): void {
     if (epoch !== this.sessionEpoch || this.state.transferState !== 'reconnecting') return;
     if (this.reconnectRetryTimer !== null) this.clearReconnectTimers();
+    console.info('[Starlink][Recovery] Attempt', {
+      attempt: this.reconnectAttempt,
+      signalingOpen: Boolean(this.signaling?.isOpen),
+      transportOpen: this.isPrimaryTransportOpen(),
+      pipe: this.pipeEngine,
+    });
     if (this.recoveryTimer !== null) window.clearTimeout(this.recoveryTimer);
     this.recoveryTimer = window.setTimeout(() => {
       this.recoveryTimer = null;
@@ -6863,9 +6908,12 @@ export class WebRTCSession {
   }
 
   private async reopenPipe(epoch: number, engine: PipeEngine): Promise<void> {
-    const opened = await this.openStreamPipeTransport(epoch, engine);
-    if (epoch !== this.sessionEpoch || opened === 0) return;
+    // Reconnecting empties the worker's queue at once, so nothing may treat the old pipe as usable.
+    this.lanWorkerReady = false;
     this.pipeReopened = true;
+    const opened = await this.openStreamPipeTransport(epoch, engine);
+    console.info('[Starlink][Recovery] Pipe reopened', { engine, lanes: opened });
+    if (epoch !== this.sessionEpoch || opened === 0) return;
     if (this.state.transferState === 'reconnecting') this.restoreConnectionAfterReconnect(epoch);
   }
 
@@ -6929,20 +6977,21 @@ export class WebRTCSession {
   private startLanTimeout(epoch: number): void {
     this.clearLanTimeout();
     if (this.state.mode === 'wan') {
-      const canFailOver =
-        this.state.role === 'sender' && this.state.autoSpeedBoost && this.canUseRelay();
-      this.lanTimeoutTimer = window.setTimeout(
-        () => {
-          this.lanTimeoutTimer = null;
-          if (epoch !== this.sessionEpoch || this.state.transferState !== 'connecting') return;
-          if (canFailOver) {
+      const stillConnecting = () =>
+        epoch === this.sessionEpoch && this.state.transferState === 'connecting';
+      // Checked when it fires: the relay ticket arrives after this timer starts.
+      this.lanTimeoutTimer = window.setTimeout(() => {
+        this.lanTimeoutTimer = null;
+        if (!stillConnecting()) return;
+        if (this.state.role === 'sender') {
+          if (this.state.autoSpeedBoost && this.canUseRelay()) {
             void this.startOnRelay(epoch);
             return;
           }
-          this.failDirectConnection();
-        },
-        canFailOver ? WAN_RELAY_FAILOVER_MS : WAN_DIRECT_CONNECT_TIMEOUT_MS,
-      );
+          this.restartPrimaryLane(epoch);
+        }
+        this.failDirectConnectionLater(epoch);
+      }, WAN_RELAY_FAILOVER_MS);
       return;
     }
     this.lanTimeoutTimer = window.setTimeout(() => {
@@ -6985,17 +7034,23 @@ export class WebRTCSession {
       return;
     }
     if (epoch !== this.sessionEpoch || this.state.transferState !== 'connecting') return;
-    if (this.webrtcStarted) this.startLanTimeoutWithoutRelay(epoch);
+    if (this.webrtcStarted) this.failDirectConnectionLater(epoch);
     else void this.startWebRtcConnection(epoch);
   }
 
-  private startLanTimeoutWithoutRelay(epoch: number): void {
+  private failDirectConnectionLater(epoch: number): void {
+    this.clearLanTimeout();
     this.lanTimeoutTimer = window.setTimeout(() => {
       this.lanTimeoutTimer = null;
       if (epoch === this.sessionEpoch && this.state.transferState === 'connecting') {
         this.failDirectConnection();
       }
     }, WAN_DIRECT_CONNECT_TIMEOUT_MS);
+  }
+
+  /** Travels over the relay, so its arrival proves the new path end to end. */
+  private announceRelayReady(batchId: string): void {
+    this.trySendControl({ type: 'stream-switch-ready', batchId, target: 'cloud-pipe' });
   }
 
   private async joinRelay(epoch: number): Promise<boolean> {
@@ -7056,6 +7111,7 @@ export class WebRTCSession {
 
     channel.onclose = () => {
       if (epoch !== this.sessionEpoch) return;
+      if (this.cloudPipeSwitching) return;
       if (this.pipeEngine) {
         // The sender finished moving to the relay and closed its side.
         this.closeWebRtcLanes();
@@ -7462,12 +7518,7 @@ export class WebRTCSession {
 
     if (msg.type === 'stream-switch' && this.state.role === 'receiver') {
       void this.joinRelay(this.sessionEpoch).then((opened) => {
-        if (!opened) return;
-        this.trySendControl({
-          type: 'stream-switch-ready',
-          batchId: msg.batchId,
-          target: 'cloud-pipe',
-        });
+        if (opened) this.announceRelayReady(msg.batchId);
       });
       return;
     }
@@ -8345,6 +8396,16 @@ export class WebRTCSession {
 
     const lane0 = this.lanes.get(0);
     if (!lane0) return;
+    if (
+      this.batch &&
+      this.state.transferState === 'transferring' &&
+      !this.cloudPipeSwitching &&
+      !this.isPrimaryTransportOpen()
+    ) {
+      // Closing a connection locally fires no event, so check instead of waiting for one.
+      this.triggerAutoResume(epoch);
+      return;
+    }
 
     // Nudge draining on the existing 500 ms stats tick so a missed bufferedamountlow event can never starve a lane.
     if (
@@ -8711,14 +8772,19 @@ export class WebRTCSession {
         this.turnRelaySinceMs = null;
       }
 
-      if (this.state.transferState === 'transferring' && speedSnap.mbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 * 1024) {
+      // What the receiver reports is the truth; send buffers can look faster than the link.
+      const linkMbps = Math.min(
+        speedSnap.mbps,
+        this.state.telemetry.receiverSpeedMbps ?? Number.POSITIVE_INFINITY,
+      );
+      if (this.state.transferState === 'transferring' && linkMbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 * 1024) {
         if (this.slowWanSinceMs === null) {
           this.slowWanSinceMs = now;
         } else if (now - this.slowWanSinceMs >= WAN_AUTO_BOOST_WAIT_MS) {
           cloudPipeSuggested = true;
           if (autoPromote) void this.boostToCloudPipe();
         }
-      } else if (speedSnap.mbps >= WAN_AUTO_BOOST_MIN_MBPS && routeKind !== 'turn-relay') {
+      } else if (linkMbps >= WAN_AUTO_BOOST_MIN_MBPS && routeKind !== 'turn-relay') {
         this.slowWanSinceMs = null;
         cloudPipeSuggested = false;
       }

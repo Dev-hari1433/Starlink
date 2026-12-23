@@ -19,6 +19,11 @@ export interface BlockAssemblerOptions {
   hash: boolean;
   /** Receives whole blocks in the common case. A returned promise delays buffer reuse. */
   write: (offset: number, bytes: Uint8Array<ArrayBuffer>) => void | Promise<void>;
+  /**
+   * Reads back written bytes while the file is still open, if storage allows it. A block
+   * that had to be written in pieces is then hashed as soon as its last piece lands.
+   */
+  readWritten?: (offset: number, length: number) => Uint8Array<ArrayBuffer>;
   blockSize?: number;
 }
 
@@ -30,7 +35,7 @@ const MAX_POOLED_BUFFERS = 4;
  * disk write per block, and no read-back when verifying.
  *
  * If more blocks are open than `maxOpenBlocks` allows, the least recently used
- * one is written out partially and its hash is recovered from disk at the end.
+ * one is written out partially and its hash is recovered from disk later.
  * Callers must pass each byte exactly once.
  */
 export class BlockAssembler {
@@ -38,7 +43,8 @@ export class BlockAssembler {
   private readonly totalBlocks: number;
   private readonly digests: Array<Uint8Array | undefined>;
   private readonly open = new Map<number, OpenBlock>();
-  private readonly spilled = new Set<number>();
+  /** Bytes received so far for each block that was written out before it was complete. */
+  private readonly spilled = new Map<number, number>();
   private readonly pool: Array<Uint8Array<ArrayBuffer>> = [];
   private readonly pending = new Set<Promise<void>>();
   private hashError: unknown = null;
@@ -71,8 +77,13 @@ export class BlockAssembler {
       const take = Math.min(data.byteLength - pos, length - within);
       if (take <= 0) throw new Error('Received bytes past the end of the file.');
       const slice = data.subarray(pos, pos + take);
-      if (this.spilled.has(index)) {
+      const spilledBytes = this.spilled.get(index);
+      if (spilledBytes !== undefined) {
         void this.options.write(absolute, slice.slice());
+        this.spilled.set(index, spilledBytes + take);
+        if (spilledBytes + take === length && this.options.hash && this.options.readWritten) {
+          this.hash(index, this.options.readWritten(index * this.blockSize, length));
+        }
       } else {
         this.addToBlock(index, within, slice, length);
       }
@@ -131,24 +142,22 @@ export class BlockAssembler {
 
   private complete(index: number, buffer: Uint8Array<ArrayBuffer>): void {
     this.open.delete(index);
-    if (this.options.hash) {
-      const hashing = computeHardwareBlockDigest(buffer).then(
-        (digest) => {
-          this.digests[index] = digest;
-        },
-        (err: unknown) => {
-          this.hashError ??= err;
-        },
-      );
-      this.track(hashing);
-    }
+    if (this.options.hash) this.hash(index, buffer);
     // Web Crypto copies its input when called, so only the write can still need the buffer.
     const written = this.options.write(index * this.blockSize, buffer);
     if (written) void written.then(() => this.recycle(buffer));
     else this.recycle(buffer);
   }
 
-  private track(work: Promise<void>): void {
+  private hash(index: number, bytes: Uint8Array): void {
+    const work = computeHardwareBlockDigest(bytes).then(
+      (digest) => {
+        this.digests[index] = digest;
+      },
+      (err: unknown) => {
+        this.hashError ??= err;
+      },
+    );
     this.pending.add(work);
     void work.then(() => this.pending.delete(work));
   }
@@ -175,7 +184,7 @@ export class BlockAssembler {
     const block = this.open.get(index);
     if (!block) return;
     this.open.delete(index);
-    this.spilled.add(index);
+    this.spilled.set(index, block.received);
     for (const [start, end] of block.ranges) {
       void this.options.write(index * this.blockSize + start, block.buffer.slice(start, end));
     }

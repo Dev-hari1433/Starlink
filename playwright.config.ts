@@ -41,6 +41,9 @@ export default defineConfig({
         '--use-fake-ui-for-media-stream',
         '--use-fake-device-for-media-stream',
         '--disable-dev-shm-usage',
+        // Chromium hides local addresses behind mDNS names. Windows often fails to resolve
+        // those between two contexts on one machine, which delays pairing at random.
+        '--disable-features=WebRtcHideLocalIpsWithMdns',
       ],
     },
   },

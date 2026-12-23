@@ -87,8 +87,8 @@ describe('device-profile & mobile OOM prevention', () => {
     assert.deepEqual(desktop, DESKTOP_DEVICE_PROFILE);
     assert.equal(desktop.readSlabBytes, 4 * 1024 * 1024);
     assert.equal(desktop.prefetchWindowBytes, 24 * 1024 * 1024);
-    assert.equal(desktop.highWaterBytes, 8 * 1024 * 1024);
-    assert.equal(desktop.lowWaterBytes, 2 * 1024 * 1024);
+    assert.equal(desktop.highWaterBytes, 2 * 1024 * 1024);
+    assert.equal(desktop.lowWaterBytes, 1 * 1024 * 1024);
     assert.equal(desktop.defaultLanes, 6);
     assert.equal(desktop.maxLanes, 8);
     assert.equal(desktop.ramPoolBudgetBytes, 256 * 1024 * 1024);

@@ -536,8 +536,7 @@ describe('99% stall, 3.2 GB verification, instant cancel, and >500 MB storage sa
     const senderWorkerSrc = fs.readFileSync(path.join(CLIENT_ROOT, 'src/workers/sender.worker.ts'), 'utf8');
     const receiverWorkerSrc = fs.readFileSync(path.join(CLIENT_ROOT, 'src/workers/receiver.worker.ts'), 'utf8');
 
-    // No window/worker timers in hot paths
-    assert.equal(/\b(setTimeout|setInterval)\s*\(/.test(senderWorkerSrc), false);
+    // The receive path is purely event driven (see flow-control.test.ts for the sender).
     assert.equal(/\b(setTimeout|setInterval)\s*\(/.test(receiverWorkerSrc), false);
 
     // Sender repump guard + LAN requeue + 32 MB pure-JS SHA-256 ban

@@ -108,13 +108,13 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.equal(tracker.getSnapshot(3100).isStalled, true);
   });
 
-  it('locks WebRTCSession WAN defaults (4 lanes, ordered: false, 32 KB auto, <= 64 KB cap, up to 6 lanes) without regressing LAN mode', () => {
+  it('locks WebRTCSession WAN defaults (4 lanes, ordered: true, 64 KB auto, <= 64 KB cap, up to 6 lanes) without regressing LAN mode', () => {
     const session = new WebRTCSession(() => {});
     const init = session.getSnapshot();
     assert.equal(init.mode, 'wan');
     assert.equal(init.turboLanes, 4);
-    assert.equal(init.orderedChannels, false);
-    assert.equal(init.preferredChunkSize, 32_768);
+    assert.equal(init.orderedChannels, true);
+    assert.equal(init.preferredChunkSize, 65_536);
     assert.equal(init.autoSpeedBoost, true);
     assert.equal(init.preferredWanEngine, 'webrtc');
     assert.equal(init.cloudPipeAvailable, false); // Hidden until /health confirms cloudPipe: true
@@ -131,8 +131,8 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     const lan = fresh.getSnapshot();
     assert.equal(lan.mode, 'lan');
     assert.equal(lan.turboLanes, 6);
-    assert.equal(lan.orderedChannels, false);
-    assert.equal(lan.preferredChunkSize, 32_768);
+    assert.equal(lan.orderedChannels, true);
+    assert.equal(lan.preferredChunkSize, 65_536);
     assert.equal(lan.autoSpeedBoost, false);
     fresh.setTurboLanes(8);
     assert.equal(fresh.getSnapshot().turboLanes, 8);
@@ -140,9 +140,9 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.equal(fresh.getSnapshot().preferredChunkSize, 262_144);
   });
 
-  it('staggers aux lanes cleanly with iceCandidatePoolSize=0 and matching ordered flag', async () => {
+  it('staggers aux lanes cleanly with iceCandidatePoolSize=2 and matching ordered flag', async () => {
     const auxCfg = buildRtcConfiguration('wan', {}, null, true);
-    assert.equal(auxCfg.iceCandidatePoolSize, 0);
+    assert.equal(auxCfg.iceCandidatePoolSize, 2);
 
     // Verify source invariants: aux lanes inherit orderedChannels, queue remote ICE, stagger in WAN.
     const testDir = dirname(fileURLToPath(import.meta.url));
@@ -155,16 +155,16 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.match(
       src,
       /buildRtcConfiguration\(\s*this\.state\.mode,\s*undefined,\s*this\.serverIceServers,\s*laneId > 0/,
-      'auxiliary PeerConnections must pass isAuxiliary=true (iceCandidatePoolSize: 0)',
+      'auxiliary PeerConnections must pass isAuxiliary=true (iceCandidatePoolSize: 2)',
     );
     assert.match(
       src,
-      /WAN_AUX_LANE_STAGGER_MS = 250/,
-      'WAN auxiliary lanes must stagger by 250 ms',
+      /WAN_AUX_LANE_STAGGER_MS = 200/,
+      'WAN auxiliary lanes must stagger by 200 ms',
     );
     assert.match(
       src,
-      /speedSnap\.mbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 \* 1024/,
+      /linkMbps < WAN_AUTO_BOOST_MIN_MBPS && totalBuffered >= 512 \* 1024/,
       'Auto Speed Boost must trigger even at 0 B/s when buffered',
     );
 
@@ -234,11 +234,6 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
       /const WAN_DIRECT_CONNECT_TIMEOUT_MS = 20_000;/,
       'WAN direct connect timeout must be defined',
     );
-    assert.match(
-      src,
-      /if \(!this\.cloudPipeAvailable\) \{\s*this\.lanTimeoutTimer = window\.setTimeout/,
-      'startLanTimeout must bound WAN connections even when Cloud Pipe is disabled',
-    );
 
     // Regression 4: Hot dispatch loop uses O(1) cursor (no Array.shift() on every chunk).
     assert.match(src, /this\.popPendingDispatchHead\(\);/);
@@ -300,7 +295,7 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
       .then(() => {
         assert.equal(session.lanes.get(0), existingLane0);
         assert.equal(scheduledTimeouts.length, 1);
-        assert.equal(scheduledTimeouts[0]!.ms, 20_000);
+        assert.equal(scheduledTimeouts[0]!.ms, 5_000);
       })
       .finally(() => {
         if (prevWindow === undefined) {

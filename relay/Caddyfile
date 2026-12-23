@@ -1,0 +1,12 @@
+# TLS on port 443 in front of the relay. Set RELAY_DOMAIN to a name that points at this server.
+{$RELAY_DOMAIN} {
+	reverse_proxy 127.0.0.1:8790 {
+		# Pass each frame on at once, and never buffer a stream.
+		flush_interval -1
+		transport http {
+			versions 1.1
+			read_buffer 256KiB
+			write_buffer 256KiB
+		}
+	}
+}

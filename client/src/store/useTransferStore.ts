@@ -45,6 +45,8 @@ interface TransferStore extends SessionSnapshot {
   removeQueueItem: (id: string) => void;
   clearSelectedFiles: () => void;
   toggleSpeedUnit: () => void;
+  /** Creates the session early so server features (such as the relay) show up at once. */
+  prepare: () => void;
   setMode: (mode: NetworkMode) => void;
   setTurboLanes: (lanes: number) => void;
   setPreferredChunkSize: (pref: ChunkSizePreference) => void;
@@ -384,6 +386,10 @@ export const useTransferStore = create<TransferStore>((set, get) => {
 
     setCompressionEnabled: (enabled) => {
       getSession(sync).setCompressionEnabled(enabled);
+    },
+
+    prepare: () => {
+      getSession(sync);
     },
 
     setAutoSpeedBoost: (enabled) => {
