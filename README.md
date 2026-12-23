@@ -143,15 +143,28 @@ Every transport profile is tuned to prevent `dcSCTP` bufferbloat, UDP fragmentat
 
 | Profile | Default Lanes | Max Lanes | Read Slab | Prefetch Window | Per-Lane Backpressure | Small-File RAM Pool |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **LAN · Desktop** | `6` | `8` | `4 MB` | `24 MB` | `8 MB` high / `2 MB` low | `256 MB` (`<= 8 MB` files) |
-| **LAN · Mobile** | `4` | `8` | `1 MB` | `6 MB` | `2 MB` high / `512 KB` low | `32 MB` (`<= 4 MB` files) |
-| **Anywhere (WAN) · Desktop** | `4` | `4` (WebRTC) | `4 MB` | `12 MB` | `2 MB` high / `512 KB` low | `256 MB` (`<= 8 MB` files) |
-| **Anywhere (WAN) · Mobile** | `3` | `4` (WebRTC) | `1 MB` | `4 MB` | `1 MB` high / `256 KB` low | `32 MB` (`<= 4 MB` files) |
-| **Cloud Pipe (optional Node VPS)** | `4` | `8` | `256 KB` | Adaptive | `4 MB` high / `1 MB` low | — |
+| **LAN pipe · Desktop** | `6` | `8` | `4 MB` | `8 MB` read-ahead | `2 MB` high / `1 MB` low | `256 MB` (`<= 8 MB` files) |
+| **LAN pipe · Mobile** | `4` | `8` | `1 MB` | `2 MB` read-ahead | `2 MB` high / `512 KB` low | `32 MB` (`<= 4 MB` files) |
+| **WebRTC · Desktop** | `4` | `6` | `4 MB` | `24 MB` | `3 MB` growing to `6 MB` | `256 MB` (`<= 8 MB` files) |
+| **WebRTC · Mobile** | `4` | `6` | `1 MB` | `12 MB` | `1.5 MB` growing to `3 MB` | `32 MB` (`<= 4 MB` files) |
+| **Turbo Relay** | `6` | `6` | `4 MB` | `8 MB` read-ahead | `2 MB` high / `1 MB` low | — |
+
+### Routes and measured speed
+
+| Route | When it is used | Measured on one laptop, both browsers on the same machine |
+| :--- | :--- | :---: |
+| **Direct LAN · TCP Turbo** | **Same Wi-Fi**, app opened from a local server (`npm run dev:https` or `npm run start:lan`) | 290–410 Mbps |
+| **E2EE Turbo Relay** | **Anywhere**, when a [relay](relay/README.md) is configured and direct is blocked or slow | 260–365 Mbps |
+| **Direct WebRTC** | **Anywhere** by default, and **Same Wi-Fi** on a hosted site | 40–75 Mbps |
+
+The laptop is a Ryzen 3 7320U. WebRTC there is limited by the browser's own CPU cost: a bare
+data channel with no app code reaches 45–60 Mbps, and more lanes or larger chunks do not help.
+Run `npm run test:e2e` to measure your own machine.
 
 Key transport safeguards:
-- **Zero fake speed spikes:** Sender speed and per-file progress track actual **wire-drained bytes** (via drained deltas / `pc.getStats()`), never raw `dc.send()` enqueue calls.
-- **Bidirectional WAN chunk adaptation:** Starts at `32 KB` and dynamically adjusts `16 KB ↔ 32 KB ↔ 64 KB` while hard-capping WebRTC WAN frames at `64 KB` to avoid 220-packet UDP fragmentation.
+- **Zero fake speed spikes:** Sender speed and per-file progress track bytes that have left the device, and a closed lane's unsent buffer is subtracted again.
+- **Automatic promotion:** In **Auto**, a transfer over 10 MB moves to the relay if WebRTC cannot connect in 5 s, lands on TURN, or stays under 25 Mbps for 5 s. Only the byte ranges the receiver is missing are sent.
+- **Chunk size:** `64 KB`, stepping the next transfer down to `32 KB` and `16 KB` above 180 ms RTT or on stalls.
 - **Staggered auxiliary lanes:** Opens Lanes `1 → 2 → 3` progressively with `iceCandidatePoolSize: 2` on auxiliary connections so routers and NAT tables are never flooded with simultaneous offer storms.
 - **Active SCTP Deadlock Breaker:** If a lane holds `>= 512 KB` buffered with `0` bytes drained for `4s` and all lanes stall `< 1 MB/s`, Starlink triggers targeted requeue/recovery automatically.
 - **Smart on-the-fly compression:** Uses native `CompressionStream('deflate-raw')` for compressible content and automatically bypasses videos, archives, and images that do not shrink.
@@ -182,7 +195,7 @@ Instead of reading a 3 GB file back from disk after transfer (which can freeze b
 | **Transport Encryption** | Mandatory **DTLS 1.3** on WebRTC DataChannels; **AES-256-GCM** with per-frame 96-bit random IV and 128-bit auth tag on LAN TCP Turbo / Cloud Pipe. |
 | **Key Material** | Share links embed a **128-bit random secret** in the `#fragment`, which browsers never transmit in HTTP requests or WebSocket upgrades. Code-only joins use ephemeral **ECDH P-256** + a human-checked **4-digit verification code**. |
 | **Peer Authentication** | HMAC-SHA256 challenge-response runs before any WebRTC SDP offer/answer is exchanged. Failed join attempts are rate-limited. |
-| **Server Blindness** | Signaling stores only ephemeral room metadata (auto-expiring after 10 min TTL; 60s sender reconnect grace token) — zero file names, zero payloads, zero keys. |
+| **Server Blindness** | Signaling stores only ephemeral room metadata (unused invitations expire after 10 min, paired rooms when either side leaves; 60s sender reconnect grace token) — zero file names, zero payloads, zero keys. |
 | **Room Codes** | 6-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`) avoids visually ambiguous `0/O`, `1/I/l`. |
 
 ---
@@ -237,7 +250,9 @@ Starlink/
 │   │   ├── lib/
 │   │   │   ├── storage/           # FSA, OPFS detection, and SW stream adapters
 │   │   │   ├── webrtc-session.ts  # Multi-lane WebRTC + LAN/Cloud session orchestrator
-│   │   │   ├── lan-transport.ts   # Encrypted LAN TCP Turbo / Cloud Pipe client
+│   │   │   ├── transport/         # WebSocket and QUIC lanes used inside the workers
+│   │   │   ├── block-assembler.ts # Hashes and writes whole 4 MB blocks from one buffer
+│   │   │   ├── pipe-resume.ts     # Turns the receiver's BitSet into ranges to send
 │   │   │   ├── lan-crypto.ts      # AES-256-GCM envelope & multi-TB slab framing
 │   │   │   ├── chunk-frame.ts     # 12B / 20B WebRTC binary framing
 │   │   │   ├── merkle-hash.ts     # In-flight 4 MB Block Merkle SHA-256
@@ -248,10 +263,12 @@ Starlink/
 │   │   │   └── zip-store.ts       # Zero-compression store-mode batch ZIP export
 │   │   ├── store/useTransferStore.ts
 │   │   └── workers/               # Dedicated sender.worker.ts & receiver.worker.ts
-│   └── tests/                     # 20 unit & integration test suites
-├── server/                        # Node.js TypeScript ws signaling + optional Cloud Pipe
+│   └── tests/                     # Unit & integration tests
+├── relay/                         # Standalone E2EE relay for a VPS (WebSocket + optional QUIC)
+├── e2e/                           # Two-browser Playwright suite and speed benchmarks
+├── server/                        # Node.js signaling, LAN stream pipe and static hosting
 │   ├── src/                       # protocol, room-id, room-store, signaling-server
-│   ├── tests/                     # 4 signaling & throughput test suites
+│   ├── tests/                     # Signaling, room and relay-ticket tests
 │   └── Dockerfile                 # Production multi-stage Node 22 Alpine container
 ├── cloudflare/                    # Zero-cost single-URL Worker + SQLite Durable Object
 │   ├── src/                       # index.ts (SignalHub DO + Assets), room-store, protocol
@@ -273,7 +290,8 @@ Starlink/
 **Frontend (`client/.env.example` → `client/.env`):**
 | Variable | Purpose | Default |
 | :--- | :--- | :--- |
-| `VITE_SIGNALING_URL` | Explicit `wss://` signaling URL (blank uses same-origin `/ws` proxy) | `""` |
+| `VITE_SIGNALING_URL` | Explicit `wss://` signaling URL (blank uses the page's own origin) | `""` |
+| `VITE_RELAY_URL` | Overrides the relay address the signaling server hands out | `""` |
 | `VITE_STUN_URLS` | Comma-separated STUN servers for **Anywhere** mode | Cloudflare + Google STUN |
 | `VITE_TURN_URL` | Optional TURN relay URL(s) for strict corporate/carrier NATs | `""` |
 | `VITE_TURN_USERNAME` | Optional TURN username | `""` |
@@ -284,10 +302,12 @@ Starlink/
 | :--- | :--- | :--- |
 | `PORT` | HTTP/WebSocket listen port | `3001` |
 | `HOST` | Bind interface (`0.0.0.0` enables LAN phone testing) | `0.0.0.0` |
-| `ROOM_TTL_MS` | Ephemeral room lifetime | `600000` (10 min) |
+| `ROOM_TTL_MS` | How long an unused invitation lives | `600000` (10 min) |
 | `MAX_PAYLOAD_BYTES` | Max signaling JSON frame size | `65536` (64 KB) |
 | `ALLOWED_ORIGINS` | Comma-separated allowed WebSocket `Origin` values | `""` (any in dev) |
-| `ENABLE_CLOUD_PIPE` | Enable Port-443 E2EE parallel relay (`/stream/:room/:lane`) | `true` |
+| `ENABLE_CLOUD_PIPE` | Let this server relay `/stream/:room/:lane` itself | `true` |
+| `RELAY_URL` / `RELAY_SECRET` | Standalone relay address and its shared key (see [relay](relay/README.md)) | `""` |
+| `STATIC_DIR` | Built client to serve from the same port | `client/dist` if built |
 | `STUN_URLS` | STUN list returned by `GET /api/ice-config` | Cloudflare + Google STUN |
 | `CLOUDFLARE_TURN_KEY_ID` | Optional server-side Cloudflare Calls TURN key ID | `""` |
 | `CLOUDFLARE_TURN_API_TOKEN` | Optional server-side Cloudflare Calls TURN API token | `""` |
@@ -299,12 +319,13 @@ Starlink/
 
 <br />
 
-The repository includes **25 test suites** (`20` client, `4` server, `1` Cloudflare Worker) covering framing, crypto, ECDH/pairing, flow control, Merkle hashing, OPFS/FSA/SW storage priority, mobile streaming, LAN TCP Turbo, WAN deadlock recovery, ZIP export, and signaling:
+Unit tests cover framing, crypto, pairing, flow control, hashing, storage, resume planning and signaling. The end-to-end suite pairs two real Chromium contexts and moves real bytes over WebRTC, the LAN pipe and the relay, first against the Node server and then against `wrangler dev`:
 
 ```bash
 npm run typecheck
 npm test
 npm run build
+npm run test:e2e
 ```
 
 </details>
@@ -326,7 +347,7 @@ npm run dev
 ```
 
 - **Web App:** `http://localhost:5173`
-- **Signaling Health:** `http://localhost:3001/health`
+- **Signaling Health:** `http://localhost:5173/health` (signaling runs inside the dev server)
 
 ### Test Laptop ↔ Phone Over Home Wi-Fi (HTTPS for Camera)
 
@@ -376,8 +397,7 @@ fly deploy --config fly.toml
 Enable TCP BBR on a self-hosted Linux VPS for maximum Port-443 throughput:
 
 ```bash
-sudo sysctl -w net.core.default_qdisc=fq
-sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+sudo ./relay/tune-linux-bbr.sh
 ```
 
 Point `VITE_SIGNALING_URL` on your frontend host (Vercel config in [`client/vercel.json`](client/vercel.json)) to `wss://<your-server>/ws`.

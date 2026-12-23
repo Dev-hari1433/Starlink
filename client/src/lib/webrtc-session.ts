@@ -6,6 +6,7 @@ import type {
   ServerSignalingMessage,
   SignalPayload,
   TransferItemKind,
+  TransportSignal,
 } from '../types/protocol.js';
 import type {
   BatchOutcome,
@@ -181,6 +182,7 @@ interface AuthState {
 }
 
 type PipeEngine = 'lan-tcp' | 'cloud-pipe';
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 interface PendingFrame {
   fileIndex: number;
@@ -333,6 +335,7 @@ const MIN_REFILL_HEADROOM_BYTES = 1024 * 1024;
 const SYNC_REQUEST_DEBOUNCE_MS = 1500;
 const DEADLOCK_SYNC_DEBOUNCE_MS = 4000;
 const DRAIN_SAFETY_POLL_MS = 20;
+const DISPATCH_BUDGET_MS = 8;
 const CHUNK_HEADER_BYTES = 12;
 const BENCHMARK_POOL_SIZE = 4;
 const RECEIVER_IPC_BATCH_SIZE = 16;
@@ -498,6 +501,7 @@ export class WebRTCSession {
   private pendingDispatchQueue: PendingFrame[] = [];
   private pendingDispatchHead = 0;
   private pendingDispatchBytes = 0;
+  private dispatchContinuation: MessageChannel | null = null;
   private earlySignals: Array<{ lane: number; signal: SignalPayload }> = [];
   private workerPullInFlightBytes = 0;
   private workerPullInFlightChunks = 0;
@@ -1176,7 +1180,7 @@ export class WebRTCSession {
       const receiverReady = this.waitForStreamSwitchReady(switchId, RELAY_SWITCH_TIMEOUT_MS);
       if (this.signaling?.isOpen) {
         // The control channel shares the congested link this is trying to escape.
-        this.sendTransportSignal('use-relay');
+        this.sendTransportSignal({ action: 'use-relay' });
       } else {
         this.sendControl({
           type: 'stream-switch',
@@ -2913,6 +2917,9 @@ export class WebRTCSession {
     const batchId = this.batch?.batchId ?? this.state.pendingOffer?.batchId;
     if (batchId) {
       const cancelMsg: ControlMessage = { type: 'cancel', batchId, reason: 'Cancelled by user' };
+      // A busy data link can hold a control message for seconds, so signaling carries it too.
+      // Whichever copy arrives second names a batch that is already gone.
+      this.sendTransportSignal({ action: 'cancel', batchId });
       const dc0 = this.lanes.get(0)?.controlChannel;
       if (this.state.transportEngine === 'cloud-pipe' && dc0?.readyState === 'open') {
         try {
@@ -4626,6 +4633,11 @@ export class WebRTCSession {
     let sentAny = false;
 
     while (this.pendingDispatchHead < this.pendingDispatchQueue.length) {
+      if (sentAny && performance.now() - dispatchNowMs > DISPATCH_BUDGET_MS) {
+        // Each send blocks on the network thread. Let clicks and messages in between bursts.
+        this.continueDispatchSoon();
+        break;
+      }
       const head = this.pendingDispatchQueue[this.pendingDispatchHead];
       if (!head || activeBatch.ackedFiles.has(head.fileIndex)) {
         if (head) {
@@ -4739,6 +4751,19 @@ export class WebRTCSession {
     // Keep the worker prefetch window filled continuously even while lanes drain.
     this.maybePullFromWorker();
     this.maybeEnterSenderVerifying(activeBatch);
+  }
+
+  private continueDispatchSoon(): void {
+    if (this.dispatchContinuation) return;
+    // A message rather than a timer: background tabs throttle timers to one per second.
+    const channel = new MessageChannel();
+    this.dispatchContinuation = channel;
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      this.dispatchContinuation = null;
+      this.dispatchQueuedFrames();
+    };
+    channel.port2.postMessage(null);
   }
 
   private pumpBenchmark(): void {
@@ -5495,9 +5520,12 @@ export class WebRTCSession {
           if (msg.signal.action === 'use-relay' && this.state.role === 'receiver') {
             void this.joinRelay(epoch).then((opened) => {
               if (!opened) return;
-              if (this.batch) this.announceRelayReady(this.batch.batchId);
-              else this.announceRelayReady('idle');
+              this.announceRelayReady(this.batch?.batchId ?? 'idle');
+              // Lanes that never opened get no close event, so drop them here.
+              if (this.lanes.get(0)?.controlChannel?.readyState !== 'open') this.closeWebRtcLanes();
             });
+          } else if (msg.signal.action === 'cancel') {
+            this.handleControlMessage({ type: 'cancel', batchId: msg.signal.batchId });
           } else if (msg.signal.action === 'restart-ice' && this.state.role === 'sender') {
             if (this.state.transferState !== 'reconnecting') this.triggerAutoResume(epoch);
             this.retryReconnect();
@@ -6891,7 +6919,7 @@ export class WebRTCSession {
 
   private restartPrimaryLane(epoch: number): void {
     if (this.state.role !== 'sender') {
-      this.sendTransportSignal('restart-ice');
+      this.sendTransportSignal({ action: 'restart-ice' });
       return;
     }
     // An ICE restart keeps the SCTP association; once a channel has closed only a new peer helps.
@@ -6917,12 +6945,12 @@ export class WebRTCSession {
     if (this.state.transferState === 'reconnecting') this.restoreConnectionAfterReconnect(epoch);
   }
 
-  private sendTransportSignal(action: 'use-relay' | 'restart-ice'): void {
+  private sendTransportSignal(signal: DistributiveOmit<TransportSignal, 'kind'>): void {
     if (!this.signaling?.isOpen || !this.state.roomId) return;
     this.signaling.send({
       type: 'signal',
       roomId: this.state.roomId,
-      signal: { kind: 'transport', action },
+      signal: { kind: 'transport', ...signal },
     });
   }
 
@@ -7028,7 +7056,7 @@ export class WebRTCSession {
   /** Sender: connects through the relay instead of WebRTC, and tells the receiver to follow. */
   private async startOnRelay(epoch: number): Promise<void> {
     this.patch({ notice: 'Connecting through the encrypted turbo relay...' });
-    this.sendTransportSignal('use-relay');
+    this.sendTransportSignal({ action: 'use-relay' });
     if (await this.joinRelay(epoch)) {
       this.closeWebRtcLanes();
       return;
@@ -7508,6 +7536,21 @@ export class WebRTCSession {
           activeBatch.allAckedResolver = null;
         }
       }
+      return;
+    }
+
+    if (
+      msg.type === 'cancel' &&
+      this.state.role === 'sender' &&
+      this.batch?.batchId === msg.batchId &&
+      this.state.transferState !== 'offering'
+    ) {
+      this.instantCancelBatchInSession(
+        msg.reason && msg.reason !== 'Cancelled by user'
+          ? `Receiver stopped the transfer: ${msg.reason}`
+          : 'Transfer cancelled by receiver.',
+        'cancelled',
+      );
       return;
     }
 
@@ -8904,35 +8947,25 @@ export class WebRTCSession {
       for (const resolve of waiters) resolve();
     }
     this.cancelLaneDrain(lane);
-    if (lane.controlChannel) {
-      lane.controlChannel.onopen = null;
-      lane.controlChannel.onmessage = null;
-      lane.controlChannel.onclose = null;
-      try {
-        lane.controlChannel.close();
-      } catch {
-        // Ignore.
-      }
+    const { pc } = lane;
+    const channels = [lane.controlChannel, lane.dataChannel];
+    for (const channel of channels) {
+      if (!channel) continue;
+      channel.onopen = null;
+      channel.onmessage = null;
+      channel.onerror = null;
+      channel.onclose = null;
     }
-    if (lane.dataChannel) {
-      lane.dataChannel.onopen = null;
-      lane.dataChannel.onmessage = null;
-      lane.dataChannel.onerror = null;
-      lane.dataChannel.onclose = null;
+    pc.onicecandidate = null;
+    pc.onconnectionstatechange = null;
+    pc.oniceconnectionstatechange = null;
+    pc.ondatachannel = null;
+    for (const closable of [...channels, pc]) {
       try {
-        lane.dataChannel.close();
+        closable?.close();
       } catch {
-        // Ignore.
+        // Already closed.
       }
-    }
-    lane.pc.onicecandidate = null;
-    lane.pc.onconnectionstatechange = null;
-    lane.pc.oniceconnectionstatechange = null;
-    lane.pc.ondatachannel = null;
-    try {
-      lane.pc.close();
-    } catch {
-      // Ignore.
     }
   }
 

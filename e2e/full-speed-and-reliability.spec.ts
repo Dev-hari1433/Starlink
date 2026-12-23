@@ -476,68 +476,70 @@ test.describe(`Full speed and reliability (${E2E_TARGET})`, () => {
     });
   }
 
-  test('6. Cancel mid-transfer, then send again in the same session', async ({
-    browser,
-    baseURL,
-  }) => {
-    const pair = await createPeerPair(browser, { baseURL: baseURL! });
-    try {
-      await pairViaShareUrl(pair.senderPage, pair.receiverPage, 'wan');
-      await sendAndAccept(pair, binary50);
+  for (const canceller of ['sender', 'receiver'] as const) {
+    test(`6. Cancel mid-transfer by the ${canceller}, then send again`, async ({ browser, baseURL }) => {
+      const pair = await createPeerPair(browser, { baseURL: baseURL! });
+      try {
+        await pairViaShareUrl(pair.senderPage, pair.receiverPage, 'wan');
+        await sendAndAccept(pair, binary50);
 
-      // Both pages record when their controls disappear, on the clock they share.
-      const watchReset = (page: Page): Promise<number> =>
-        page.evaluate(
-          () =>
-            new Promise<number>((resolve) => {
-              const isActive = () =>
-                [...document.querySelectorAll('button')].some((b) =>
-                  /^Cancel$/i.test(b.textContent?.trim() ?? ''),
-                );
-              const wait = setInterval(() => {
-                if (!isActive()) return;
-                clearInterval(wait);
-                const observer = new MutationObserver(() => {
-                  if (isActive()) return;
-                  observer.disconnect();
-                  resolve(performance.timeOrigin + performance.now());
-                });
-                observer.observe(document.body, { childList: true, subtree: true });
-              }, 5);
-            }),
+        // Both pages record when their controls disappear, on the clock they share.
+        const watchReset = (page: Page): Promise<number> =>
+          page.evaluate(
+            () =>
+              new Promise<number>((resolve) => {
+                const isActive = () =>
+                  [...document.querySelectorAll('button')].some((b) =>
+                    /^Cancel$/i.test(b.textContent?.trim() ?? ''),
+                  );
+                const wait = setInterval(() => {
+                  if (!isActive()) return;
+                  clearInterval(wait);
+                  const observer = new MutationObserver(() => {
+                    if (isActive()) return;
+                    observer.disconnect();
+                    resolve(performance.timeOrigin + performance.now());
+                  });
+                  observer.observe(document.body, { childList: true, subtree: true });
+                }, 5);
+              }),
+          );
+        const resets = Promise.all([watchReset(pair.senderPage), watchReset(pair.receiverPage)]);
+        const { clickedAtPct, clickedAtMs } = await clickControlMidTransfer(
+          canceller === 'sender' ? pair.senderPage : pair.receiverPage,
+          'Cancel',
+          25,
         );
-      const resets = Promise.all([watchReset(pair.senderPage), watchReset(pair.receiverPage)]);
-      const { clickedAtPct, clickedAtMs } = await clickControlMidTransfer(
-        pair.senderPage,
-        'Cancel',
-        25,
-      );
-      const [senderReset, receiverReset] = await resets;
-      const senderMs = senderReset - clickedAtMs;
-      const receiverMs = receiverReset - clickedAtMs;
-      console.log(
-        `[E2E METRIC][${E2E_TARGET}] 6. cancelled at ${clickedAtPct}%: sender clean after ` +
-          `${senderMs.toFixed(0)} ms, receiver after ${receiverMs.toFixed(0)} ms`,
-      );
-      expect(senderMs).toBeLessThan(100);
-      expect(receiverMs).toBeLessThan(100);
-      await expect(pair.receiverPage.getByText(/Connected — waiting for files/i)).toBeVisible();
-      await expectOneState(pair.senderPage, 'ready');
-      await expectOneState(pair.receiverPage, 'ready');
+        const [senderReset, receiverReset] = await resets;
+        const senderMs = senderReset - clickedAtMs;
+        const receiverMs = receiverReset - clickedAtMs;
+        console.log(
+          `[E2E METRIC][${E2E_TARGET}] 6. ${canceller} cancelled at ${clickedAtPct}%: sender clean after ` +
+            `${senderMs.toFixed(0)} ms, receiver after ${receiverMs.toFixed(0)} ms`,
+        );
+        const [localMs, remoteMs] =
+          canceller === 'sender' ? [senderMs, receiverMs] : [receiverMs, senderMs];
+        expect(localMs).toBeLessThan(100);
+        // With both browsers saturating one CPU, news takes longer to reach the busy sender.
+        expect(remoteMs).toBeLessThan(canceller === 'sender' ? 100 : 300);
+        await expect(pair.receiverPage.getByText(/Connected — waiting for files/i)).toBeVisible();
+        await expectOneState(pair.senderPage, 'ready');
+        await expectOneState(pair.receiverPage, 'ready');
 
-      const startTimeMs = await sendAndAccept(pair, binary10);
-      await monitorTransferUntilComplete(pair.senderPage, pair.receiverPage, {
-        expectedFiles: 1,
-        totalBytes: binary10.size,
-        startTimeMs,
-      });
-      await expectVerified(pair);
-      await expectExactDownload(pair, binary10);
-      pair.assertAllClean('Cancel and re-send');
-    } finally {
-      await pair.close();
-    }
-  });
+        const startTimeMs = await sendAndAccept(pair, binary10);
+        await monitorTransferUntilComplete(pair.senderPage, pair.receiverPage, {
+          expectedFiles: 1,
+          totalBytes: binary10.size,
+          startTimeMs,
+        });
+        await expectVerified(pair);
+        await expectExactDownload(pair, binary10);
+        pair.assertAllClean('Cancel and re-send');
+      } finally {
+        await pair.close();
+      }
+    });
+  }
 
   test('7. File, text, link and image: Copy, Open Link, Save and Delete', async ({
     browser,

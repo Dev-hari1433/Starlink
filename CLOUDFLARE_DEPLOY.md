@@ -32,6 +32,6 @@ Verify your live deployment:
 ---
 
 ## Real-World Speed Notes
-- **Same Wi-Fi (`Direct LAN · WebRTC`):** Data flows straight across your router — never touches Cloudflare.
+- **Same Wi-Fi (`Direct LAN · WebRTC`):** Data flows straight across your router — never touches Cloudflare. WebRTC is limited by the browser's CPU cost. For the much faster TCP pipe, open the app from a computer on the same Wi-Fi with `npm run dev:https`.
 - **Different Networks (`Direct P2P · WebRTC`):** Data flows straight device → device, up to the slower side's real ISP upload/download speed.
-- **Strict 5G / Symmetric CGNAT:** Because Workers Free runs signaling-only (`cloudPipe: false`), the **Cloud Pipe** toggle stays cleanly hidden. If your carrier blocks direct P2P and you later want a Port-443 TCP relay, you can deploy `/server` on an India VPS (e.g., Hostinger India via UPI) with `ENABLE_CLOUD_PIPE=true`.
+- **Strict 5G / Symmetric CGNAT:** The Worker only does signaling (`cloudPipe: false`), so the relay options stay hidden until you add one. If your carrier blocks or slows direct P2P, run [`/relay`](relay/README.md) on a VPS near you, set `RELAY_URL` in `wrangler.toml` and `wrangler secret put RELAY_SECRET`.

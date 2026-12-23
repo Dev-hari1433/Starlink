@@ -36,11 +36,10 @@ export interface IceSignal {
   };
 }
 
-/** Agrees on a route change that SDP cannot express. */
-export interface TransportSignal {
-  kind: 'transport';
-  action: 'use-relay' | 'restart-ice';
-}
+/** Session steps that must not wait behind file data on a congested peer link. */
+export type TransportSignal =
+  | { kind: 'transport'; action: 'use-relay' | 'restart-ice' }
+  | { kind: 'transport'; action: 'cancel'; batchId: string };
 
 export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 

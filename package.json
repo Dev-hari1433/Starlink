@@ -12,7 +12,7 @@
     "dev:https": "npm run dev:https --workspace=client",
     "build": "npm run build --workspace=server && npm run build --workspace=relay && npm run build --workspace=client",
     "typecheck": "concurrently --group --names server,relay,client,worker,e2e \"npm run typecheck --workspace=server\" \"npm run typecheck --workspace=relay\" \"npm run typecheck --workspace=client\" \"tsc -p cloudflare/tsconfig.json\" \"tsc -p e2e/tsconfig.json\"",
-    "test": "concurrently --group --names server,relay,client \"npm run test --workspace=server\" \"npm run test --workspace=relay\" \"npm run test --workspace=client\"",
+    "test": "concurrently --group --names server,relay,client,worker \"npm run test --workspace=server\" \"npm run test --workspace=relay\" \"npm run test --workspace=client\" \"tsx --test cloudflare/tests/worker-signaling.test.ts\"",
     "test:e2e": "node e2e/run.mjs",
     "test:e2e:worker": "node e2e/run.mjs worker",
     "test:e2e:brave": "node e2e/run.mjs node --brave",

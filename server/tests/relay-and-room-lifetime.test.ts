@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { parseClientMessage as parseWorker } from '../../cloudflare/src/protocol.js';
 import { mintRelayTicket as mintInWorker } from '../../cloudflare/src/relay-ticket.js';
 import {
   DurableRoomStore,
   PAIRED_ROOM_TTL_MS as WORKER_PAIRED_TTL,
 } from '../../cloudflare/src/room-store.js';
 import { verifyRelayTicket } from '../../relay/src/token.js';
+import { parseClientMessage as parseNode } from '../src/protocol.js';
 import { mintRelayTicket } from '../src/relay-ticket.js';
 import { DEFAULT_ROOM_TTL_MS, InMemoryRoomStore, PAIRED_ROOM_TTL_MS } from '../src/room-store.js';
 import { createSignalingServer } from '../src/signaling-server.js';
@@ -90,5 +92,22 @@ describe('single-port LAN server', () => {
       await server.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('transport signals', () => {
+  const parse = (signal: unknown) =>
+    [parseNode, parseWorker].map(
+      (fn) => fn(JSON.stringify({ type: 'signal', roomId: 'AB23CD', signal })).ok,
+    );
+
+  it('relay only the known steps, on both signaling servers', () => {
+    const kind = 'transport';
+    assert.deepEqual(parse({ kind, action: 'use-relay' }), [true, true]);
+    assert.deepEqual(parse({ kind, action: 'restart-ice' }), [true, true]);
+    assert.deepEqual(parse({ kind, action: 'cancel', batchId: '0123456789abcdef' }), [true, true]);
+    assert.deepEqual(parse({ kind, action: 'cancel', batchId: 'holiday-photos' }), [false, false]);
+    assert.deepEqual(parse({ kind, action: 'use-relay', note: 'x' }), [false, false]);
+    assert.deepEqual(parse({ kind, action: 'anything' }), [false, false]);
   });
 });

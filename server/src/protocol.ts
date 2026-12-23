@@ -35,11 +35,10 @@ export interface IceSignal {
   };
 }
 
-/** Agrees on a route change that SDP cannot express. */
-export interface TransportSignal {
-  kind: 'transport';
-  action: 'use-relay' | 'restart-ice';
-}
+/** Session steps that must not wait behind file data on a congested peer link. */
+export type TransportSignal =
+  | { kind: 'transport'; action: 'use-relay' | 'restart-ice' }
+  | { kind: 'transport'; action: 'cancel'; batchId: string };
 
 export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
@@ -157,6 +156,11 @@ function parseSignalPayload(value: unknown): SignalPayload | null {
   }
 
   if (value.kind === 'transport') {
+    if (value.action === 'cancel') {
+      if (!hasOnlyKeys(value, ['kind', 'action', 'batchId'])) return null;
+      if (typeof value.batchId !== 'string' || !/^[0-9a-f]{16}$/.test(value.batchId)) return null;
+      return { kind: 'transport', action: 'cancel', batchId: value.batchId };
+    }
     if (!hasOnlyKeys(value, ['kind', 'action'])) return null;
     if (value.action !== 'use-relay' && value.action !== 'restart-ice') return null;
     return { kind: 'transport', action: value.action };
