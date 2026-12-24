@@ -500,12 +500,17 @@ export function parseControlMessage(raw: string): ControlMessage | null {
       return {
         type: 'pause',
         batchId: data.batchId,
+        ...(isNonNegativeInt(data.seq) ? { seq: data.seq } : {}),
         ...(typeof data.reason === 'string' ? { reason: data.reason.slice(0, 256) } : {}),
       };
 
     case 'resume':
       return isNonEmptyString(data.batchId, 128)
-        ? { type: 'resume', batchId: data.batchId }
+        ? {
+            type: 'resume',
+            batchId: data.batchId,
+            ...(isNonNegativeInt(data.seq) ? { seq: data.seq } : {}),
+          }
         : null;
 
     case 'resume-from': {

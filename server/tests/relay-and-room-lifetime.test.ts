@@ -107,6 +107,13 @@ describe('transport signals', () => {
     assert.deepEqual(parse({ kind, action: 'restart-ice' }), [true, true]);
     assert.deepEqual(parse({ kind, action: 'cancel', batchId: '0123456789abcdef' }), [true, true]);
     assert.deepEqual(parse({ kind, action: 'cancel', batchId: 'holiday-photos' }), [false, false]);
+    const batchId = '0123456789abcdef';
+    for (const action of ['pause', 'resume']) {
+      assert.deepEqual(parse({ kind, action, batchId, seq: 1 }), [true, true]);
+      assert.deepEqual(parse({ kind, action, batchId }), [false, false]);
+      assert.deepEqual(parse({ kind, action, batchId, seq: 0 }), [false, false]);
+      assert.deepEqual(parse({ kind, action, batchId: 'holiday-photos', seq: 1 }), [false, false]);
+    }
     assert.deepEqual(parse({ kind, action: 'use-relay', note: 'x' }), [false, false]);
     assert.deepEqual(parse({ kind, action: 'anything' }), [false, false]);
   });

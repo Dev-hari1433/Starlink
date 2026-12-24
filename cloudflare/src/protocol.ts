@@ -57,7 +57,8 @@ export interface IceSignal {
 /** Session steps that must not wait behind file data on a congested peer link. */
 export type TransportSignal =
   | { kind: 'transport'; action: 'use-relay' | 'restart-ice' }
-  | { kind: 'transport'; action: 'cancel'; batchId: string };
+  | { kind: 'transport'; action: 'cancel'; batchId: string }
+  | { kind: 'transport'; action: 'pause' | 'resume'; batchId: string; seq: number };
 
 export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
@@ -202,6 +203,14 @@ function parseSignalPayload(value: unknown): SignalPayload | null {
       if (!hasOnlyKeys(value, ['kind', 'action', 'batchId'])) return null;
       if (typeof value.batchId !== 'string' || !/^[0-9a-f]{16}$/.test(value.batchId)) return null;
       return { kind: 'transport', action: 'cancel', batchId: value.batchId };
+    }
+    if (value.action === 'pause' || value.action === 'resume') {
+      if (!hasOnlyKeys(value, ['kind', 'action', 'batchId', 'seq'])) return null;
+      if (typeof value.batchId !== 'string' || !/^[0-9a-f]{16}$/.test(value.batchId)) return null;
+      if (typeof value.seq !== 'number' || !Number.isSafeInteger(value.seq) || value.seq < 1) {
+        return null;
+      }
+      return { kind: 'transport', action: value.action, batchId: value.batchId, seq: value.seq };
     }
     if (!hasOnlyKeys(value, ['kind', 'action'])) return null;
     if (value.action !== 'use-relay' && value.action !== 'restart-ice') return null;

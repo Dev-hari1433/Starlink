@@ -603,6 +603,8 @@ export class WebRTCSession {
   private signalingReconnecting = false;
   private visibilityBound = false;
   private preReconnectPausedBy: 'local' | 'remote' | null = null;
+  private pauseSeq = 0;
+  private peerPauseSeq = { batchId: '', seq: 0 };
   private activeBatchAbortReason: 'user-cancel' | 'peer-cancel' | 'error' | null = null;
   private senderWorkerTerminated = false;
   private receiverWorkerTerminated = false;
@@ -2875,8 +2877,16 @@ export class WebRTCSession {
         this.postSender({ type: 'pause' });
       }
     }
+    const seq = ++this.pauseSeq;
+    // A busy data link can hold a control message for seconds, so signaling carries it too.
+    this.sendTransportSignal({ action: 'pause', batchId: activeBatch.batchId, seq });
     try {
-      this.sendControl({ type: 'pause', batchId: activeBatch.batchId, reason: 'Paused by user' });
+      this.sendControl({
+        type: 'pause',
+        batchId: activeBatch.batchId,
+        seq,
+        reason: 'Paused by user',
+      });
     } catch {
       // Ignore if temporarily disconnected.
     }
@@ -2902,7 +2912,9 @@ export class WebRTCSession {
           : this.computeTotalTransferred(activeBatch),
         this.lastPayloadActivityMs,
       );
-      this.sendControl({ type: 'resume', batchId: activeBatch.batchId });
+      const seq = ++this.pauseSeq;
+      this.sendTransportSignal({ action: 'resume', batchId: activeBatch.batchId, seq });
+      this.sendControl({ type: 'resume', batchId: activeBatch.batchId, seq });
       if (this.state.role === 'receiver') {
         await this.sendResumeForUnfinishedFiles(activeBatch);
       } else if (this.isLanTcpActive()) {
@@ -4582,10 +4594,11 @@ export class WebRTCSession {
 
   private dispatchQueuedFrames(): void {
     const activeBatch = this.batch;
+    // While verifying, the receiver can still ask for chunks a dropped connection lost.
     if (
       !activeBatch ||
       this.state.role !== 'sender' ||
-      this.state.transferState !== 'transferring'
+      (this.state.transferState !== 'transferring' && this.state.transferState !== 'verifying')
     ) {
       return;
     }
@@ -5516,6 +5529,9 @@ export class WebRTCSession {
             });
           } else if (msg.signal.action === 'cancel') {
             this.handleControlMessage({ type: 'cancel', batchId: msg.signal.batchId });
+          } else if (msg.signal.action === 'pause' || msg.signal.action === 'resume') {
+            const { action, batchId, seq } = msg.signal;
+            this.handleControlMessage({ type: action, batchId, seq });
           } else if (msg.signal.action === 'restart-ice' && this.state.role === 'sender') {
             // Both sides notice the same outage: one fresh offer answers both.
             if (performance.now() - this.primaryOfferAtMs < DUPLICATE_OFFER_WINDOW_MS) return;
@@ -7407,6 +7423,19 @@ export class WebRTCSession {
     }
   }
 
+  /** Each Pause and Resume arrives twice; the slower copy must not undo a newer step. */
+  private isStalePauseStep(msg: { batchId: string; seq?: number }): boolean {
+    return (
+      msg.seq !== undefined &&
+      msg.batchId === this.peerPauseSeq.batchId &&
+      msg.seq <= this.peerPauseSeq.seq
+    );
+  }
+
+  private notePauseStep(msg: { batchId: string; seq?: number }): void {
+    if (msg.seq !== undefined) this.peerPauseSeq = { batchId: msg.batchId, seq: msg.seq };
+  }
+
   private handleControlMessage(msg: ControlMessage): void {
     this.lastPeerMessageMs = performance.now();
     if (this.controlWaiters.length > 0) {
@@ -7423,7 +7452,9 @@ export class WebRTCSession {
     }
 
     if (msg.type === 'pause' && this.batch && msg.batchId === this.batch.batchId) {
+      if (this.isStalePauseStep(msg)) return;
       if (this.state.transferState === 'transferring' || this.state.transferState === 'verifying') {
+        this.notePauseStep(msg);
         this.setPausedState('remote');
         if (this.state.role === 'sender') {
           if (this.isLanTcpActive()) {
@@ -7437,6 +7468,8 @@ export class WebRTCSession {
     }
 
     if (msg.type === 'resume' && this.batch && msg.batchId === this.batch.batchId) {
+      if (this.isStalePauseStep(msg)) return;
+      this.notePauseStep(msg);
       if (this.state.transferState !== 'paused') {
         return;
       }

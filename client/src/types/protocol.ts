@@ -39,7 +39,8 @@ export interface IceSignal {
 /** Session steps that must not wait behind file data on a congested peer link. */
 export type TransportSignal =
   | { kind: 'transport'; action: 'use-relay' | 'restart-ice' }
-  | { kind: 'transport'; action: 'cancel'; batchId: string };
+  | { kind: 'transport'; action: 'cancel'; batchId: string }
+  | { kind: 'transport'; action: 'pause' | 'resume'; batchId: string; seq: number };
 
 export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
@@ -179,8 +180,9 @@ export type ControlMessage =
       isLanSlab?: boolean;
       slabSize?: number;
     }
-  | { type: 'pause'; batchId: string; reason?: string }
-  | { type: 'resume'; batchId: string }
+  /** `seq` rises with every Pause or Resume in a batch, so a late copy can be told apart. */
+  | { type: 'pause'; batchId: string; seq?: number; reason?: string }
+  | { type: 'resume'; batchId: string; seq?: number }
   | {
       type: 'resume-from';
       batchId?: string;
