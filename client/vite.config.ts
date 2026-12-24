@@ -63,7 +63,7 @@ export default defineConfig(({ mode }) => {
     server: {
       host: true,
       allowedHosts: true,
-      port: 5173,
+      port: Number(process.env.PORT) || 5173,
     },
     preview: {
       host: true,

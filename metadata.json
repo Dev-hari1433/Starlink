@@ -1,0 +1,5 @@
+{
+  "name": "Starlink",
+  "description": "Send files straight from one browser to another, end-to-end encrypted.",
+  "requestFramePermissions": ["camera", "clipboard-read", "clipboard-write"]
+}
