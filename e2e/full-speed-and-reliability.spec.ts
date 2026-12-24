@@ -36,6 +36,9 @@ const isWorker = E2E_TARGET === 'worker';
 const serverPort = isWorker ? 8787 : 3001;
 const MAX_VERIFY_MS = 200;
 const LAN_TARGET_MBPS = 300;
+const SLOW_DISK_BYTES_PER_SEC = 15 * MB;
+// Measured with 16 lanes: 86 to 91 MB with the receiver's hold, 130 to 135 MB without it.
+const MAX_LEAD_BYTES = 110 * MB;
 
 let binary300: FixtureFile;
 let binary100: FixtureFile;
@@ -714,6 +717,102 @@ test.describe(`Full speed and reliability (${E2E_TARGET})`, () => {
       }
       await senderPage.getByRole('button', { name: /^Cancel$/i }).click();
       pair.assertAllClean('Layout');
+    } finally {
+      await pair.close();
+    }
+  });
+
+  test('9. Anywhere: a receiver with a slow disk holds the sender back', async ({
+    browser,
+    baseURL,
+  }) => {
+    const pair = await createPeerPair(browser, { baseURL: baseURL! });
+    const { senderPage, receiverPage } = pair;
+    try {
+      await pair.senderContext.addInitScript(() => {
+        const channels = new Set<RTCDataChannel>();
+        let queued = 0;
+        // What has really left, without the bytes still in the send buffers.
+        (window as unknown as { __sentBytes: () => number }).__sentBytes = () =>
+          [...channels].reduce((bytes, channel) => bytes - channel.bufferedAmount, queued);
+        const send = RTCDataChannel.prototype.send as (data: unknown) => void;
+        RTCDataChannel.prototype.send = function (this: RTCDataChannel, data: unknown) {
+          send.call(this, data);
+          channels.add(this);
+          const size = data as { byteLength?: number; length?: number; size?: number };
+          queued += size.byteLength ?? size.length ?? size.size ?? 0;
+        };
+      });
+      await senderPage.goto('/send');
+      await chooseRoute(senderPage, 'Direct P2P Only');
+      await pairViaCodeWithSas(senderPage, receiverPage, 'wan', { keepPage: true });
+
+      // Each write blocks the worker for as long as a disk of this speed would need. The worker
+      // reports every write to its page, because it cannot answer questions while it is blocked.
+      await receiverPage.evaluate(() => {
+        const counter = window as unknown as { __writtenBytes: number };
+        counter.__writtenBytes = 0;
+        new BroadcastChannel('slow-disk').onmessage = (event: MessageEvent<number>) => {
+          counter.__writtenBytes += event.data;
+        };
+      });
+      const findWorker = () => receiverPage.workers().find((w) => /receiver/.test(w.url()));
+      await expect.poll(() => findWorker() !== undefined).toBe(true);
+      const worker = findWorker()!;
+      await worker.evaluate((bytesPerSec) => {
+        const report = new BroadcastChannel('slow-disk');
+        // Not in the page's type library: this handle exists in workers only.
+        const { prototype } = (
+          self as unknown as {
+            FileSystemSyncAccessHandle: {
+              prototype: { write(data: ArrayBufferView, options?: { at?: number }): number };
+            };
+          }
+        ).FileSystemSyncAccessHandle;
+        const write = prototype.write;
+        prototype.write = function (data, options) {
+          const until = performance.now() + (data.byteLength / bytesPerSec) * 1000;
+          const written = write.call(this, data, options);
+          while (performance.now() < until);
+          report.postMessage(written);
+          return written;
+        };
+      }, SLOW_DISK_BYTES_PER_SEC);
+      // The written count is read first, so a slow reading can only make the lead look larger.
+      const readProgress = async (): Promise<{ sent: number; written: number }> => {
+        const written = await receiverPage.evaluate(
+          () => (window as unknown as { __writtenBytes: number }).__writtenBytes,
+        );
+        const sent = await senderPage.evaluate(() =>
+          (window as unknown as { __sentBytes: () => number }).__sentBytes(),
+        );
+        return { sent, written };
+      };
+
+      const startTimeMs = await sendAndAccept(pair, binary300);
+      let maxLead = 0;
+      let progress = await readProgress();
+      while (progress.written < binary300.size && Date.now() - startTimeMs < 60_000) {
+        maxLead = Math.max(maxLead, progress.sent - progress.written);
+        await receiverPage.waitForTimeout(100);
+        progress = await readProgress();
+      }
+      const elapsedMs = Date.now() - startTimeMs;
+      console.log(
+        `[E2E METRIC][${E2E_TARGET}] 9. 300 MB to a ${SLOW_DISK_BYTES_PER_SEC / MB} MB/s disk in ` +
+          `${elapsedMs} ms, sender at most ${(maxLead / MB).toFixed(0)} MB ahead`,
+      );
+      expect(progress.written, 'bytes that went through the slowed disk').toBe(binary300.size);
+      expect(elapsedMs, 'the disk must have been the bottleneck').toBeGreaterThan(
+        (binary300.size / SLOW_DISK_BYTES_PER_SEC) * 1000 * 0.9,
+      );
+      expect(maxLead, 'bytes sent but not yet on disk').toBeLessThan(MAX_LEAD_BYTES);
+
+      for (const page of [senderPage, receiverPage]) {
+        await expect(page.getByTestId('verified-badge')).toHaveText(/SHA-256 Verified/);
+      }
+      await expectExactDownload(pair, binary300);
+      pair.assertAllClean('Slow disk');
     } finally {
       await pair.close();
     }

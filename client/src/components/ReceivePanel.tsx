@@ -121,7 +121,9 @@ export function ReceivePanel({ initialPairing }: ReceivePanelProps) {
   const showReconnectingBanner = Boolean(
     role === 'receiver' && transferState === 'reconnecting' && canRetry,
   );
-  const showErrorBanner = Boolean(error && transferState === 'error');
+  const showErrorBanner = Boolean(
+    error && (transferState === 'error' || (errorKind === 'save-failed' && transferState === 'ready')),
+  );
   const visibleTransfers = transfers.filter((item) => {
     if (
       (transferState === 'paused' ||

@@ -85,7 +85,9 @@ const MIN_OPEN_BLOCKS = 6;
 const MAX_REPORTED_RANGES = 512;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
 const LAN_TELEMETRY_INTERVAL_MS = 250;
-const MAX_EARLY_CHUNKS = 1024;
+const MAX_EARLY_CHUNKS = 8192;
+/** How much newly settled data is worth telling the page about. */
+const INTAKE_REPORT_STEP_BYTES = 1024 * 1024;
 const DEFAULT_EARLY_MAX_BYTES = 64 * 1024 * 1024;
 
 let configuredSessionId = 's0';
@@ -125,6 +127,8 @@ export type ReceiverWorkerCommand =
       verifyIntegrity: boolean;
       fsaHandle?: FileSystemFileHandle;
       swStreamAvailable?: boolean;
+      /** Browser storage is too small for this batch: stream it to Downloads instead. */
+      preferSwStream?: boolean;
       lanBatchTag?: number;
     }
   | { type: 'set-lan-batch-tag'; batchTag: number | null }
@@ -225,6 +229,8 @@ export type ReceiverWorkerEvent =
       error?: string;
     }
   | { type: 'lan-control'; json: string }
+  /** Bytes of the frames posted so far that no longer sit in this worker's memory. */
+  | { type: 'intake'; settledBytes: number }
   | {
       type: 'lan-telemetry';
       lanes: ReceiverLanLaneSnapshot[];
@@ -325,6 +331,8 @@ interface WorkerRxLanLane {
 }
 
 let diskBacklogBytes = 0;
+let intakeBytes = 0;
+let reportedSettledBytes = 0;
 let holdRequested = false;
 
 const textEncoder = new TextEncoder();
@@ -410,13 +418,14 @@ function takeEarlyEntries(fileIndex: number): EarlyBufferedEntry[] {
 }
 
 function clearEarlyEntries(fileIndex: number): void {
-  takeEarlyEntries(fileIndex);
+  if (takeEarlyEntries(fileIndex).length > 0) reportIntake();
 }
 
 function clearAllEarlyEntries(): void {
   earlyEntriesByFile.clear();
   earlyEntryCount = 0;
   earlyEntryBytes = 0;
+  reportIntake();
 }
 
 function snapshotLanLanes(): ReceiverLanLaneSnapshot[] {
@@ -490,9 +499,18 @@ function sendLanControl(json: string): void {
     .catch(() => {});
 }
 
+/** Lets the page see how far behind this worker is, so it can slow a WebRTC sender down. */
+function reportIntake(): void {
+  const settledBytes = Math.max(0, intakeBytes - diskBacklogBytes - earlyEntryBytes);
+  if (Math.abs(settledBytes - reportedSettledBytes) < INTAKE_REPORT_STEP_BYTES) return;
+  reportedSettledBytes = settledBytes;
+  ctx.postMessage({ type: 'intake', settledBytes });
+}
+
 /** Browsers cannot stop reading a WebSocket, so a slow disk has to slow the sender instead. */
 function trackDiskBacklog(deltaBytes: number): void {
   diskBacklogBytes = Math.max(0, diskBacklogBytes + deltaBytes);
+  if (deltaBytes < 0) reportIntake();
   if (!holdRequested && diskBacklogBytes >= DISK_BACKLOG_HIGH_BYTES) {
     holdRequested = true;
     sendLanControl(PIPE_HOLD_ON);
@@ -887,6 +905,7 @@ function finalizeFile(state: ActiveReceiverFile): Promise<void> {
 
 function replayEarlyEntries(state: ActiveReceiverFile): void {
   const buffered = takeEarlyEntries(state.fileIndex);
+  if (buffered.length > 0) reportIntake();
   for (const item of buffered) {
     if (state.failed || state.completing) break;
     try {
@@ -997,7 +1016,7 @@ async function openFile(
       }
     }
 
-    if (!fsaWritable && !ramBuffer && backend === 'memory') {
+    if (!fsaWritable && !ramBuffer && backend === 'memory' && !cmd.preferSwStream) {
       const tempResult = await getFluxDropTempDirWithReason(undefined, true);
       if (isOpenCancelled(cmd.fileIndex, epoch, fileGen)) return;
       const tempDir = tempResult.dir;
@@ -1863,13 +1882,17 @@ function handleReceiverWorkerCommand(cmd: ReceiverWorkerCommand): void {
     }
 
     case 'chunk':
+      intakeBytes += cmd.frame.byteLength;
       handleChunkFrame(cmd.frame);
+      reportIntake();
       return;
 
     case 'chunk-batch':
       for (let i = 0; i < cmd.frames.length; i++) {
+        intakeBytes += cmd.frames[i]!.byteLength;
         handleChunkFrame(cmd.frames[i]!);
       }
+      reportIntake();
       return;
 
     case 'lan-connect':

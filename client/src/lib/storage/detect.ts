@@ -2,6 +2,22 @@ import type { StorageBackendKind } from '../../types/transfer.js';
 
 export const SAFE_MEMORY_LIMIT_BYTES = 500 * 1024 * 1024;
 
+const OUT_OF_SPACE = /no space|quota|disk is full|not enough (disk )?space/i;
+
+export function describeSaveFailureForSender(message: string): string {
+  return OUT_OF_SPACE.test(message)
+    ? 'the receiving device ran out of space.'
+    : 'the receiving device could not save the files.';
+}
+
+/** Turns a browser's storage error into something the person receiving can act on. */
+export function describeSaveFailure(message: string): string {
+  if (OUT_OF_SPACE.test(message)) {
+    return 'This device ran out of space for the files. Free up some space, then ask the sender to send them again.';
+  }
+  return `The files could not be saved: ${message}`;
+}
+
 export function isBrowserSecureContext(): boolean {
   if (typeof window === 'undefined') return false;
   return window.isSecureContext === true;

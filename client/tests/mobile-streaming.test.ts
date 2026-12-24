@@ -94,7 +94,7 @@ describe('device-profile & mobile OOM prevention', () => {
     assert.equal(desktop.ramPoolBudgetBytes, 256 * 1024 * 1024);
     assert.equal(desktop.smallFileRamLimitBytes, 8 * 1024 * 1024);
     assert.equal(desktop.writeBufferBytes, 4 * 1024 * 1024);
-    assert.equal(desktop.earlyArrivalMaxBytes, 64 * 1024 * 1024);
+    assert.equal(desktop.earlyArrivalMaxBytes, 128 * 1024 * 1024);
 
     const mobile = getDeviceProfile({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)', deviceMemory: 4 });
     assert.deepEqual(mobile, MOBILE_DEVICE_PROFILE);
@@ -108,7 +108,7 @@ describe('device-profile & mobile OOM prevention', () => {
     assert.equal(mobile.ramPoolBudgetBytes, 32 * 1024 * 1024);
     assert.equal(mobile.smallFileRamLimitBytes, 4 * 1024 * 1024);
     assert.equal(mobile.writeBufferBytes, 1 * 1024 * 1024);
-    assert.equal(mobile.earlyArrivalMaxBytes, 12 * 1024 * 1024);
+    assert.equal(mobile.earlyArrivalMaxBytes, 48 * 1024 * 1024);
     assert.equal(mobile.opfsPeriodicFlushBytes, 16 * 1024 * 1024);
 
     // Tier selection respects mobile RAM budget override (4 MB limit / 32 MB pool)

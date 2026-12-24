@@ -238,26 +238,29 @@ describe('E2E hosted throughput architecture', () => {
     assert.match(tunnelDiag.status, /Cloudflare Quick Tunnel/i);
   });
 
-  it('enforces deadlock-free Anywhere (WAN) WebRTC profiles, 64 KB Auto and cap, and the 6-lane relay while keeping LAN 8-lane TCP intact', async () => {
+  it('enforces deadlock-free Anywhere (WAN) 16-lane WebRTC profiles, 64 KB Auto and cap, and the 6-lane relay while keeping LAN 8-lane TCP intact', async () => {
     assert.equal(getEffectiveTransferProfile('lan', DESKTOP_DEVICE_PROFILE), DESKTOP_DEVICE_PROFILE);
     assert.equal(getEffectiveTransferProfile('lan', MOBILE_DEVICE_PROFILE), MOBILE_DEVICE_PROFILE);
 
     const desktopWan = getEffectiveTransferProfile('wan', DESKTOP_DEVICE_PROFILE);
     assert.equal(desktopWan, DESKTOP_WAN_DEVICE_PROFILE);
-    assert.equal(desktopWan.defaultLanes, 4);
-    assert.equal(desktopWan.maxLanes, 6);
+    assert.equal(desktopWan.defaultLanes, 16);
+    assert.equal(desktopWan.autoMaxLanes, 16);
+    assert.equal(desktopWan.maxLanes, 16);
     assert.equal(desktopWan.prefetchWindowBytes, 24 * 1024 * 1024);
     assert.equal(desktopWan.readSlabBytes, 4 * 1024 * 1024);
     assert.equal(desktopWan.maxInFlightEncryptsPerLane, 16);
-    assert.equal(desktopWan.earlyArrivalMaxBytes, 32 * 1024 * 1024);
+    assert.equal(desktopWan.earlyArrivalMaxBytes, 128 * 1024 * 1024);
     assert.equal(desktopWan.maxActiveMerkleBlocks, 8);
 
     const mobileWan = getEffectiveTransferProfile('wan', MOBILE_DEVICE_PROFILE);
     assert.equal(mobileWan, MOBILE_WAN_DEVICE_PROFILE);
-    assert.equal(mobileWan.defaultLanes, 4);
-    assert.equal(mobileWan.maxLanes, 6);
+    assert.equal(mobileWan.defaultLanes, 8);
+    assert.equal(mobileWan.autoMaxLanes, 8);
+    assert.equal(mobileWan.maxLanes, 16);
     assert.equal(mobileWan.prefetchWindowBytes, 12 * 1024 * 1024);
     assert.equal(mobileWan.readSlabBytes, 1 * 1024 * 1024);
+    assert.equal(mobileWan.earlyArrivalMaxBytes, 48 * 1024 * 1024);
     assert.equal(mobileWan.maxActiveMerkleBlocks, 4);
 
     assert.equal(CLOUD_PIPE_DEFAULT_LANES, 6);
@@ -267,7 +270,7 @@ describe('E2E hosted throughput architecture', () => {
 
     assert.equal(WEBRTC_WAN_AUTO_CHUNK_SIZE, 65_536);
     assert.equal(WEBRTC_WAN_MAX_CHUNK_SIZE, 65_536);
-    assert.equal(WEBRTC_WAN_MAX_LANES, 6);
+    assert.equal(WEBRTC_WAN_MAX_LANES, 16);
     assert.equal(WAN_MAX_THROUGHPUT_CHUNK_SIZE, 65_536);
     assert.equal(resolveAutoChunkSizeForMode('wan'), 65_536);
     assert.equal(resolveAutoChunkSizeForMode('lan'), 65_536);

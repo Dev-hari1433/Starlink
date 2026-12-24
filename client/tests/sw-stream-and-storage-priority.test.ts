@@ -10,6 +10,7 @@ import {
 import {
   SAFE_MEMORY_LIMIT_BYTES,
   buildStorageUnavailableMessage,
+  describeSaveFailure,
   detectStorageBackend,
 } from '../src/lib/storage/detect.js';
 import {
@@ -367,5 +368,28 @@ describe('multi-GB disk streaming across desktop Chromium, Firefox Private, and 
     assert.ok(swSrc.includes('Content-Disposition'));
     assert.ok(swSrc.includes('Content-Length'));
     assert.ok(swSrc.includes('ReadableStream'));
+  });
+});
+
+describe('describeSaveFailure', () => {
+  it('tells the receiver to free up space when the device or browser storage is full', () => {
+    for (const message of [
+      "Failed to execute 'write' on 'FileSystemSyncAccessHandle': No space available for this operation",
+      'QuotaExceededError: The operation would exceed the storage quota.',
+      'The disk is full.',
+      'Not enough disk space to save the file.',
+    ]) {
+      const text = describeSaveFailure(message);
+      assert.match(text, /ran out of space/, message);
+      assert.match(text, /send them again/, message);
+      assert.equal(text.includes(message), false, 'the raw browser error is not shown');
+    }
+  });
+
+  it('keeps the reason for any other save error', () => {
+    const message = 'OPFS short write at offset 4096: expected 65536 bytes, wrote 0.';
+    const text = describeSaveFailure(message);
+    assert.equal(text, `The files could not be saved: ${message}`);
+    assert.doesNotMatch(text, /ran out of space/);
   });
 });

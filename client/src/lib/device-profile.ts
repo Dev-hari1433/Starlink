@@ -71,7 +71,7 @@ export const DESKTOP_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   ramPoolBudgetBytes: 256 * 1024 * 1024,
   smallFileRamLimitBytes: 8 * 1024 * 1024,
   writeBufferBytes: 4 * 1024 * 1024,
-  earlyArrivalMaxBytes: 64 * 1024 * 1024,
+  earlyArrivalMaxBytes: 128 * 1024 * 1024,
   opfsPeriodicFlushBytes: 16 * 1024 * 1024,
   maxInFlightEncryptsPerLane: 16,
   maxActiveMerkleBlocks: 4,
@@ -92,7 +92,7 @@ export const MOBILE_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   ramPoolBudgetBytes: 32 * 1024 * 1024,
   smallFileRamLimitBytes: 4 * 1024 * 1024,
   writeBufferBytes: 1 * 1024 * 1024,
-  earlyArrivalMaxBytes: 12 * 1024 * 1024,
+  earlyArrivalMaxBytes: 48 * 1024 * 1024,
   opfsPeriodicFlushBytes: 16 * 1024 * 1024,
   maxInFlightEncryptsPerLane: 6,
   maxActiveMerkleBlocks: 2,
@@ -109,11 +109,11 @@ export const DESKTOP_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   readSlabBytes: 4 * 1024 * 1024,
   prefetchWindowBytes: 24 * 1024 * 1024,
   maxBatchBytes: 4 * 1024 * 1024,
-  defaultLanes: 4,
-  autoMaxLanes: 4,
-  maxLanes: 6,
+  defaultLanes: 16,
+  autoMaxLanes: 16,
+  maxLanes: 16,
   writeBufferBytes: 4 * 1024 * 1024,
-  earlyArrivalMaxBytes: 32 * 1024 * 1024,
+  earlyArrivalMaxBytes: 128 * 1024 * 1024,
   maxInFlightEncryptsPerLane: 16,
   maxActiveMerkleBlocks: 8,
 });
@@ -123,11 +123,11 @@ export const MOBILE_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   readSlabBytes: 1 * 1024 * 1024,
   prefetchWindowBytes: 12 * 1024 * 1024,
   maxBatchBytes: 2 * 1024 * 1024,
-  defaultLanes: 4,
-  autoMaxLanes: 4,
-  maxLanes: 6,
+  defaultLanes: 8,
+  autoMaxLanes: 8,
+  maxLanes: 16,
   writeBufferBytes: 2 * 1024 * 1024,
-  earlyArrivalMaxBytes: 16 * 1024 * 1024,
+  earlyArrivalMaxBytes: 48 * 1024 * 1024,
   maxInFlightEncryptsPerLane: 8,
   maxActiveMerkleBlocks: 4,
 });
@@ -361,5 +361,31 @@ export async function estimateStorageQuota(
       usageBytes: null,
       warning: null,
     };
+  }
+}
+
+/**
+ * Whether browser storage really takes a file this large. Private windows keep it in memory and
+ * refuse large files, yet report the same free space as a normal window.
+ */
+export async function canReserveBrowserStorage(bytes: number): Promise<boolean> {
+  try {
+    const dir = await navigator.storage.getDirectory();
+    const name = `space-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const handle = await dir.getFileHandle(name, { create: true });
+    try {
+      if (typeof handle.createWritable !== 'function') return true;
+      const writable = await handle.createWritable();
+      try {
+        await writable.truncate(Math.ceil(bytes));
+        return true;
+      } finally {
+        await writable.abort().catch(() => {});
+      }
+    } finally {
+      await dir.removeEntry(name).catch(() => {});
+    }
+  } catch (err) {
+    return (err as { name?: string } | null)?.name !== 'QuotaExceededError';
   }
 }

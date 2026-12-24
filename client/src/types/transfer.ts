@@ -53,6 +53,7 @@ export type SessionErrorKind =
   | 'room-invalid'
   | 'auth-failed'
   | 'connection-lost'
+  | 'save-failed'
   | 'generic';
 
 export interface BatchSummary {

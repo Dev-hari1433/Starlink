@@ -21,7 +21,7 @@ const METRIC_TILES: MetricTile[] = [
   {
     key: 'wan',
     label: 'Anywhere',
-    value: '6 lanes',
+    value: '16 lanes',
     color: '#d93025',
     path: 'M 0 128 C 60 124, 110 108, 175 100 S 260 88, 325 76 S 420 68, 500 62',
   },

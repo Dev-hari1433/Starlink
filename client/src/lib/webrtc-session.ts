@@ -51,6 +51,7 @@ import {
   CLOUD_PIPE_HIGH_WATER_BYTES,
   CLOUD_PIPE_LOW_WATER_BYTES,
   CLOUD_PIPE_SLAB_BYTES,
+  canReserveBrowserStorage,
   estimateStorageQuota,
   getDeviceProfile,
   getEffectiveTransferProfile,
@@ -86,10 +87,13 @@ import {
   DESKTOP_LANE_WINDOW,
   MOBILE_LANE_WINDOW,
   nextLaneWindow,
+  shareLaneWindow,
 } from './lane-window.js';
 import {
   SAFE_MEMORY_LIMIT_BYTES,
   buildStorageUnavailableMessage,
+  describeSaveFailure,
+  describeSaveFailureForSender,
   detectStorageBackend,
   hasFileSystemAccessApi,
   isBrowserSecureContext,
@@ -151,6 +155,7 @@ import {
   MAX_TURBO_LANES,
   WEBRTC_WAN_AUTO_CHUNK_SIZE,
   WEBRTC_WAN_MAX_CHUNK_SIZE,
+  WEBRTC_MAX_LANES,
   WEBRTC_WAN_MAX_LANES,
   clampWebRtcWanChunkSize,
   computeTotalChunks,
@@ -201,6 +206,8 @@ interface LanePeer {
   /** Current send-buffer allowance; grows while the lane drains cleanly. */
   windowBytes: number;
   windowDrainedMark: number;
+  windowSampledAtMs: number;
+  createdAtMs: number;
   waitingForDrain: boolean;
   cancelDrain: (() => void) | null;
   connectTimer: number | null;
@@ -302,8 +309,14 @@ const TAIL_WATCHDOG_MS = 2000;
 const STALL_WATCHDOG_POLL_MS = 500;
 const SAVE_ALL_SPACING_MS = 250;
 const AUX_LANE_CONNECT_TIMEOUT_MS = 15_000;
+/** The peer answers in one round trip or not at all. */
+const AUX_LANE_ANSWER_TIMEOUT_MS = 5000;
+const AUX_LANE_RETRY_INTERVAL_MS = 3000;
+const AUX_LANE_RETRY_MIN_BYTES = 8 * 1024 * 1024;
+const MAX_AUX_LANE_RETRIES = 6;
 const AUX_LANE_STAGGER_MS = 350;
-const WAN_AUX_LANE_STAGGER_MS = 200;
+const WAN_AUX_LANE_STAGGER_MS = 40;
+const WAN_AUX_LANE_PARALLEL = 4;
 const WAN_AUX_LANE_ANSWER_WAIT_MS = 1500;
 const AUX_LANE_PREWARM_WAIT_MS = 350;
 const AUX_LANE_DISCONNECT_GRACE_MS = 2000;
@@ -341,6 +354,16 @@ const DISPATCH_BUDGET_MS = 8;
 const CHUNK_HEADER_BYTES = 12;
 const BENCHMARK_POOL_SIZE = 4;
 const RECEIVER_IPC_BATCH_SIZE = 16;
+/** Largest share of the free browser storage one batch may use before it goes to Downloads. */
+const MAX_BROWSER_STORAGE_SHARE = 0.5;
+/** Small files always fit; larger ones are checked with a little room to spare. */
+const STORAGE_PROBE_MIN_BYTES = 64 * 1024 * 1024;
+const STORAGE_PROBE_MARGIN = 1.25;
+/** Received bytes still waiting for the disk at which the sender is held, and let go again. */
+const DESKTOP_INTAKE_LIMITS = { highBytes: 32 * 1024 * 1024, lowBytes: 12 * 1024 * 1024 };
+const MOBILE_INTAKE_LIMITS = { highBytes: 12 * 1024 * 1024, lowBytes: 4 * 1024 * 1024 };
+/** A receiver that wants the sender held says so at least once a second. */
+const RECEIVER_HOLD_EXPIRY_MS = 10_000;
 const SIGNALING_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
 function emptySecurity(): SecurityTelemetry {
@@ -603,12 +626,19 @@ export class WebRTCSession {
   private signalingReconnecting = false;
   private visibilityBound = false;
   private preReconnectPausedBy: 'local' | 'remote' | null = null;
+  /** Receiver: frame bytes handed to the worker, and how many of them it is done with. */
+  private intakePostedBytes = 0;
+  private intakeSettledBytes = 0;
+  private intakeHold = false;
+  /** Sender: when the receiver last asked it to wait; 0 while it may send. */
+  private receiverHoldAtMs = 0;
   private pauseSeq = 0;
   private peerPauseSeq = { batchId: '', seq: 0 };
   private activeBatchAbortReason: 'user-cancel' | 'peer-cancel' | 'error' | null = null;
   private senderWorkerTerminated = false;
   private receiverWorkerTerminated = false;
   private lastAuxRetryMs = 0;
+  private auxRetriesByLane = new Map<number, number>();
   private lastErrorReason: string | null = null;
   private ecdhKeyPair: CryptoKeyPair | null = null;
   private ecdhPublicKeySent = false;
@@ -968,7 +998,8 @@ export class WebRTCSession {
   }
 
   private laneWindowLimits() {
-    return this.deviceProfile.isMobile ? MOBILE_LANE_WINDOW : DESKTOP_LANE_WINDOW;
+    const limits = this.deviceProfile.isMobile ? MOBILE_LANE_WINDOW : DESKTOP_LANE_WINDOW;
+    return shareLaneWindow(limits, this.getActiveTargetLanes());
   }
 
   /**
@@ -1557,6 +1588,53 @@ export class WebRTCSession {
     }, SIGNALING_RECONNECT_DELAYS_MS[step]!);
   }
 
+  /**
+   * A browser cannot stop reading a data channel, so whatever the disk cannot keep up with
+   * piles up in this tab's memory until the tab crashes. Ask the sender to wait instead.
+   */
+  private updateIntakeHold(): void {
+    const limits = this.deviceProfile.isMobile ? MOBILE_INTAKE_LIMITS : DESKTOP_INTAKE_LIMITS;
+    const waitingBytes = this.intakePostedBytes - this.intakeSettledBytes;
+    const hold = this.intakeHold ? waitingBytes > limits.lowBytes : waitingBytes >= limits.highBytes;
+    if (hold === this.intakeHold) return;
+    this.intakeHold = hold;
+    if (this.batch && !this.state.paused) this.sendReceiverStats(this.batch);
+  }
+
+  private sendReceiverStats(activeBatch: ActiveBatchContext): void {
+    const speed = this.state.paused
+      ? { bytesPerSec: 0, mbps: 0 }
+      : this.batchSpeedTracker.getSnapshot(performance.now());
+    const ackedFiles: Array<{ fileIndex: number; nextChunk: number }> = [];
+    if (!this.isLanTcpActive()) {
+      for (const [fileIndex, nextChunk] of activeBatch.lastContiguousByFile) {
+        if (nextChunk > 0 && !activeBatch.finalizedFiles.has(fileIndex)) {
+          ackedFiles.push({ fileIndex, nextChunk });
+          if (ackedFiles.length >= 64) break;
+        }
+      }
+    }
+    this.trySendControl({
+      type: 'rx-stats',
+      batchId: activeBatch.batchId,
+      bytesPerSec: speed.bytesPerSec,
+      mbps: speed.mbps,
+      ...(ackedFiles.length > 0 ? { ackedFiles } : {}),
+      hold: this.intakeHold,
+    });
+  }
+
+  /** The receiver repeats its hold with every report, so a lost release cannot stop a transfer. */
+  private setReceiverHold(hold: boolean): void {
+    const wasHeld = this.receiverHoldAtMs > 0;
+    this.receiverHoldAtMs = hold ? performance.now() : 0;
+    if (wasHeld && !hold) {
+      this.lastPayloadActivityMs = performance.now();
+      this.dispatchQueuedFrames();
+      this.maybePullFromWorker();
+    }
+  }
+
   private enqueueReceiverFrame(frame: ArrayBuffer): void {
     if (!this.benchmark) {
       if (!this.batch) return;
@@ -1564,6 +1642,8 @@ export class WebRTCSession {
         return;
       }
     }
+    this.intakePostedBytes += frame.byteLength;
+    this.updateIntakeHold();
     this.pendingReceiverFrames.push(frame);
     if (this.pendingReceiverFrames.length >= RECEIVER_IPC_BATCH_SIZE) {
       this.flushReceiverFrames();
@@ -1986,7 +2066,8 @@ export class WebRTCSession {
         type: 'manifest',
         batchId,
         files: manifest,
-        ...(turboLanes > 1 ? { turboLanes } : {}),
+        ...(turboLanes > 1 ? { turboLanes: Math.min(turboLanes, MAX_TURBO_LANES) } : {}),
+        ...(!lanTcp && turboLanes > MAX_TURBO_LANES ? { webrtcLanes: turboLanes } : {}),
         verifyIntegrity,
         preferredChunkSize,
         orderedChannels,
@@ -2605,9 +2686,26 @@ export class WebRTCSession {
       return;
     }
     this.swStreamFallbackActive = false;
+    // Browser storage can be far smaller than the disk, and in a private window it is memory.
+    const quota =
+      picked.status !== 'picked' && isBrowserSecureContext()
+        ? await estimateStorageQuota(offer.totalSize)
+        : null;
+    const canReserve = (bytes: number): Promise<boolean> =>
+      quota === null || bytes < STORAGE_PROBE_MIN_BYTES
+        ? Promise.resolve(true)
+        : canReserveBrowserStorage(bytes);
+    const refusedByBrowserStorage = !(await canReserve(offer.totalSize * STORAGE_PROBE_MARGIN));
+    // The sender may cancel while this waits.
+    if (this.state.pendingOffer?.batchId !== offer.batchId) return;
+    const tooBigForBrowserStorage =
+      refusedByBrowserStorage ||
+      (quota !== null &&
+        quota.availableBytes !== null &&
+        offer.totalSize > quota.availableBytes * MAX_BROWSER_STORAGE_SHARE);
     if (picked.status === 'picked') {
       fsaHandles = picked.handles;
-    } else if (offer.totalSize > SAFE_MEMORY_LIMIT_BYTES) {
+    } else if (offer.totalSize > SAFE_MEMORY_LIMIT_BYTES || tooBigForBrowserStorage) {
       const secure = isBrowserSecureContext();
       const host = typeof window !== 'undefined' ? window.location?.host : undefined;
       if (!secure) {
@@ -2637,26 +2735,34 @@ export class WebRTCSession {
 
       // Tier 2: Check OPFS inside the secure context.
       const tempCheck = await getFluxDropTempDirWithReason(undefined, true);
-      if (!tempCheck.dir) {
-        const diagnostic = buildStorageUnavailableMessage({
-          isSecureContext: true,
-          host,
-          opfsReason: tempCheck.reason,
-        });
+      if (!tempCheck.dir || tooBigForBrowserStorage) {
+        const diagnostic =
+          (tempCheck.dir &&
+            (quota?.warning ?? 'This browser window cannot store files this large. Try a normal window.')) ||
+          buildStorageUnavailableMessage({
+            isSecureContext: true,
+            host,
+            opfsReason: tempCheck.reason,
+          });
         // Tier 3: Try Service Worker Direct-to-Downloads stream (Firefox Private / Incognito).
         const swReady = await isSwStreamReady();
+        if (this.state.pendingOffer?.batchId !== offer.batchId) return;
         if (swReady) {
           this.swStreamFallbackActive = true;
           this.patch({
             storageBackend: 'sw-stream',
             error: null,
-            storageStatusNote: 'Streaming directly to Downloads (private window mode).',
+            storageStatusNote: 'Saving straight to your Downloads folder.',
             telemetry: {
               ...this.state.telemetry,
               storageFallbackReason: diagnostic,
             },
           });
-        } else {
+        } else if (
+          tempCheck.dir
+            ? quota?.sufficient === false || !(await canReserve(offer.totalSize))
+            : offer.totalSize > SAFE_MEMORY_LIMIT_BYTES
+        ) {
           const message = `${diagnostic} Stream-to-Downloads fallback is also unavailable in this window.`;
           console.error('[Starlink][Storage] Refused >500 MB accept (OPFS & SW unavailable):', {
             totalSize: offer.totalSize,
@@ -2715,8 +2821,8 @@ export class WebRTCSession {
       totalChunks: computeTotalChunks(f.size, negotiatedChunkSize),
     }));
 
-    this.revokeDownloadUrlsAndDeleteOpfs();
     this.ensureReceiverWorker();
+    this.revokeDownloadUrlsAndDeleteOpfs();
     this.postReceiver({
       type: 'set-lan-batch-tag',
       batchTag: offer.lanBatchTag ?? null,
@@ -3082,7 +3188,9 @@ export class WebRTCSession {
     });
 
     if (!this.isLanTcpActive()) {
-      void deleteOpfsSessionFiles(opfsSessionId).catch(() => {});
+      // Files that already arrived are still offered for saving.
+      const keep = new Set(retainedTransfers.flatMap((t) => (t.opfsTempName ? [t.opfsTempName] : [])));
+      void deleteOpfsSessionFiles(opfsSessionId, undefined, keep).catch(() => {});
     }
   }
 
@@ -3430,6 +3538,9 @@ export class WebRTCSession {
       };
       this.receiverWorker = worker;
       this.receiverWorkerTerminated = false;
+      this.intakePostedBytes = 0;
+      this.intakeSettledBytes = 0;
+      this.intakeHold = false;
       const profile = this.getEffectiveProfile();
       this.postReceiver({
         type: 'configure',
@@ -4039,24 +4150,46 @@ export class WebRTCSession {
         return;
       }
 
+      case 'intake': {
+        this.intakeSettledBytes = event.settledBytes;
+        // A disk that is still catching up is progress, not a stall.
+        if (this.intakeHold) this.lastPayloadActivityMs = performance.now();
+        this.updateIntakeHold();
+        return;
+      }
+
       case 'error': {
         console.error('[Starlink][Receiver] Worker reported error:', event);
-        this.stopStallWatchdog();
-        this.patch({ error: event.message, batchActive: false });
-        if (activeBatch) {
-          try {
-            this.sendControl({
-              type: 'cancel',
-              batchId: activeBatch.batchId,
-              reason: event.message,
-            });
-          } catch {
-            // Ignore.
-          }
-          this.batch = null;
+        const message = describeSaveFailure(event.message);
+        if (!activeBatch) {
+          this.patch({ error: message, errorKind: 'save-failed' });
+          return;
         }
+        this.stopReceivingAfterSaveFailure(activeBatch, message, describeSaveFailureForSender(event.message));
+        return;
       }
     }
+  }
+
+  /** Leaves the transfer completely, so neither side sits on a progress bar that never moves. */
+  private stopReceivingAfterSaveFailure(
+    activeBatch: ActiveBatchContext,
+    message: string,
+    senderReason: string,
+  ): void {
+    this.trySendControl({ type: 'cancel', batchId: activeBatch.batchId, reason: senderReason });
+    if (!this.isPrimaryTransportOpen()) {
+      this.sendTransportSignal({ action: 'cancel', batchId: activeBatch.batchId });
+    }
+    const flushed = activeBatch.ledger.flush(
+      this.state.transfers,
+      performance.now(),
+      UI_UPDATE_INTERVAL_MS,
+      true,
+    );
+    this.patch({ transfers: flushed.items });
+    this.instantCancelBatchInSession('The transfer stopped.', 'cancelled');
+    this.patch({ error: message, errorKind: 'save-failed', notice: null });
   }
 
   private tryFinalizeReceiverFile(activeBatch: ActiveBatchContext, fileIndex: number): void {
@@ -4444,6 +4577,8 @@ export class WebRTCSession {
   }
 
   private resetDispatchPipeline(): void {
+    this.auxRetriesByLane.clear();
+    this.receiverHoldAtMs = 0;
     this.pendingDispatchQueue = [];
     this.pendingDispatchHead = 0;
     this.pendingDispatchBytes = 0;
@@ -4535,6 +4670,10 @@ export class WebRTCSession {
         lane.drainedBytes = laneDrained;
       }
       lane.speedTracker.record(lane.drainedBytes, nowMs);
+      if (this.laneScheduler.noteDrained(lane.laneId, lane.drainedBytes, nowMs)) {
+        // Emptying a full send buffer over a slow link is progress, not a stall.
+        this.lastPayloadActivityMs = nowMs;
+      }
     }
 
     const activeBatch = this.batch;
@@ -4605,6 +4744,7 @@ export class WebRTCSession {
 
     // Pipes stream inside sender.worker.ts; during a switch, frames wait in case it fails.
     if (this.isLanTcpActive() || this.cloudPipeSwitching) return;
+    if (this.receiverHoldAtMs > 0) return;
 
     const openLanes = this.getOpenDataLanes();
     if (openLanes.length === 0) {
@@ -4734,6 +4874,7 @@ export class WebRTCSession {
           fileIndex: head.fileIndex,
           chunkIndex: head.chunkIndex,
           payloadLength: head.payloadLength,
+          laneEndBytes: lane.enqueuedBytes + head.payloadLength,
         },
         dispatchNowMs,
       );
@@ -6075,6 +6216,8 @@ export class WebRTCSession {
     if (existing) {
       this.closeLane(laneId);
     }
+    // The new channel counts from zero, and what the old one still held is lost.
+    this.laneScheduler.dropLane(laneId);
 
     const pc = new RTCPeerConnection(
       buildRtcConfiguration(
@@ -6096,6 +6239,8 @@ export class WebRTCSession {
       signalChain: Promise.resolve(),
       windowBytes: this.laneWindowLimits().startBytes,
       windowDrainedMark: 0,
+      windowSampledAtMs: performance.now(),
+      createdAtMs: performance.now(),
       waitingForDrain: false,
       cancelDrain: null,
       connectTimer: null,
@@ -6292,6 +6437,7 @@ export class WebRTCSession {
     }
 
     const openPromises: Promise<void>[] = [];
+    const unanswered: Promise<void>[] = [];
 
     // Stagger handshakes (Lane 1 -> Lane 2 -> ...) to avoid simultaneous offer/ICE storms on Wi-Fi routers.
     for (let laneId = 1; laneId < turboLanes; laneId++) {
@@ -6354,27 +6500,26 @@ export class WebRTCSession {
         this.handleAuxiliaryLaneLost(laneId, reason);
       }
 
-      // In Anywhere (WAN) mode, stagger auxiliary lanes 1 -> 2 -> 3 cleanly (awaiting each
-      // lane's SDP answer up to 1.5s with a 250 ms floor) so NAT tables and STUN limits never flood.
+      // In Anywhere mode a few handshakes run at once: enough that many lanes open quickly,
+      // few enough that NAT tables and STUN limits never flood.
       if (laneId + 1 < turboLanes && epoch === this.sessionEpoch) {
         if (this.state.mode === 'wan') {
-          const answerPromise = lane.receivedRemoteSdp
-            ? Promise.resolve()
-            : new Promise<void>((resolve) => {
-                lane.answerWaiters.push(resolve);
-              });
-          const minDelay = new Promise<void>((resolve) => {
+          if (!lane.receivedRemoteSdp) {
+            unanswered.push(
+              Promise.race([
+                new Promise<void>((resolve) => {
+                  lane.answerWaiters.push(resolve);
+                }),
+                new Promise<void>((resolve) => {
+                  window.setTimeout(resolve, WAN_AUX_LANE_ANSWER_WAIT_MS);
+                }),
+              ]),
+            );
+          }
+          await new Promise<void>((resolve) => {
             window.setTimeout(resolve, WAN_AUX_LANE_STAGGER_MS);
           });
-          await Promise.all([
-            minDelay,
-            Promise.race([
-              answerPromise,
-              new Promise<void>((resolve) => {
-                window.setTimeout(resolve, WAN_AUX_LANE_ANSWER_WAIT_MS);
-              }),
-            ]),
-          ]);
+          if (unanswered.length >= WAN_AUX_LANE_PARALLEL) await unanswered.shift();
         } else {
           await Promise.race([
             laneOpenPromise,
@@ -6487,7 +6632,7 @@ export class WebRTCSession {
   }
 
   private enqueueLaneSignal(laneId: number, signal: SignalPayload, epoch: number): void {
-    if (laneId < 0 || laneId >= MAX_TURBO_LANES) return;
+    if (laneId < 0 || laneId >= WEBRTC_MAX_LANES) return;
 
     let lane = this.lanes.get(laneId);
     if (lane && signal.kind === 'sdp' && isOfferFromNewPeer(lane.pc, signal.description)) {
@@ -6642,6 +6787,7 @@ export class WebRTCSession {
 
     this.lastPayloadActivityMs = performance.now();
     this.lastPeerMessageMs = performance.now();
+    this.receiverHoldAtMs = 0;
     this.batchSpeedTracker.reset();
     this.patch({
       transferState: pausedBy ? 'paused' : 'transferring',
@@ -7396,7 +7542,8 @@ export class WebRTCSession {
     if (expanded.length === 0) return;
 
     const now = performance.now();
-    const graceMs = Math.max(3000, Math.round((this.state.telemetry.rttMs ?? 80) * 6));
+    const graceMs = Math.max(4000, Math.round((this.state.telemetry.rttMs ?? 80) * 10));
+    this.refreshSenderDrainedBytes(now);
     const highestEnqueuedChunks =
       meta.chunkSize > 0
         ? Math.ceil((activeBatch.enqueuedByFile[fileIndex] ?? 0) / meta.chunkSize)
@@ -7409,8 +7556,8 @@ export class WebRTCSession {
       if (ref.chunkIndex >= highestEnqueuedChunks) continue;
       const key = `${ref.fileIndex}:${ref.chunkIndex}`;
       if (this.pendingRequeueKeys.has(key) || this.pendingDispatchKeys.has(key)) continue;
-      // Skip chunks actively in flight on an open lane within the RTT grace window.
-      if (this.laneScheduler.hasRecentlyDispatched(ref.fileIndex, ref.chunkIndex, now, graceMs)) {
+      // The receiver also lists chunks that are simply still on their way.
+      if (this.laneScheduler.isAwaitingDelivery(ref.fileIndex, ref.chunkIndex, now, graceMs)) {
         continue;
       }
       this.pendingRequeueKeys.add(key);
@@ -7490,6 +7637,7 @@ export class WebRTCSession {
 
     if (msg.type === 'rx-stats' && this.state.role === 'sender' && this.batch) {
       if (msg.batchId !== this.batch.batchId) return;
+      this.setReceiverHold(msg.hold === true);
       if (!this.isLanTcpActive() && msg.ackedFiles && msg.ackedFiles.length > 0) {
         for (let i = 0; i < msg.ackedFiles.length; i += 1) {
           const ack = msg.ackedFiles[i]!;
@@ -7800,7 +7948,7 @@ export class WebRTCSession {
           batchId: msg.batchId,
           files: msg.files,
           totalSize,
-          turboLanes: msg.turboLanes ?? 1,
+          turboLanes: msg.webrtcLanes ?? msg.turboLanes ?? 1,
           verifyIntegrity: msg.verifyIntegrity ?? true,
           ...(msg.preferredChunkSize !== undefined
             ? { preferredChunkSize: msg.preferredChunkSize }
@@ -7916,6 +8064,7 @@ export class WebRTCSession {
             verifyIntegrity: activeBatch.verifyIntegrity,
             fsaHandle: activeBatch.fsaHandles?.[entry.fileIndex],
             swStreamAvailable: this.swStreamFallbackActive || isSwStreamApiSupported(),
+            preferSwStream: this.swStreamFallbackActive,
             ...(activeBatch.lanBatchTag !== undefined
               ? { lanBatchTag: activeBatch.lanBatchTag }
               : {}),
@@ -7982,6 +8131,7 @@ export class WebRTCSession {
           verifyIntegrity: activeBatch.verifyIntegrity,
           fsaHandle: activeBatch.fsaHandles?.[msg.fileIndex],
           swStreamAvailable: this.swStreamFallbackActive || isSwStreamApiSupported(),
+          preferSwStream: this.swStreamFallbackActive,
           ...(activeBatch.lanBatchTag !== undefined
             ? { lanBatchTag: activeBatch.lanBatchTag }
             : {}),
@@ -8243,6 +8393,14 @@ export class WebRTCSession {
   private checkForStall(): void {
     const activeBatch = this.batch;
     if (!activeBatch) return;
+    if (this.receiverHoldAtMs > 0) {
+      if (performance.now() - this.receiverHoldAtMs > RECEIVER_HOLD_EXPIRY_MS) {
+        this.setReceiverHold(false);
+      } else {
+        this.lastPayloadActivityMs = performance.now();
+        return;
+      }
+    }
     const awaitingAck = this.state.role === 'sender' && this.state.transferState === 'verifying';
     if (this.state.transferState !== 'transferring' && !awaitingAck) return;
     if (this.state.phase !== 'connected' || this.state.paused) return;
@@ -8437,16 +8595,7 @@ export class WebRTCSession {
       const peakSnap = this.peakSpeedTracker.record(speedSnap.bytesPerSec);
 
       if (this.state.role === 'receiver' && activeBatch && !this.state.paused) {
-        try {
-          this.sendControl({
-            type: 'rx-stats',
-            batchId: activeBatch.batchId,
-            bytesPerSec: speedSnap.bytesPerSec,
-            mbps: speedSnap.mbps,
-          });
-        } catch {
-          // Ignore.
-        }
+        this.sendReceiverStats(activeBatch);
       }
 
       const targetLanes = this.getActiveTargetLanes();
@@ -8708,12 +8857,13 @@ export class WebRTCSession {
           lane.windowBytes,
           {
             drainedDeltaBytes: lane.drainedBytes - lane.windowDrainedMark,
+            elapsedMs: now - lane.windowSampledAtMs,
             bufferedBytes: lane.dataChannel?.bufferedAmount ?? 0,
-            rttMs: lane.rttMs ?? rttMs,
           },
           this.laneWindowLimits(),
         );
         lane.windowDrainedMark = lane.drainedBytes;
+        lane.windowSampledAtMs = now;
       }
     }
 
@@ -8741,24 +8891,7 @@ export class WebRTCSession {
     }
 
     if (this.state.role === 'receiver' && activeBatch && !this.state.paused) {
-      try {
-        const ackedFiles: Array<{ fileIndex: number; nextChunk: number }> = [];
-        for (const [fileIndex, nextChunk] of activeBatch.lastContiguousByFile) {
-          if (nextChunk > 0 && !activeBatch.finalizedFiles.has(fileIndex)) {
-            ackedFiles.push({ fileIndex, nextChunk });
-            if (ackedFiles.length >= 64) break;
-          }
-        }
-        this.sendControl({
-          type: 'rx-stats',
-          batchId: activeBatch.batchId,
-          bytesPerSec: speedSnap.bytesPerSec,
-          mbps: speedSnap.mbps,
-          ...(ackedFiles.length > 0 ? { ackedFiles } : {}),
-        });
-      } catch {
-        // Ignore.
-      }
+      this.sendReceiverStats(activeBatch);
     }
 
     let nextTransfers = this.state.transfers;
@@ -8788,7 +8921,11 @@ export class WebRTCSession {
         ? Math.round((totalPacketsLost / (totalPacketsSentOrRecv + totalPacketsLost)) * 1000) / 10
         : null;
 
-    if (
+    if (this.receiverHoldAtMs > 0) {
+      // Lanes that wait on purpose look dead.
+      this.slowLaneRecycler.reset();
+      this.sctpDeadlockBreaker.reset();
+    } else if (
       this.state.role === 'sender' &&
       activeBatch &&
       this.state.transferState === 'transferring' &&
@@ -8808,6 +8945,8 @@ export class WebRTCSession {
         this.handleAuxiliaryLaneLost(laneId, 'Recycling slow lane');
         void this.reopenSingleAuxiliaryLane(laneId, epoch);
       }
+
+      this.restoreLostLanes(activeBatch, now, epoch);
 
       const deadlock = this.sctpDeadlockBreaker.evaluate(now, laneSamples);
       for (const laneId of deadlock.deadlockedAuxLanes) {
@@ -8971,6 +9110,32 @@ export class WebRTCSession {
       },
       transfers: nextTransfers,
     });
+  }
+
+  /** Every lane adds speed, so one that failed to open or dropped is offered again. */
+  private restoreLostLanes(activeBatch: ActiveBatchContext, now: number, epoch: number): void {
+    for (const lane of [...this.lanes.values()]) {
+      if (
+        lane.laneId > 0 &&
+        !lane.receivedRemoteSdp &&
+        now - lane.createdAtMs > AUX_LANE_ANSWER_TIMEOUT_MS
+      ) {
+        this.handleAuxiliaryLaneLost(lane.laneId, 'No answer from peer');
+      }
+    }
+    if (!this.signaling?.isOpen || now - this.lastAuxRetryMs < AUX_LANE_RETRY_INTERVAL_MS) return;
+    let reopened = 0;
+    if (activeBatch.totalBytes - activeBatch.drainedBytes < AUX_LANE_RETRY_MIN_BYTES) return;
+    for (let laneId = 1; laneId < activeBatch.turboLanes; laneId += 1) {
+      if (this.lanes.has(laneId) || !this.laneErrors.has(laneId)) continue;
+      const attempts = this.auxRetriesByLane.get(laneId) ?? 0;
+      if (attempts >= MAX_AUX_LANE_RETRIES) continue;
+      this.auxRetriesByLane.set(laneId, attempts + 1);
+      this.lastAuxRetryMs = now;
+      void this.reopenSingleAuxiliaryLane(laneId, epoch);
+      reopened += 1;
+      if (reopened >= WAN_AUX_LANE_PARALLEL) break;
+    }
   }
 
   private async reopenSingleAuxiliaryLane(laneId: number, epoch: number): Promise<void> {
@@ -9347,10 +9512,11 @@ export class WebRTCSession {
         console.error('[Starlink][SW] Failed to open streaming download:', err);
         this.abortAllSwStreams(message);
         if (this.batch?.batchId === activeBatch.batchId) {
-          this.postReceiver({ type: 'abort-all' });
-          this.batch = null;
-          this.stopStallWatchdog();
-          this.patch({ error: message, batchActive: false });
+          this.stopReceivingAfterSaveFailure(
+            activeBatch,
+            describeSaveFailure(message),
+            describeSaveFailureForSender(message),
+          );
         }
         return null;
       },

@@ -6,7 +6,7 @@
 
 export const ROOM_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const ROOM_ID_LENGTH = 6;
-export const MAX_SIGNAL_LANE = 7;
+export const MAX_SIGNAL_LANE = 15;
 
 const ROOM_ID_PATTERN = new RegExp(`^[${ROOM_ID_ALPHABET}]{${ROOM_ID_LENGTH}}$`);
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;

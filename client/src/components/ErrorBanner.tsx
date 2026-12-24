@@ -47,7 +47,9 @@ export function ErrorBanner({
                 ? 'Local Wi-Fi discovery was blocked'
                 : isRoomInvalid
                   ? 'Could not join this session'
-                  : 'Connection issue'}
+                  : errorKind === 'save-failed'
+                    ? 'Transfer stopped'
+                    : 'Connection issue'}
             </h3>
             <p className="mt-1 text-sm leading-relaxed text-ink-secondary">
               {message}

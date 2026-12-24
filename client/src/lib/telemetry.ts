@@ -279,7 +279,6 @@ export const SLOW_LANE_EVAL_INTERVAL_MS = 3000;
 export const SLOW_LANE_HOLD_MS = 10_000;
 export const SLOW_LANE_MEDIAN_RATIO = 0.2;
 export const SLOW_LANE_ABS_FLOOR_BPS = 250 * 1024;
-export const SLOW_LANE_BUFFERED_FLOOR_BYTES = 512 * 1024;
 export const SLOW_LANE_COOLDOWN_MS = 20_000;
 
 export interface LaneHealthSample {
@@ -291,8 +290,8 @@ export interface LaneHealthSample {
 
 /**
  * Detects auxiliary WebRTC lanes suffering SCTP congestion collapse
- * (< 20% of healthy median speed OR < 250 KB/s with > 512 KB buffered
- * for 6 consecutive seconds) so the session can requeue and recycle them.
+ * (< 20% of a healthy median speed for 10 consecutive seconds) so the
+ * session can requeue and recycle them.
  */
 export class SlowLaneRecycler {
   private readonly degradedSinceMs = new Map<number, number>();
@@ -339,11 +338,10 @@ export class SlowLaneRecycler {
 
       const collapsedVsMedian =
         median >= SLOW_LANE_ABS_FLOOR_BPS && lane.speedBytesPerSec < median * SLOW_LANE_MEDIAN_RATIO;
-      const stalledWithBuffer =
-        lane.bufferedAmount > SLOW_LANE_BUFFERED_FLOOR_BYTES &&
-        lane.speedBytesPerSec < SLOW_LANE_ABS_FLOOR_BPS;
 
-      if (collapsedVsMedian || stalledWithBuffer) {
+      // Only ever compared with the other lanes: when every lane is slow, the link is slow, and
+      // reopening lanes just throws away what they were sending.
+      if (collapsedVsMedian) {
         const since = this.degradedSinceMs.get(lane.laneId) ?? nowMs;
         this.degradedSinceMs.set(lane.laneId, since);
         if (nowMs - since >= SLOW_LANE_HOLD_MS) {
@@ -360,10 +358,11 @@ export class SlowLaneRecycler {
   }
 }
 
-export const SCTP_DEADLOCK_BUFFERED_MIN_BYTES = 512 * 1024;
+export const SCTP_DEADLOCK_BUFFERED_MIN_BYTES = 128 * 1024;
 export const SCTP_DEADLOCK_HOLD_MS = 4000;
 export const SCTP_DEADLOCK_COOLDOWN_MS = 15_000;
-export const SCTP_ALL_STALL_MIN_BPS = 1024 * 1024;
+/** Below this nothing is really moving. A slow link still moves more. */
+export const SCTP_ALL_STALL_MIN_BPS = 8 * 1024;
 
 export interface SctpLaneHealthSample {
   laneId: number;
@@ -380,9 +379,9 @@ export interface SctpDeadlockEvaluation {
 }
 
 /**
- * Monitors every open WebRTC lane for dcSCTP deadlocks (bufferedAmount >= 512 KB
+ * Monitors every open WebRTC lane for dcSCTP deadlocks (bufferedAmount >= 128 KB
  * with zero bytes drained for >= 4 consecutive seconds) and detects batch-wide
- * stalls (< 1 MB/s including 0 B/s while buffered) so the session can recycle
+ * stalls (practically nothing moving while buffered) so the session can recycle
  * deadlocked lanes or trigger Auto Speed Boost cleanly.
  */
 export class SctpDeadlockBreaker {

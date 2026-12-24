@@ -121,6 +121,8 @@ export type ControlMessage =
       batchId: string;
       files: FileManifestItem[];
       turboLanes?: number;
+      /** WebRTC connections to open. Separate so peers that know only `turboLanes` still accept. */
+      webrtcLanes?: number;
       verifyIntegrity?: boolean;
       sctpMaxMessageSize?: number;
       preferredChunkSize?: number;
@@ -249,6 +251,8 @@ export type ControlMessage =
       bytesPerSec: number;
       mbps: number;
       ackedFiles?: Array<{ fileIndex: number; nextChunk: number }>;
+      /** The receiver's disk is behind; stop sending file data until this is false again. */
+      hold?: boolean;
     }
   | { type: 'benchmark-start'; batchId: string; totalBytes: number; chunkSize: number }
   | { type: 'benchmark-ready'; batchId: string }

@@ -5,6 +5,7 @@ import type { Duplex } from 'node:stream';
 import type { Socket as NetSocket } from 'node:net';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import {
+  MAX_PIPE_LANE,
   MAX_SIGNAL_LANE,
   parseClientMessage,
   type ClientMessage,
@@ -1154,7 +1155,7 @@ export function createSignalingServer(
         !isValidRoomId(roomId) ||
         !Number.isInteger(laneId) ||
         laneId < 0 ||
-        laneId > MAX_SIGNAL_LANE
+        laneId > MAX_PIPE_LANE
       ) {
         rejectUpgrade(socket, 400, 'Invalid room or lane');
         return;

@@ -131,27 +131,27 @@ describe('Cloudflare Worker signaling port', () => {
     assert.equal(id.length, 6);
     assert.equal(isValidRoomId(id), true);
     assert.equal(normalizeRoomId(' ab2-3cd '), 'AB23CD');
-    assert.equal(MAX_SIGNAL_LANE, 7);
+    assert.equal(MAX_SIGNAL_LANE, 15);
 
-    const okLane7 = parseClientMessage(
+    const okLane15 = parseClientMessage(
       JSON.stringify({
         type: 'signal',
         roomId: 'AB23CD',
-        lane: 7,
+        lane: 15,
         signal: { kind: 'sdp', description: { type: 'offer', sdp: 'v=0\r\n' } },
       }),
     );
-    assert.equal(okLane7.ok, true);
+    assert.equal(okLane15.ok, true);
 
-    const badLane8 = parseClientMessage(
+    const badLane16 = parseClientMessage(
       JSON.stringify({
         type: 'signal',
         roomId: 'AB23CD',
-        lane: 8,
+        lane: 16,
         signal: { kind: 'sdp', description: { type: 'offer', sdp: 'v=0\r\n' } },
       }),
     );
-    assert.equal(badLane8.ok, false);
+    assert.equal(badLane16.ok, false);
 
     // Rejects unexpected metadata (e.g., filenames/keys) inside signaling messages.
     const leaked = parseClientMessage(
@@ -212,7 +212,7 @@ describe('Cloudflare Worker signaling port', () => {
     assert.equal(resolveSignalingHttpBase(undefined), '');
   });
 
-  it('relays ECDH, SAS, auth-challenge, auth-response, and ordered offer/answer/ice across lanes 0..7', async () => {
+  it('relays ECDH, SAS, auth-challenge, auth-response, and ordered offer/answer/ice across lanes 0..15', async () => {
     const { hub, sender, receiver } = createJoinedHub();
 
     await hub.webSocketMessage(sender as never, JSON.stringify({ type: 'create-room' }));
@@ -538,7 +538,7 @@ describe('Cloudflare Worker signaling port', () => {
     assert.equal(healthRes.headers.get('Access-Control-Allow-Origin'), 'https://app.example');
     assert.equal(healthRes.headers.get('Vary'), 'Origin');
     const healthJson = (await healthRes.json()) as { maxLanes: number; cloudPipe: boolean; lanStream: boolean };
-    assert.equal(healthJson.maxLanes, 8);
+    assert.equal(healthJson.maxLanes, 16);
     assert.equal(healthJson.cloudPipe, false);
     assert.equal(healthJson.lanStream, false);
 

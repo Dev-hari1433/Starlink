@@ -43,7 +43,9 @@ export type TransportSignal =
 
 export type SignalPayload = SdpSignal | IceSignal | TransportSignal;
 
-export const MAX_SIGNAL_LANE = 7;
+export const MAX_SIGNAL_LANE = 15;
+/** Highest lane of the LAN pipe, which uses fewer sockets than WebRTC uses connections. */
+export const MAX_PIPE_LANE = 7;
 
 export type ClientMessage =
   | { type: 'create-room' }

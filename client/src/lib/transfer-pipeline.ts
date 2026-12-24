@@ -63,6 +63,20 @@ export interface ScheduledChunkRef {
   chunkIndex: number;
   payloadLength: number;
   dispatchedAtMs?: number;
+  /** The lane's total sent bytes once this chunk has left its send buffer. */
+  laneEndBytes?: number;
+}
+
+/** How often a lane's progress is sampled, and how long the samples stay useful. */
+const DRAIN_MARK_INTERVAL_MS = 200;
+const DRAIN_MARK_KEEP_MS = 30_000;
+/** A lane holding data that makes no progress for this long no longer counts as delivering. */
+export const LANE_JAMMED_MS = 8000;
+
+interface LaneDrain {
+  bytes: number;
+  progressAtMs: number;
+  marks: Array<{ atMs: number; bytes: number }>;
 }
 
 export function shouldOpenParallelLanes(
@@ -91,6 +105,60 @@ export class LaneScheduler {
   private retransmitQueue: ScheduledChunkRef[] = [];
   private retransmitHead = 0;
   private rrCursor = 0;
+  private readonly drainByLane = new Map<number, LaneDrain>();
+
+  /** Records how many bytes have left a lane's send buffer. Returns true if that grew. */
+  noteDrained(laneId: number, drainedBytes: number, nowMs: number): boolean {
+    let drain = this.drainByLane.get(laneId);
+    if (!drain) {
+      drain = { bytes: 0, progressAtMs: nowMs, marks: [] };
+      this.drainByLane.set(laneId, drain);
+    }
+    const progressed = drainedBytes > drain.bytes;
+    if (progressed) {
+      drain.bytes = drainedBytes;
+      drain.progressAtMs = nowMs;
+    }
+    const last = drain.marks[drain.marks.length - 1];
+    if (!last || nowMs - last.atMs >= DRAIN_MARK_INTERVAL_MS) {
+      drain.marks.push({ atMs: nowMs, bytes: drain.bytes });
+      while (drain.marks.length > 2 && nowMs - drain.marks[0]!.atMs > DRAIN_MARK_KEEP_MS) {
+        drain.marks.shift();
+      }
+    }
+    return progressed;
+  }
+
+  /**
+   * True while a chunk is still on its way over an open lane: waiting in the send buffer, or
+   * out of it for less than `graceMs`. Lanes are reliable, so sending such a chunk again only
+   * makes a slow link slower.
+   */
+  isAwaitingDelivery(
+    fileIndex: number,
+    chunkIndex: number,
+    nowMs: number,
+    graceMs: number,
+  ): boolean {
+    for (const [laneId, byFile] of this.inFlightByLane) {
+      const ref = byFile.get(fileIndex)?.get(chunkIndex);
+      if (!ref) continue;
+      if (nowMs - (ref.dispatchedAtMs ?? 0) < graceMs) return true;
+      const drain = this.drainByLane.get(laneId);
+      if (!drain || ref.laneEndBytes === undefined) continue;
+      if (ref.laneEndBytes > drain.bytes) {
+        if (nowMs - drain.progressAtMs < LANE_JAMMED_MS) return true;
+        continue;
+      }
+      let drainedBeforeGrace = 0;
+      for (const mark of drain.marks) {
+        if (nowMs - mark.atMs < graceMs) break;
+        drainedBeforeGrace = mark.bytes;
+      }
+      if (ref.laneEndBytes > drainedBeforeGrace) return true;
+    }
+    return false;
+  }
 
   recordDispatched(laneId: number, ref: ScheduledChunkRef, nowMs: number = 0): void {
     let byFile = this.inFlightByLane.get(laneId);
@@ -108,6 +176,7 @@ export class LaneScheduler {
       chunkIndex: ref.chunkIndex,
       payloadLength: ref.payloadLength,
       dispatchedAtMs: ref.dispatchedAtMs ?? nowMs,
+      ...(ref.laneEndBytes !== undefined ? { laneEndBytes: ref.laneEndBytes } : {}),
     });
   }
 
@@ -169,6 +238,7 @@ export class LaneScheduler {
    * so only genuinely missing chunks are ever retransmitted).
    */
   dropLane(laneId: number): number {
+    this.drainByLane.delete(laneId);
     const byFile = this.inFlightByLane.get(laneId);
     if (!byFile) return 0;
     let count = 0;
@@ -177,25 +247,6 @@ export class LaneScheduler {
     }
     this.inFlightByLane.delete(laneId);
     return count;
-  }
-
-  /**
-   * Returns true if this chunk is still tracked as in-flight on an open lane
-   * and was dispatched within `graceMs`, preventing duplicate sync-status waves.
-   */
-  hasRecentlyDispatched(
-    fileIndex: number,
-    chunkIndex: number,
-    nowMs: number,
-    graceMs: number,
-  ): boolean {
-    for (const byFile of this.inFlightByLane.values()) {
-      const ref = byFile.get(fileIndex)?.get(chunkIndex);
-      if (ref && ref.dispatchedAtMs !== undefined && nowMs - ref.dispatchedAtMs < graceMs) {
-        return true;
-      }
-    }
-    return false;
   }
 
   acknowledgeFile(fileIndex: number): void {
@@ -219,6 +270,7 @@ export class LaneScheduler {
   }
 
   requeueLane(laneId: number): ScheduledChunkRef[] {
+    this.drainByLane.delete(laneId);
     const byFile = this.inFlightByLane.get(laneId);
     if (!byFile) return [];
     this.inFlightByLane.delete(laneId);
@@ -227,7 +279,7 @@ export class LaneScheduler {
     for (const byChunk of byFile.values()) {
       for (const ref of byChunk.values()) {
         // Metadata only: the dispatch timestamp must not survive into the retransmit queue.
-        const { dispatchedAtMs: _sentAt, ...meta } = ref;
+        const { dispatchedAtMs: _sentAt, laneEndBytes: _laneEnd, ...meta } = ref;
         requeued.push(meta);
       }
     }
@@ -286,6 +338,7 @@ export class LaneScheduler {
 
   clear(): void {
     this.inFlightByLane.clear();
+    this.drainByLane.clear();
     this.retransmitKeys.clear();
     this.retransmitQueue = [];
     this.retransmitHead = 0;

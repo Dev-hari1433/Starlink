@@ -50,7 +50,7 @@ There are **no accounts**, **no cloud file uploads**, and **no artificial file-s
 | **QR / Link fragment secrets** (never sent to server) | **Yes** | No | Rarely |
 | **Standalone 6-char room code** (ECDH P-256 + 4-digit SAS) | **Yes** | N/A | No |
 | **Multi-GB streaming with zero RAM bloat** (FSA / OPFS / SW) | **3-tier engine** | Server-side | Usually crashes tab |
-| **Parallel multi-`RTCPeerConnection` striping** | **Up to 8 lanes (LAN) / 4 lanes (WAN)** | N/A | 1 lane |
+| **Parallel multi-`RTCPeerConnection` striping** | **Up to 8 lanes (LAN) / 16 lanes (WAN)** | N/A | 1 lane |
 | **On-the-fly integrity verification** (no full readback) | **4 MB Merkle SHA-256** | Post-upload | Slow / none |
 | **Universal clipboard sharing** (text, URLs, screenshots, files) | **Built in** | No | No |
 | **LAN TCP Turbo** (AES-256-GCM 512 KB slabs on home Wi-Fi) | **Built in** | No | No |

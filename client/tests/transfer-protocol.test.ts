@@ -10,6 +10,7 @@ import {
   FALLBACK_CHUNK_SIZE,
   MAX_CHUNK_SIZE,
   MAX_TURBO_LANES,
+  WEBRTC_MAX_LANES,
   SPEED_LANE_OPTIONS,
   computeTotalChunks,
   parseControlMessage,
@@ -30,6 +31,7 @@ describe('transfer-protocol', () => {
     assert.equal(BENCHMARK_FILE_INDEX, 0xffff_fffe);
     assert.equal(BENCHMARK_TOTAL_BYTES, 256 * 1024 * 1024);
     assert.equal(MAX_TURBO_LANES, 8);
+    assert.equal(WEBRTC_MAX_LANES, 16);
     assert.equal(DEFAULT_SPEED_LANES, 6);
     assert.deepEqual([...SPEED_LANE_OPTIONS], [1, 2, 4, 6, 8]);
   });
@@ -674,5 +676,40 @@ describe('transfer-protocol', () => {
       ),
       null,
     );
+  });
+
+  it('keeps turboLanes within the pipe limit and caps webrtcLanes at the WebRTC limit', () => {
+    const files = [{ id: 'f1', name: 'a.bin', size: 1, type: '', totalChunks: 1, chunkSize: 65_536 }];
+    const parse = (extra: Record<string, unknown>) =>
+      parseControlMessage(JSON.stringify({ type: 'manifest', batchId: 'b1', files, ...extra }));
+
+    const lanes = (extra: Record<string, unknown>) => {
+      const message = parse(extra);
+      assert.ok(message?.type === 'manifest', JSON.stringify(extra));
+      return [message.turboLanes, message.webrtcLanes];
+    };
+    assert.deepEqual(lanes({ turboLanes: MAX_TURBO_LANES, webrtcLanes: 16 }), [8, 16]);
+    assert.deepEqual(lanes({ webrtcLanes: 40 }), [undefined, WEBRTC_MAX_LANES]);
+    assert.equal(parse({ turboLanes: MAX_TURBO_LANES + 1 }), null);
+    for (const webrtcLanes of [0, -1, 2.5, '16']) {
+      assert.equal(parse({ webrtcLanes }), null, `webrtcLanes: ${webrtcLanes}`);
+    }
+  });
+
+  it('carries the receiver hold in rx-stats only when it was sent, and rejects a non-boolean', () => {
+    const stats = { type: 'rx-stats', batchId: 'b1', bytesPerSec: 8_000_000, mbps: 64 };
+    const parse = (extra: Record<string, unknown>) =>
+      parseControlMessage(JSON.stringify({ ...stats, ...extra }));
+
+    assert.deepEqual(parse({ hold: true }), { ...stats, hold: true });
+    assert.deepEqual(parse({ hold: false }), { ...stats, hold: false });
+
+    const absent = parse({});
+    assert.deepEqual(absent, stats);
+    assert.equal(absent !== null && 'hold' in absent, false);
+
+    for (const hold of [1, 0, 'true', '', null, {}, []]) {
+      assert.equal(parse({ hold }), null, `hold: ${JSON.stringify(hold)}`);
+    }
   });
 });

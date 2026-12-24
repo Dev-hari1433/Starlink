@@ -4,6 +4,7 @@ import { ChevronDown, ShieldCheck, Wifi, Zap } from 'lucide-react';
 import {
   CHUNK_SIZE_OPTIONS,
   WEBRTC_WAN_CHUNK_SIZE_OPTIONS,
+  WEBRTC_WAN_MAX_LANES,
   WEBRTC_WAN_SPEED_LANE_OPTIONS,
   type ChunkSizeOption,
   type ChunkSizePreference,
@@ -90,7 +91,7 @@ export function TurboToggle({
 }: TurboToggleProps) {
   const [expanded, setExpanded] = useState(false);
   const isWebRtcWan = mode === 'wan' && wanRoute !== 'relay';
-  const effectiveMaxLanes = isWebRtcWan ? Math.min(maxLanes ?? 6, 6) : (maxLanes ?? 8);
+  const effectiveMaxLanes = isWebRtcWan ? WEBRTC_WAN_MAX_LANES : (maxLanes ?? 8);
   const laneOptions = isWebRtcWan ? WEBRTC_WAN_SPEED_LANE_OPTIONS : LAN_SPEED_LANE_OPTIONS;
   const chunkOptions = isWebRtcWan ? WEBRTC_WAN_CHUNK_SIZE_OPTIONS : CHUNK_SIZE_OPTIONS;
   const panelId = useId();

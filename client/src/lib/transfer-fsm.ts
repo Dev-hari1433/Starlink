@@ -356,8 +356,11 @@ export function sanitizeSnapshotWithFsm(
       reconnectAttempt = 0;
       reconnectCountdownSec = null;
       pendingOffer = null;
-      error = null;
-      errorKind = null;
+      // Why the last transfer could not be saved stays visible until the next one.
+      if (errorKind !== 'save-failed') {
+        error = null;
+        errorKind = null;
+      }
       speedBytesPerSec = 0;
       speedMbps = 0;
       break;

@@ -367,7 +367,7 @@ describe('signaling-server', () => {
     assert.equal(closeInfo.code, 1009);
   });
 
-  it('relays optional Turbo Mode lane indices 0..7 and rejects invalid lanes', async () => {
+  it('relays WebRTC lane indices 0..15 and rejects invalid lanes', async () => {
     const { wsUrl } = await startServer();
     const sender = await connectClient(wsUrl);
     const receiver = await connectClient(wsUrl);
@@ -389,7 +389,7 @@ describe('signaling-server', () => {
     await receiver.nextMessage(); // lan-stream-token
     await sender.nextMessage(); // lan-stream-token
 
-    for (const lane of [0, 1, 2, 3, 4, 5, 6, 7]) {
+    for (let lane = 0; lane <= 15; lane += 1) {
       sender.send({
         type: 'signal',
         roomId,
@@ -401,7 +401,7 @@ describe('signaling-server', () => {
       assert.equal(relayed.lane, lane);
     }
 
-    for (const invalidLane of [8, -1]) {
+    for (const invalidLane of [16, -1]) {
       sender.send({
         type: 'signal',
         roomId,

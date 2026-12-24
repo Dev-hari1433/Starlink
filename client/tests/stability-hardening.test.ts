@@ -21,9 +21,9 @@ import {
   resetTriggeredStreamIds,
 } from '../src/lib/storage/sw-stream-adapter.js';
 import { parseControlMessage } from '../src/lib/transfer-protocol.js';
-import { LaneScheduler } from '../src/lib/transfer-pipeline.js';
+import { BatchTransferLedger, LaneScheduler } from '../src/lib/transfer-pipeline.js';
 import { WebRTCSession } from '../src/lib/webrtc-session.js';
-import type { SessionSnapshot } from '../src/types/transfer.js';
+import type { SessionSnapshot, TransferItem } from '../src/types/transfer.js';
 
 const CLIENT_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -281,7 +281,14 @@ describe('E2E stability hardening: sw-stream credits, mutex guards, lane failure
         ensureReceiverWorker: () => void;
         sendControl: () => void;
         swStreamFallbackActive: boolean;
-        batch: { batchId: string; files: typeof manifest } | null;
+        batch: {
+          batchId: string;
+          files: typeof manifest;
+          ledger: BatchTransferLedger<TransferItem>;
+          hashBatchQueue: { clear: () => void };
+          receivedBatchQueue: { clear: () => void };
+          turboLanes: number;
+        } | null;
         openedSwFiles: Set<string>;
         failedSwFiles: Set<string>;
         handleReceiverWorkerEvent: (event: unknown) => void;
@@ -353,6 +360,8 @@ describe('E2E stability hardening: sw-stream credits, mutex guards, lane failure
       });
       (globalThis as Record<string, unknown>).MessageChannel = FakeMessageChannel;
       (globalThis as Record<string, unknown>).document = {
+        addEventListener() {},
+        removeEventListener() {},
         createElement: (tag: string) => {
           if (tag === 'iframe') iframeCount += 1;
           return {
@@ -405,7 +414,14 @@ describe('E2E stability hardening: sw-stream credits, mutex guards, lane failure
 
       const failSession = new WebRTCSession(() => {});
       const failInternal = failSession as unknown as typeof internal;
-      failInternal.batch = { batchId: 'fail-batch', files: manifest };
+      failInternal.batch = {
+        batchId: 'fail-batch',
+        files: manifest,
+        ledger: new BatchTransferLedger<TransferItem>(manifest.length),
+        hashBatchQueue: { clear: () => {} },
+        receivedBatchQueue: { clear: () => {} },
+        turboLanes: 1,
+      };
       failInternal.handleReceiverWorkerEvent({
         type: 'sw-stream-chunk',
         fileIndex: 0,

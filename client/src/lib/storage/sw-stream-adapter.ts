@@ -267,7 +267,10 @@ async function getActiveSwWorker(): Promise<ServiceWorker | null> {
   if (navigator.serviceWorker.controller) {
     return navigator.serviceWorker.controller;
   }
-  const reg = await registerFluxDropServiceWorker();
+  const reg = await Promise.race([
+    registerFluxDropServiceWorker(),
+    new Promise<null>((resolve) => globalThis.setTimeout(() => resolve(null), 5000)),
+  ]);
   if (!reg) return null;
   if (reg.active) return reg.active;
   try {

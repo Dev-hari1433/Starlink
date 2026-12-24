@@ -20,8 +20,13 @@ export const DEFAULT_LAN_WEBRTC_CHUNK_SIZE: ChunkSizeOption = 32768;
 export const DEFAULT_WAN_WEBRTC_CHUNK_SIZE: ChunkSizeOption = 16384;
 export const WEBRTC_WAN_AUTO_CHUNK_SIZE: ChunkSizeOption = 65536;
 export const WEBRTC_WAN_MAX_CHUNK_SIZE: ChunkSizeOption = 65536;
-export const WEBRTC_WAN_MAX_LANES = 6;
-export const WEBRTC_WAN_SPEED_LANE_OPTIONS = [1, 2, 3, 4, 6] as const;
+/**
+ * Browsers cut a connection's speed on every lost packet, so over the internet the total grows
+ * with the number of connections. MAX_TURBO_LANES still limits the LAN and relay pipes.
+ */
+export const WEBRTC_MAX_LANES = 16;
+export const WEBRTC_WAN_MAX_LANES = WEBRTC_MAX_LANES;
+export const WEBRTC_WAN_SPEED_LANE_OPTIONS = [1, 2, 4, 8, 16] as const;
 export const WEBRTC_WAN_CHUNK_SIZE_OPTIONS = [16384, 32768, 65536] as const;
 export const WAN_MAX_THROUGHPUT_CHUNK_SIZE: ChunkSizeOption = WEBRTC_WAN_AUTO_CHUNK_SIZE;
 
@@ -248,6 +253,11 @@ export function parseControlMessage(raw: string): ControlMessage | null {
         }
         turboLanes = data.turboLanes;
       }
+      let webrtcLanes: number | undefined;
+      if (data.webrtcLanes !== undefined) {
+        if (!isNonNegativeInt(data.webrtcLanes) || data.webrtcLanes < 1) return null;
+        webrtcLanes = Math.min(data.webrtcLanes, WEBRTC_MAX_LANES);
+      }
       let verifyIntegrity: boolean | undefined;
       if (data.verifyIntegrity !== undefined) {
         if (typeof data.verifyIntegrity !== 'boolean') return null;
@@ -292,6 +302,7 @@ export function parseControlMessage(raw: string): ControlMessage | null {
         batchId: data.batchId,
         files,
         ...(turboLanes !== undefined ? { turboLanes } : {}),
+        ...(webrtcLanes !== undefined ? { webrtcLanes } : {}),
         ...(verifyIntegrity !== undefined ? { verifyIntegrity } : {}),
         ...(sctpMaxMessageSize !== undefined ? { sctpMaxMessageSize } : {}),
         ...(preferredChunkSize !== undefined ? { preferredChunkSize } : {}),
@@ -795,6 +806,7 @@ export function parseControlMessage(raw: string): ControlMessage | null {
       ) {
         return null;
       }
+      if (data.hold !== undefined && typeof data.hold !== 'boolean') return null;
       let ackedFiles: Array<{ fileIndex: number; nextChunk: number }> | undefined;
       if (data.ackedFiles !== undefined) {
         if (!Array.isArray(data.ackedFiles) || data.ackedFiles.length > 64) {
@@ -821,6 +833,7 @@ export function parseControlMessage(raw: string): ControlMessage | null {
         bytesPerSec: data.bytesPerSec,
         mbps: data.mbps,
         ...(ackedFiles !== undefined ? { ackedFiles } : {}),
+        ...(data.hold !== undefined ? { hold: data.hold } : {}),
       };
     }
 

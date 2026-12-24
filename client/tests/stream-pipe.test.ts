@@ -220,17 +220,27 @@ describe('PipeSelector', () => {
 
 describe('nextLaneWindow', () => {
   const limits = DESKTOP_LANE_WINDOW;
-  const clean = { drainedDeltaBytes: MB, bufferedBytes: MB, rttMs: 20 };
-
-  it('grows from 3 MB to at most 6 MB while the lane drains', () => {
+  const settle = (bytesPerSec: number): number => {
     let window = limits.startBytes;
-    for (let i = 0; i < 50; i += 1) window = nextLaneWindow(window, clean, limits);
-    assert.equal(window, 6 * MB);
+    for (let i = 0; i < 50; i += 1) {
+      const sample = { drainedDeltaBytes: bytesPerSec / 2, elapsedMs: 500, bufferedBytes: MB };
+      window = nextLaneWindow(window, sample, limits);
+    }
+    return window;
+  };
+
+  it('gives a fast lane the full window', () => {
+    assert.equal(settle(12 * MB), limits.maxBytes);
   });
 
-  it('holds on a slow path and resets when the lane stops draining', () => {
-    assert.equal(nextLaneWindow(5 * MB, { ...clean, rttMs: 200 }, limits), 5 * MB);
-    assert.equal(nextLaneWindow(5 * MB, { ...clean, drainedDeltaBytes: 0 }, limits), 3 * MB);
+  it('queues about a second and a half on a slow lane, however long its round trip', () => {
+    assert.equal(settle(1 * MB), 1.5 * MB);
+    assert.equal(settle(0.1 * MB), limits.minBytes);
+  });
+
+  it('keeps its size while the lane has nothing to send', () => {
+    const idle = { drainedDeltaBytes: 0, elapsedMs: 500, bufferedBytes: 0 };
+    assert.equal(nextLaneWindow(5 * MB, idle, limits), 5 * MB);
   });
 });
 

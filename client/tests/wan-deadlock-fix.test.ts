@@ -9,6 +9,7 @@ import {
   SCTP_DEADLOCK_BUFFERED_MIN_BYTES,
   SCTP_DEADLOCK_HOLD_MS,
   SctpDeadlockBreaker,
+  SlowLaneRecycler,
   SpeedTracker,
   computePerFileDrainedBytes,
 } from '../src/lib/telemetry.js';
@@ -108,22 +109,24 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.equal(tracker.getSnapshot(3100).isStalled, true);
   });
 
-  it('locks WebRTCSession WAN defaults (4 lanes, ordered: true, 64 KB auto, <= 64 KB cap, up to 6 lanes) without regressing LAN mode', () => {
+  it('locks WebRTCSession WAN defaults (16 lanes, ordered: true, 64 KB auto, <= 64 KB cap, up to 16 lanes) without regressing LAN mode', () => {
     const session = new WebRTCSession(() => {});
     const init = session.getSnapshot();
     assert.equal(init.mode, 'wan');
-    assert.equal(init.turboLanes, 4);
+    assert.equal(init.turboLanes, 16);
     assert.equal(init.orderedChannels, true);
     assert.equal(init.preferredChunkSize, 65_536);
     assert.equal(init.autoSpeedBoost, true);
     assert.equal(init.preferredWanEngine, 'webrtc');
     assert.equal(init.cloudPipeAvailable, false); // Hidden until /health confirms cloudPipe: true
 
-    // Rejects manual 256 KB & caps WebRTC WAN at 6 lanes (no NAT exhaustion).
+    // Rejects manual 256 KB & caps WebRTC WAN at 16 lanes.
     session.setPreferredChunkSize(262_144);
     assert.equal(session.getSnapshot().preferredChunkSize, 65_536);
     session.setTurboLanes(8);
-    assert.equal(session.getSnapshot().turboLanes, 6);
+    assert.equal(session.getSnapshot().turboLanes, 8);
+    session.setTurboLanes(17);
+    assert.equal(session.getSnapshot().turboLanes, 16);
 
     // Switching to Same Wi-Fi (LAN) preserves original LAN profile & defaults cleanly.
     const fresh = new WebRTCSession(() => {});
@@ -159,8 +162,8 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     );
     assert.match(
       src,
-      /WAN_AUX_LANE_STAGGER_MS = 200/,
-      'WAN auxiliary lanes must stagger by 200 ms',
+      /WAN_AUX_LANE_STAGGER_MS = 40;/,
+      'WAN auxiliary lanes must stagger by 40 ms',
     );
     assert.match(
       src,
@@ -306,20 +309,62 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
       });
   });
 
+  it('never resends a chunk that is still on its way over a slow lane', () => {
+    const scheduler = new LaneScheduler();
+    const chunk = 65536;
+    // 6 MB handed to one lane at once; the link moves 64 KB every 250 ms.
+    for (let c = 0; c < 96; c += 1) {
+      const ref = { fileIndex: 0, chunkIndex: c, payloadLength: chunk, laneEndBytes: (c + 1) * chunk };
+      scheduler.recordDispatched(1, ref, 0);
+    }
+    for (let t = 0; t <= 12_000; t += 250) scheduler.noteDrained(1, (t / 250) * chunk, t);
+
+    assert.equal(scheduler.isAwaitingDelivery(0, 90, 12_000, 4000), true, 'still in the send buffer');
+    assert.equal(scheduler.isAwaitingDelivery(0, 40, 12_000, 4000), true, 'left it 2 seconds ago');
+    assert.equal(scheduler.isAwaitingDelivery(0, 5, 12_000, 4000), false, 'left it long ago, so it is lost');
+
+    // A lane that stops moving altogether gives its chunks up, and so does a closed one.
+    scheduler.noteDrained(1, 48 * chunk, 19_000);
+    assert.equal(scheduler.isAwaitingDelivery(0, 90, 19_000, 4000), true);
+    assert.equal(scheduler.isAwaitingDelivery(0, 90, 20_500, 4000), false);
+    scheduler.dropLane(1);
+    assert.equal(scheduler.isAwaitingDelivery(0, 40, 12_000, 4000), false);
+  });
+
+  it('leaves lanes alone when the whole link is slow', () => {
+    const recycler = new SlowLaneRecycler();
+    const breaker = new SctpDeadlockBreaker();
+    for (let t = 0; t <= 60_000; t += 500) {
+      const lanes = [0, 1, 2, 3].map((laneId) => ({
+        laneId,
+        bufferedAmount: 2 * 1024 * 1024,
+        drainedBytes: 60 * t,
+        speedBytesPerSec: 60_000,
+        isOpen: true,
+      }));
+      assert.deepEqual(recycler.evaluate(t, lanes), []);
+      assert.deepEqual(breaker.evaluate(t, lanes), {
+        deadlockedAuxLanes: [],
+        primaryDeadlocked: false,
+        allStalled: false,
+      });
+    }
+  });
+
   it('prunes acked in-flight chunks, drops dead lanes cleanly, coalesces 4-lane interleaved writes, and validates rx-stats ackedFiles', () => {
     const scheduler = new LaneScheduler();
     for (let c = 0; c < 100; c += 1) {
       scheduler.recordDispatched(c % 4, { fileIndex: 0, chunkIndex: c, payloadLength: 65536 }, 1000);
     }
-    assert.equal(scheduler.hasRecentlyDispatched(0, 50, 2000, 3000), true);
-    assert.equal(scheduler.hasRecentlyDispatched(0, 50, 5000, 3000), false);
+    assert.equal(scheduler.isAwaitingDelivery(0, 50, 2000, 3000), true);
+    assert.equal(scheduler.isAwaitingDelivery(0, 50, 5000, 3000), false);
     assert.equal(scheduler.pruneAckedUpTo(0, 80), 80);
-    assert.equal(scheduler.hasRecentlyDispatched(0, 10, 1500, 3000), false);
-    assert.equal(scheduler.hasRecentlyDispatched(0, 85, 1500, 3000), true);
+    assert.equal(scheduler.isAwaitingDelivery(0, 10, 1500, 3000), false);
+    assert.equal(scheduler.isAwaitingDelivery(0, 85, 1500, 3000), true);
     // Dropping lane 1 removes only the 5 remaining unacked chunks on lane 1 (81,85,89,93,97).
     assert.equal(scheduler.dropLane(1), 5);
-    assert.equal(scheduler.hasRecentlyDispatched(0, 85, 1500, 3000), false);
-    assert.equal(scheduler.hasRecentlyDispatched(0, 84, 1500, 3000), true);
+    assert.equal(scheduler.isAwaitingDelivery(0, 85, 1500, 3000), false);
+    assert.equal(scheduler.isAwaitingDelivery(0, 84, 1500, 3000), true);
 
     // StripedWriteCoalescer turns 64 interleaved 64 KB chunks across 4 lanes into <= 12 disk writes with exact bytes.
     const chunkSize = 64 * 1024;

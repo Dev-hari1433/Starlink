@@ -51,27 +51,27 @@ function expectUpgradeRejected(url: string): Promise<number> {
 }
 
 describe('hosted throughput server features', () => {
-  it('allows 8 parallel WebRTC signaling lanes (0..7) and rejects lane 8', () => {
-    assert.equal(MAX_SIGNAL_LANE, 7);
-    const ok7 = parseClientMessage(
+  it('allows 16 parallel WebRTC signaling lanes (0..15) and rejects lane 16', () => {
+    assert.equal(MAX_SIGNAL_LANE, 15);
+    const ok15 = parseClientMessage(
       JSON.stringify({
         type: 'signal',
         roomId: 'AB23CD',
-        lane: 7,
+        lane: 15,
         signal: { kind: 'sdp', description: { type: 'offer', sdp: 'v=0\r\n' } },
       }),
     );
-    assert.equal(ok7.ok, true);
+    assert.equal(ok15.ok, true);
 
-    const bad8 = parseClientMessage(
+    const bad16 = parseClientMessage(
       JSON.stringify({
         type: 'signal',
         roomId: 'AB23CD',
-        lane: 8,
+        lane: 16,
         signal: { kind: 'sdp', description: { type: 'offer', sdp: 'v=0\r\n' } },
       }),
     );
-    assert.equal(bad8.ok, false);
+    assert.equal(bad16.ok, false);
   });
 
   it('serves /api/ice-config with STUN defaults and cached Cloudflare TURN credentials without leaking secrets', async () => {
@@ -109,7 +109,7 @@ describe('hosted throughput server features', () => {
       };
       assert.equal(json1.turnEnabled, true);
       assert.equal(json1.cloudPipeEnabled, true);
-      assert.equal(json1.maxLanes, 8);
+      assert.equal(json1.maxLanes, 16);
       assert.ok(json1.iceServers.some((s) => JSON.stringify(s.urls).includes('stun.cloudflare.com')));
       assert.ok(json1.iceServers.some((s) => s.username === 'cf-temp-user'));
 

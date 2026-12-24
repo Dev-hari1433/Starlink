@@ -187,6 +187,7 @@ export async function sweepOrphanedOpfsTempFiles(options: {
 export async function deleteOpfsSessionFiles(
   sessionId: string,
   rootOverride?: OpfsDirLike | null,
+  keep?: ReadonlySet<string>,
 ): Promise<SweepResult> {
   const target = sessionId.toLowerCase();
   let removedCount = 0;
@@ -200,6 +201,7 @@ export async function deleteOpfsSessionFiles(
   try {
     for await (const [name, handle] of tempDir.entries()) {
       if (handle.kind !== 'file') continue;
+      if (keep?.has(name)) continue;
       if (extractSessionIdFromTempName(name) === target) {
         names.push(name);
       }
