@@ -18,6 +18,8 @@ export interface RawPage {
   evaluate<T>(expression: string): Promise<T>;
   setFile(selector: string, filePath: string): Promise<void>;
   goto(url: string): Promise<void>;
+  /** Gives the page's WebRTC traffic a real link's delay and loss. Call before pairing. */
+  shapeUplink(link: { latencyMs: number; lossPct?: number }): Promise<void>;
   /** Polls until the expression is truthy and returns its value. */
   waitFor<T>(expression: string, timeoutMs?: number): Promise<T>;
   readonly errors: string[];
@@ -61,6 +63,9 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
     process.env.E2E_BROWSER_PATH || chromium.executablePath(),
     [
       '--headless',
+      // Chromium refuses to start its sandbox as root, as in most CI containers. Playwright
+      // passes the same flag, and these pages only ever load the local test server.
+      ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []),
       '--remote-debugging-port=0',
       `--user-data-dir=${profile}`,
       '--no-first-run',
@@ -151,6 +156,21 @@ export async function launchRawBrowser(): Promise<RawBrowser> {
           await new Promise((r) => setTimeout(r, 300));
           await page.waitFor(`document.readyState === 'complete'`);
         },
+        async shapeUplink({ latencyMs, lossPct = 0 }) {
+          await send('Network.enable', {}, sessionId);
+          await send(
+            'Network.emulateNetworkConditions',
+            {
+              offline: false,
+              latency: latencyMs,
+              downloadThroughput: -1,
+              uploadThroughput: -1,
+              packetLoss: lossPct,
+              packetQueueLength: 200_000,
+            },
+            sessionId,
+          );
+        },
         async setFile(selector, filePath) {
           const { result } = await send(
             'Runtime.evaluate',
@@ -209,11 +229,15 @@ export async function offerFile(options: {
   mode: 'lan' | 'wan';
   filePath: string;
   engine?: RegExp;
+  /** Picks a Speed Lanes button instead of the default. */
+  lanes?: number;
+  uplink?: { latencyMs: number; lossPct?: number };
 }): Promise<RawPair> {
   const browser = await launchRawBrowser();
   try {
     const sender = await browser.newPage(HIDE_PICKERS);
     const receiver = await browser.newPage(HIDE_PICKERS);
+    if (options.uplink) await sender.shapeUplink(options.uplink);
     await sender.goto(`${options.baseURL}/send`);
     await clickWhenReady(
       sender,
@@ -222,6 +246,7 @@ export async function offerFile(options: {
     if (options.engine) {
       await clickWhenReady(sender, '/^Performance/');
       await clickWhenReady(sender, options.engine.toString());
+      if (options.lanes) await clickWhenReady(sender, `/^(Auto \\()?${options.lanes}\\)?$/`);
     }
     await sender.evaluate(`navigator.clipboard.writeText = async (t) => { window.__link = t; }`);
     await clickWhenReady(sender, '/Create Share Link/i');
@@ -254,6 +279,8 @@ export async function measureThroughput(options: {
   filePath: string;
   size: number;
   engine?: RegExp;
+  lanes?: number;
+  uplink?: { latencyMs: number; lossPct?: number };
 }): Promise<ThroughputResult> {
   const { browser, sender, receiver } = await offerFile(options);
   try {

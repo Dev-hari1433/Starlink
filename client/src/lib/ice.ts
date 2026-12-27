@@ -161,6 +161,37 @@ export function buildRtcConfiguration(
   };
 }
 
+let answererCertificate: RTCCertificate | null = null;
+let answererCertificatePending = false;
+
+/**
+ * One certificate for every connection this device answers. Without it each connection makes its
+ * own in the background, and when many open at once Chromium sometimes answers before that one is
+ * in place ("Fingerprint provided but no identity available"), which breaks the connection for good.
+ * Returns null until the first one is ready. Only the answering side may share a certificate:
+ * the receiver tells a rebuilt connection from an old one by the certificate in the offer.
+ */
+export function getAnswererCertificate(): RTCCertificate | null {
+  if (answererCertificate && answererCertificate.expires > Date.now() + 86_400_000) {
+    return answererCertificate;
+  }
+  if (!answererCertificatePending && typeof RTCPeerConnection !== 'undefined' &&
+    typeof RTCPeerConnection.generateCertificate === 'function') {
+    answererCertificatePending = true;
+    RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' } as EcKeyGenParams)
+      .then((certificate) => {
+        answererCertificate = certificate;
+      })
+      .catch(() => {
+        // Each connection then makes its own.
+      })
+      .finally(() => {
+        answererCertificatePending = false;
+      });
+  }
+  return null;
+}
+
 export function extractCandidateType(
   candidateStr: string,
   explicitType?: RTCIceCandidateType | null,

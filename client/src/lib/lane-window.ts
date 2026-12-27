@@ -7,13 +7,15 @@ export interface LaneWindowLimits {
   maxBytes: number;
 }
 
+// A connection sends its first bytes in bursts. With 2 MB waiting, a burst overflows the socket
+// and every lane freezes for over a second, so each one starts small and grows as it drains.
 export const DESKTOP_LANE_WINDOW: LaneWindowLimits = {
-  startBytes: 2 * MB,
+  startBytes: MB / 2,
   minBytes: MB / 2,
   maxBytes: 6 * MB,
 };
 export const MOBILE_LANE_WINDOW: LaneWindowLimits = {
-  startBytes: 1 * MB,
+  startBytes: MB / 2,
   minBytes: MB / 2,
   maxBytes: 3 * MB,
 };

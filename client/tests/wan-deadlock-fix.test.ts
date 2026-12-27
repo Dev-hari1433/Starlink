@@ -109,11 +109,11 @@ describe('Anywhere (WAN) deadlock, aux ICE, and honest speed fixes', () => {
     assert.equal(tracker.getSnapshot(3100).isStalled, true);
   });
 
-  it('locks WebRTCSession WAN defaults (16 lanes, ordered: true, 64 KB auto, <= 64 KB cap, up to 16 lanes) without regressing LAN mode', () => {
+  it('locks WebRTCSession WAN defaults (4 lanes, ordered: true, 64 KB auto, <= 64 KB cap, up to 16 lanes) without regressing LAN mode', () => {
     const session = new WebRTCSession(() => {});
     const init = session.getSnapshot();
     assert.equal(init.mode, 'wan');
-    assert.equal(init.turboLanes, 16);
+    assert.equal(init.turboLanes, 4);
     assert.equal(init.orderedChannels, true);
     assert.equal(init.preferredChunkSize, 65_536);
     assert.equal(init.autoSpeedBoost, true);

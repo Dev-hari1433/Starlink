@@ -70,6 +70,8 @@ export interface ScheduledChunkRef {
 /** How often a lane's progress is sampled, and how long the samples stay useful. */
 const DRAIN_MARK_INTERVAL_MS = 200;
 const DRAIN_MARK_KEEP_MS = 30_000;
+/** Samples used for a lane's current speed: about the last two seconds. */
+const END_RATE_MARKS = 10;
 /** A lane holding data that makes no progress for this long no longer counts as delivering. */
 export const LANE_JAMMED_MS = 8000;
 
@@ -133,12 +135,16 @@ export class LaneScheduler {
    * True while a chunk is still on its way over an open lane: waiting in the send buffer, or
    * out of it for less than `graceMs`. Lanes are reliable, so sending such a chunk again only
    * makes a slow link slower.
+   *
+   * With `atEnd` nothing new is left to send and other lanes stand idle, so a chunk also counts
+   * as late when its lane needs longer than `graceMs` to get to it.
    */
   isAwaitingDelivery(
     fileIndex: number,
     chunkIndex: number,
     nowMs: number,
     graceMs: number,
+    atEnd = false,
   ): boolean {
     for (const [laneId, byFile] of this.inFlightByLane) {
       const ref = byFile.get(fileIndex)?.get(chunkIndex);
@@ -147,6 +153,12 @@ export class LaneScheduler {
       const drain = this.drainByLane.get(laneId);
       if (!drain || ref.laneEndBytes === undefined) continue;
       if (ref.laneEndBytes > drain.bytes) {
+        if (atEnd) {
+          if (nowMs - drain.progressAtMs >= graceMs) continue;
+          const first = drain.marks[Math.max(0, drain.marks.length - END_RATE_MARKS)]!;
+          const bytesPerMs = (drain.bytes - first.bytes) / Math.max(1, nowMs - first.atMs);
+          if (ref.laneEndBytes - drain.bytes > bytesPerMs * graceMs) continue;
+        }
         if (nowMs - drain.progressAtMs < LANE_JAMMED_MS) return true;
         continue;
       }
