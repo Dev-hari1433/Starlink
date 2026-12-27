@@ -109,7 +109,8 @@ export const DESKTOP_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   readSlabBytes: 4 * 1024 * 1024,
   prefetchWindowBytes: 24 * 1024 * 1024,
   maxBatchBytes: 4 * 1024 * 1024,
-  defaultLanes: 16,
+  // Shown before a transfer. lane-scaling.ts picks the real number from the link.
+  defaultLanes: 4,
   autoMaxLanes: 16,
   maxLanes: 16,
   writeBufferBytes: 4 * 1024 * 1024,
@@ -123,7 +124,7 @@ export const MOBILE_WAN_DEVICE_PROFILE: DeviceProfile = Object.freeze({
   readSlabBytes: 1 * 1024 * 1024,
   prefetchWindowBytes: 12 * 1024 * 1024,
   maxBatchBytes: 2 * 1024 * 1024,
-  defaultLanes: 8,
+  defaultLanes: 4,
   autoMaxLanes: 8,
   maxLanes: 16,
   writeBufferBytes: 2 * 1024 * 1024,

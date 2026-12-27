@@ -60,7 +60,7 @@ function formatLaneLabel(
   wanRoute: WanRoute = 'auto',
 ): string {
   if (mode === 'wan' && wanRoute !== 'relay') {
-    return count === 4 ? 'Auto (4)' : String(count);
+    return count === 4 ? 'Auto' : String(count);
   }
   return count === 6 ? 'Auto (6)' : String(count);
 }
@@ -198,7 +198,7 @@ export function TurboToggle({
 
                 <p className="text-xs leading-relaxed text-ink-muted">
                   {isWebRtcWan
-                    ? 'Four parallel connections suit most links. Six can help on fast fiber.'
+                    ? 'Auto starts with four connections nearby or more over the internet, and adds lanes while that makes the transfer faster.'
                     : 'Parallel connections boost speed for files over 2 MB.'}
                   {!isWebRtcWan && effectiveMaxLanes < 6
                     ? ` Capped at ${effectiveMaxLanes} lanes on this device to keep memory safe.`

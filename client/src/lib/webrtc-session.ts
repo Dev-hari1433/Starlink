@@ -65,6 +65,7 @@ import {
 } from './flow-control.js';
 import {
   buildRtcConfiguration,
+  getAnswererCertificate,
   fetchServerIceConfig,
   filterSdpCandidates,
   isAllowedCandidate,
@@ -89,6 +90,7 @@ import {
   nextLaneWindow,
   shareLaneWindow,
 } from './lane-window.js';
+import { BASE_WEBRTC_LANES, LaneScaler, startingWebRtcLanes } from './lane-scaling.js';
 import {
   SAFE_MEMORY_LIMIT_BYTES,
   buildStorageUnavailableMessage,
@@ -303,7 +305,7 @@ interface ActiveBenchmarkContext {
 }
 
 const STATS_POLL_INTERVAL_MS = 500;
-const UI_UPDATE_INTERVAL_MS = 300;
+const UI_UPDATE_INTERVAL_MS = 250;
 const STALL_WATCHDOG_MS = 5000;
 const TAIL_WATCHDOG_MS = 2000;
 const STALL_WATCHDOG_POLL_MS = 500;
@@ -348,6 +350,21 @@ const MIN_PULL_CHUNKS = 16;
 const MAX_PULL_CHUNKS = 1024;
 const MIN_REFILL_HEADROOM_BYTES = 1024 * 1024;
 const SYNC_REQUEST_DEBOUNCE_MS = 1500;
+/** Every file is verified by now, so do not wait for a last message on a stuck connection. */
+const RECEIVER_COMPLETE_WAIT_MS = 200;
+const STRAGGLER_SYNC_MS = 100;
+/** See sendRepeatableControl. */
+const REPEATABLE_CONTROL_TYPES: ReadonlySet<ControlMessage['type']> = new Set([
+  'sync-request',
+  'file-hash',
+  'file-hash-batch',
+]);
+const STRAGGLER_MIN_GRACE_MS = 150;
+const MAX_STRAGGLER_FILES = 8;
+const STRAGGLER_CHUNKS_PER_IDLE_LANE = 6;
+/** Lanes to start with when the other device is not nearby. */
+const DESKTOP_FAR_LANES = 16;
+const MOBILE_FAR_LANES = 8;
 const DEADLOCK_SYNC_DEBOUNCE_MS = 4000;
 const DRAIN_SAFETY_POLL_MS = 20;
 const DISPATCH_BUDGET_MS = 8;
@@ -575,6 +592,11 @@ export class WebRTCSession {
   private turnRelaySinceMs: number | null = null;
   private cloudPipeSwitching = false;
   private userCustomizedLanes = false;
+  /** Present while a WebRTC transfer may still open more lanes by itself. */
+  private laneScaler: LaneScaler | null = null;
+  /** Receipts of the last finished batch, in case the sender missed them. */
+  private lastReceipts: Extract<ControlMessage, { type: 'file-received-batch' }> | null = null;
+  private stragglerTimer: number | null = null;
   private userCustomizedAutoSpeedBoost = false;
   private userCustomizedOrderedChannels = false;
   private lanTcpLaneStates = new Map<
@@ -969,9 +991,9 @@ export class WebRTCSession {
   }
 
   setTurboLanes(lanes: number): void {
-    // Cap WebRTC WAN at 4 parallel PeerConnections to avoid NAT/STUN exhaustion;
-    // keep full 1..8 lanes for LAN TCP Turbo and Port-443 Cloud Pipe.
-    this.userCustomizedLanes = true;
+    // In Anywhere mode, four is the button marked Auto: a start that grows by itself.
+    this.userCustomizedLanes =
+      this.state.mode !== 'wan' || this.isLanTcpEligible() || lanes !== BASE_WEBRTC_LANES;
     const maxAllowed =
       this.state.mode === 'wan' &&
       this.state.preferredWanEngine !== 'cloud-pipe' &&
@@ -1420,11 +1442,7 @@ export class WebRTCSession {
       hashScheme?: 'merkle-4m' | 'transport-only' | 'sha256';
     }>(CONTROL_BATCH_SIZE, CONTROL_BATCH_FLUSH_MS, (items) => {
       if (!this.batch || this.batch.batchId !== batchId) return;
-      try {
-        this.sendControl({ type: 'file-hash-batch', batchId, items });
-      } catch {
-        // Control channel will recover on reconnect.
-      }
+      this.sendRepeatableControl({ type: 'file-hash-batch', batchId, items });
     });
 
     const receivedBatchQueue = new ControlBatchQueue<{
@@ -1935,7 +1953,11 @@ export class WebRTCSession {
       : resolveFramedChunkSize(localSctpMax, undefined, preferredChunkSize);
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
     const maxLanesForBatch = isWebRtcWan ? WEBRTC_WAN_MAX_LANES : MAX_TURBO_LANES;
-    const requestedLanes = Math.max(1, Math.min(maxLanesForBatch, this.state.turboLanes));
+    const autoLanes = isWebRtcWan && !this.userCustomizedLanes;
+    const farLanes = this.deviceProfile.isMobile ? MOBILE_FAR_LANES : DESKTOP_FAR_LANES;
+    const requestedLanes = autoLanes
+      ? startingWebRtcLanes(lane0?.rttMs ?? null, farLanes)
+      : Math.max(1, Math.min(maxLanesForBatch, this.state.turboLanes));
     const useParallel = shouldOpenParallelLanes(totalBytes, requestedLanes);
     // Keep targetLanes >= active open lanes on Cloud Pipe / LAN TCP so UI never shows "4 / 1".
     const openCount = this.countOpenDataLanes();
@@ -2135,6 +2157,10 @@ export class WebRTCSession {
       batch.sequentialStream = isSequentialStream;
       batch.orderedChannels = effectiveOrderedChannels;
       batch.turboLanes = effectiveTurboLanes;
+      this.laneScaler =
+        autoLanes && useParallel && !isSequentialStream
+          ? new LaneScaler(this.deviceProfile.isMobile ? MOBILE_FAR_LANES : WEBRTC_MAX_LANES)
+          : null;
       batch.negotiatedChunkSize = negotiatedChunkSize;
       batch.files = files.map((file, idx) => ({
         ...manifest[idx],
@@ -3811,7 +3837,7 @@ export class WebRTCSession {
           hashScheme: event.hashScheme,
         });
         try {
-          this.sendControl({
+          this.sendRepeatableControl({
             type: 'file-hash',
             batchId: activeBatch.batchId,
             fileId: meta.id,
@@ -4311,7 +4337,7 @@ export class WebRTCSession {
           if (this.batch && this.batch.batchId === doneBatchId) {
             this.completeReceiverBatch(this.batch);
           }
-        }, 1500);
+        }, RECEIVER_COMPLETE_WAIT_MS);
       } else if (
         this.state.transferState === 'transferring' &&
         activeBatch.receiverCompletions.size >= activeBatch.files.length
@@ -4578,6 +4604,9 @@ export class WebRTCSession {
 
   private resetDispatchPipeline(): void {
     this.auxRetriesByLane.clear();
+    this.laneScaler = null;
+    if (this.stragglerTimer !== null) window.clearTimeout(this.stragglerTimer);
+    this.stragglerTimer = null;
     this.receiverHoldAtMs = 0;
     this.pendingDispatchQueue = [];
     this.pendingDispatchHead = 0;
@@ -5049,6 +5078,7 @@ export class WebRTCSession {
           const { totalDrained } = this.refreshSenderDrainedBytes(now);
           this.emitSenderTelemetry(this.batch, totalDrained, now, false);
           this.dispatchQueuedFrames();
+          this.fetchStragglers(this.batch);
         }
       },
       DRAIN_SAFETY_POLL_MS,
@@ -6219,14 +6249,16 @@ export class WebRTCSession {
     // The new channel counts from zero, and what the old one still held is lost.
     this.laneScheduler.dropLane(laneId);
 
-    const pc = new RTCPeerConnection(
-      buildRtcConfiguration(
+    const answererCertificate = isSenderOfferer ? null : getAnswererCertificate();
+    const pc = new RTCPeerConnection({
+      ...buildRtcConfiguration(
         this.state.mode,
         undefined,
         this.serverIceServers,
         laneId > 0,
       ),
-    );
+      ...(answererCertificate ? { certificates: [answererCertificate] } : {}),
+    });
     const speedTracker = createSpeedTracker();
     speedTracker.record(0, performance.now());
 
@@ -6259,6 +6291,10 @@ export class WebRTCSession {
     };
     this.lanes.set(laneId, lane);
     this.laneErrors.delete(laneId);
+    if (!isSenderOfferer && this.batch && !this.isLanTcpActive()) {
+      // The sender may add lanes beyond the number in its offer.
+      this.batch.turboLanes = Math.max(this.batch.turboLanes, laneId + 1);
+    }
 
     pc.onicecandidate = (event) => {
       if (epoch !== this.sessionEpoch || !event.candidate) return;
@@ -6663,8 +6699,13 @@ export class WebRTCSession {
     targetLane.signalChain = targetLane.signalChain
       .then(() => this.processLaneSignal(targetLane, signal, epoch))
       .catch((err) => {
-        if (epoch !== this.sessionEpoch) return;
-        console.warn('[Starlink][Lane] Signal handling failed:', { laneId, kind: signal.kind, err });
+        // A lane closed halfway through its handshake fails here; its replacement is unaffected.
+        if (epoch !== this.sessionEpoch || this.lanes.get(laneId) !== targetLane) return;
+        console.warn('[Starlink][Lane] Signal handling failed:', {
+          laneId,
+          kind: signal.kind,
+          reason: err instanceof Error ? err.message : String(err),
+        });
         if (laneId > 0 && signal.kind === 'sdp') {
           this.handleAuxiliaryLaneLost(laneId, 'Signaling failed');
         }
@@ -6701,10 +6742,10 @@ export class WebRTCSession {
       await this.flushPendingIce(lane);
 
       if (signal.description.type === 'offer' && this.state.role === 'receiver') {
-        const answer = await lane.pc.createAnswer();
-        await lane.pc.setLocalDescription(answer);
+        await lane.pc.setLocalDescription(await lane.pc.createAnswer());
         if (
           epoch !== this.sessionEpoch ||
+          this.lanes.get(lane.laneId) !== lane ||
           !lane.pc.localDescription ||
           !this.state.roomId ||
           !this.signaling?.isOpen
@@ -6859,7 +6900,7 @@ export class WebRTCSession {
     const meta = batch.files[fileIndex];
     const sha256 = batch.senderHashes.get(fileIndex);
     if (!meta || sha256 === undefined || batch.ackedFiles.has(fileIndex)) return;
-    this.trySendControl({
+    this.sendRepeatableControl({
       type: 'file-hash',
       batchId: batch.batchId,
       fileId: meta.id,
@@ -6871,6 +6912,25 @@ export class WebRTCSession {
 
   private completeReceiverBatch(completedBatch: ActiveBatchContext): void {
     completedBatch.receivedBatchQueue.flush();
+    this.lastReceipts = {
+      type: 'file-received-batch',
+      batchId: completedBatch.batchId,
+      items: completedBatch.files.map((meta, fileIndex) => {
+        const completion = completedBatch.receiverCompletions.get(fileIndex);
+        const compared =
+          completedBatch.verifyIntegrity &&
+          completion?.verificationSkipped !== true &&
+          completion?.hashScheme !== 'transport-only';
+        return {
+          fileId: meta.id,
+          fileIndex,
+          sha256: compared ? (completion?.sha256 ?? '') : '',
+          verified: true,
+          ...(completedBatch.verifyIntegrity ? {} : { skipped: true }),
+          ...(completion?.hashScheme ? { hashScheme: completion.hashScheme } : {}),
+        };
+      }),
+    };
     const flushed = completedBatch.ledger.flush(
       this.state.transfers,
       performance.now(),
@@ -7411,6 +7471,9 @@ export class WebRTCSession {
           lane.speedTracker.record(lane.bytesReceived, now);
           this.lastPayloadActivityMs = now;
           this.enqueueReceiverFrame(event.data);
+        } else if (typeof event.data === 'string') {
+          const msg = parseControlMessage(event.data);
+          if (msg && REPEATABLE_CONTROL_TYPES.has(msg.type)) this.handleControlMessage(msg);
         } else if (event.data instanceof Blob) {
           this.lastPayloadActivityMs = now;
           void event.data.arrayBuffer().then(
@@ -7510,22 +7573,25 @@ export class WebRTCSession {
     }
   }
 
-  private sendDebouncedSyncRequests(activeBatch: ActiveBatchContext, minIntervalMs: number): void {
+  private sendDebouncedSyncRequests(
+    activeBatch: ActiveBatchContext,
+    minIntervalMs: number,
+    maxFiles = Number.POSITIVE_INFINITY,
+  ): void {
     const now = performance.now();
+    let asked = 0;
     for (let i = 0; i < activeBatch.files.length; i += 1) {
       if (activeBatch.ackedFiles.has(i)) continue;
+      if (asked >= maxFiles) break;
+      asked += 1;
       const last = this.lastSyncRequestByFile.get(i) ?? 0;
       if (last > 0 && now - last < minIntervalMs) continue;
       this.lastSyncRequestByFile.set(i, now);
-      try {
-        this.sendControl({
-          type: 'sync-request',
-          batchId: activeBatch.batchId,
-          fileIndex: i,
-        });
-      } catch {
-        break;
-      }
+      this.sendRepeatableControl({
+        type: 'sync-request',
+        batchId: activeBatch.batchId,
+        fileIndex: i,
+      });
     }
   }
 
@@ -7542,8 +7608,15 @@ export class WebRTCSession {
     if (expanded.length === 0) return;
 
     const now = performance.now();
-    const graceMs = Math.max(4000, Math.round((this.state.telemetry.rttMs ?? 80) * 10));
+    const rttMs = this.state.telemetry.rttMs ?? 80;
     this.refreshSenderDrainedBytes(now);
+    // With idle lanes and nothing else to send, a repeated chunk costs nothing but waiting does.
+    const idleLanes = this.countIdleLanesAtEnd();
+    const atEnd = idleLanes > 0;
+    const graceMs = atEnd
+      ? Math.min(4000, Math.round(STRAGGLER_MIN_GRACE_MS + rttMs * 4))
+      : Math.max(4000, Math.round(rttMs * 10));
+    const maxChunks = atEnd ? idleLanes * STRAGGLER_CHUNKS_PER_IDLE_LANE : MAX_REQUEUE_EXPAND_CHUNKS;
     const highestEnqueuedChunks =
       meta.chunkSize > 0
         ? Math.ceil((activeBatch.enqueuedByFile[fileIndex] ?? 0) / meta.chunkSize)
@@ -7557,12 +7630,12 @@ export class WebRTCSession {
       const key = `${ref.fileIndex}:${ref.chunkIndex}`;
       if (this.pendingRequeueKeys.has(key) || this.pendingDispatchKeys.has(key)) continue;
       // The receiver also lists chunks that are simply still on their way.
-      if (this.laneScheduler.isAwaitingDelivery(ref.fileIndex, ref.chunkIndex, now, graceMs)) {
+      if (this.laneScheduler.isAwaitingDelivery(ref.fileIndex, ref.chunkIndex, now, graceMs, atEnd)) {
         continue;
       }
       this.pendingRequeueKeys.add(key);
       chunks.push(ref);
-      if (chunks.length >= MAX_REQUEUE_EXPAND_CHUNKS) break;
+      if (chunks.length >= maxChunks) break;
     }
 
     if (chunks.length > 0) {
@@ -8159,6 +8232,11 @@ export class WebRTCSession {
 
       case 'sync-request': {
         const activeBatch = this.batch;
+        if (!activeBatch && this.lastReceipts?.batchId === msg.batchId) {
+          const item = this.lastReceipts.items.find((i) => i.fileIndex === msg.fileIndex);
+          if (item) this.trySendControl({ ...this.lastReceipts, items: [item] });
+          return;
+        }
         if (!activeBatch || msg.batchId !== activeBatch.batchId) return;
         if (activeBatch.finalizedFiles.has(msg.fileIndex)) {
           this.tryFinalizeReceiverFile(activeBatch, msg.fileIndex);
@@ -8305,6 +8383,23 @@ export class WebRTCSession {
       throw new Error('Control channel is not open.');
     }
     channel.send(serialized);
+  }
+
+  /**
+   * The control channel shares lane 0's connection, so while that lane waits out a loss, so does
+   * every message on it. Messages that are safe to receive twice also go over an idle lane.
+   */
+  private sendRepeatableControl(message: ControlMessage): void {
+    this.trySendControl(message);
+    if (this.isLanTcpActive()) return;
+    const idle = this.getOpenDataLanes().find(
+      (lane) => lane.laneId > 0 && lane.dataChannel?.bufferedAmount === 0,
+    );
+    try {
+      idle?.dataChannel?.send(JSON.stringify(message));
+    } catch {
+      // The control channel still carries it.
+    }
   }
 
   private waitForControl<T extends ControlMessage = ControlMessage>(
@@ -8866,6 +8961,10 @@ export class WebRTCSession {
         lane.windowSampledAtMs = now;
       }
     }
+    if (this.state.role === 'sender' && activeBatch && !this.state.paused) {
+      this.scaleLanes(activeBatch, speedSnap.bytesPerSec, now, epoch);
+      this.fetchStragglers(activeBatch);
+    }
 
     if (this.state.role === 'sender' && activeBatch && !this.state.paused && this.state.chunkSizePreference === 'auto') {
       let maxBuffered = 0;
@@ -8956,7 +9055,11 @@ export class WebRTCSession {
         void this.reopenSingleAuxiliaryLane(laneId, epoch);
       }
       if (deadlock.allStalled || deadlock.primaryDeadlocked) {
+        // One stuck lane is no reason to leave a direct route that is still fast.
+        const flowingMbps =
+          (laneSamples.reduce((sum, l) => sum + l.speedBytesPerSec, 0) * 8) / 1_000_000;
         if (
+          (deadlock.allStalled || flowingMbps < WAN_AUTO_BOOST_MIN_MBPS) &&
           this.state.mode === 'wan' &&
           this.cloudPipeAvailable &&
           this.state.autoSpeedBoost &&
@@ -8966,9 +9069,9 @@ export class WebRTCSession {
           console.warn('[Starlink][DeadlockBreaker] All WebRTC lanes stalled; triggering Cloud Pipe boost.');
           void this.boostToCloudPipe();
         } else {
-          // Real recovery when Cloud Pipe is unavailable: clear drain watchers, drain queued
+          // Recover on WebRTC itself: clear drain watchers, drain queued
           // frames, send debounced BitSet sync-requests, and reopen missing auxiliary lanes.
-          console.warn('[Starlink][DeadlockBreaker] Attempting real recovery without Cloud Pipe.');
+          console.warn('[Starlink][DeadlockBreaker] Recovering on WebRTC.');
           for (const lane of this.getOpenDataLanes()) {
             this.cancelLaneDrain(lane);
           }
@@ -9110,6 +9213,53 @@ export class WebRTCSession {
       },
       transfers: nextTransfers,
     });
+  }
+
+  private scaleLanes(
+    activeBatch: ActiveBatchContext,
+    bytesPerSec: number,
+    now: number,
+    epoch: number,
+  ): void {
+    if (!this.laneScaler || this.state.transferState !== 'transferring') return;
+    const lanes = this.getOpenDataLanes();
+    const waiting = lanes.filter((lane) => (lane.dataChannel?.bufferedAmount ?? 0) > 0).length;
+    const target = this.laneScaler.next({
+      nowMs: now,
+      openLanes: lanes.length,
+      targetLanes: activeBatch.turboLanes,
+      bytesPerSec,
+      remainingBytes: activeBatch.totalBytes - activeBatch.drainedBytes,
+      linkLimited: this.receiverHoldAtMs === 0 && waiting * 2 > lanes.length,
+    });
+    if (target === null || !this.signaling?.isOpen) return;
+    console.info('[Starlink][Lane] Adding lanes:', { from: activeBatch.turboLanes, to: target });
+    activeBatch.turboLanes = target;
+    void this.openAuxiliaryTurboLanes(target, epoch);
+  }
+
+  /** Lanes with nothing left to send while the last chunks are still on their way. */
+  private countIdleLanesAtEnd(): number {
+    if (!this.workerAllFilesSent || this.pendingDispatchCount() > 0) return 0;
+    return this.getOpenDataLanes().filter((lane) => lane.dataChannel?.bufferedAmount === 0).length;
+  }
+
+  /**
+   * The last chunks can sit in a lane that is slow or waiting out a loss while the others have
+   * nothing left to do. Ask what is missing, so an idle lane can deliver it instead.
+   */
+  private fetchStragglers(activeBatch: ActiveBatchContext): void {
+    if (this.batch !== activeBatch || this.isLanTcpActive() || this.state.paused) return;
+    const { transferState, phase } = this.state;
+    if (phase !== 'connected') return;
+    if (transferState !== 'transferring' && transferState !== 'verifying') return;
+    if (this.receiverHoldAtMs > 0 || this.countIdleLanesAtEnd() === 0) return;
+    this.sendDebouncedSyncRequests(activeBatch, STRAGGLER_SYNC_MS, MAX_STRAGGLER_FILES);
+    if (this.stragglerTimer !== null) return;
+    this.stragglerTimer = window.setTimeout(() => {
+      this.stragglerTimer = null;
+      this.fetchStragglers(activeBatch);
+    }, STRAGGLER_SYNC_MS);
   }
 
   /** Every lane adds speed, so one that failed to open or dropped is offered again. */

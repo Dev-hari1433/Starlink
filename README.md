@@ -145,28 +145,34 @@ Every transport profile is tuned to prevent `dcSCTP` bufferbloat, UDP fragmentat
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **LAN pipe · Desktop** | `6` | `8` | `4 MB` | `8 MB` read-ahead | `2 MB` high / `1 MB` low | `256 MB` (`<= 8 MB` files) |
 | **LAN pipe · Mobile** | `4` | `8` | `1 MB` | `2 MB` read-ahead | `2 MB` high / `512 KB` low | `32 MB` (`<= 4 MB` files) |
-| **WebRTC · Desktop** | `4` | `6` | `4 MB` | `24 MB` | `3 MB` growing to `6 MB` | `256 MB` (`<= 8 MB` files) |
-| **WebRTC · Mobile** | `4` | `6` | `1 MB` | `12 MB` | `1.5 MB` growing to `3 MB` | `32 MB` (`<= 4 MB` files) |
+| **WebRTC · Desktop** | `4` nearby, `16` far | `16` | `4 MB` | `24 MB` | `512 KB` growing to `6 MB` | `256 MB` (`<= 8 MB` files) |
+| **WebRTC · Mobile** | `4` nearby, `8` far | `8` | `1 MB` | `12 MB` | `512 KB` growing to `3 MB` | `32 MB` (`<= 4 MB` files) |
 | **Turbo Relay** | `6` | `6` | `4 MB` | `8 MB` read-ahead | `2 MB` high / `1 MB` low | — |
 
 ### Routes and measured speed
 
-| Route | When it is used | Measured on one laptop, both browsers on the same machine |
-| :--- | :--- | :---: |
-| **Direct LAN · TCP Turbo** | **Same Wi-Fi**, app opened from a local server (`npm run dev:https` or `npm run start:lan`) | 290–410 Mbps |
-| **E2EE Turbo Relay** | **Anywhere**, when a [relay](relay/README.md) is configured and direct is blocked or slow | 260–365 Mbps |
-| **Direct WebRTC** | **Anywhere** by default, and **Same Wi-Fi** on a hosted site | 40–75 Mbps |
+Both browsers ran on the same machine, so each number includes sending *and* receiving.
 
-The laptop is a Ryzen 3 7320U. WebRTC there is limited by the browser's own CPU cost: a bare
-data channel with no app code reaches 45–60 Mbps, and more lanes or larger chunks do not help.
+| Route | When it is used | 4-core cloud server | Ryzen 3 7320U laptop (earlier version) |
+| :--- | :--- | :---: | :---: |
+| **Direct LAN · TCP Turbo** | **Same Wi-Fi**, app opened from a local server (`npm run dev:https` or `npm run start:lan`) | 510–530 Mbps | 290–410 Mbps |
+| **E2EE Turbo Relay** | **Anywhere**, when a [relay](relay/README.md) is configured and direct is blocked or slow | 425–495 Mbps | 260–365 Mbps |
+| **Direct WebRTC** | **Anywhere** by default, and **Same Wi-Fi** on a hosted site | 125–250 Mbps | 40–75 Mbps |
+
+Nearby, direct WebRTC is limited by the browser's own CPU cost: a bare data channel with no app
+code reaches 240–310 Mbps on that server and 45–60 Mbps on that laptop. Over the internet it is
+limited by distance. A browser speeds each connection up by a fixed step per round trip, so on an
+emulated 40 ms link 4 lanes reached 24–27 Mbps and 16 lanes 72–88 Mbps.
 Run `npm run test:e2e` to measure your own machine.
 
 Key transport safeguards:
 - **Zero fake speed spikes:** Sender speed and per-file progress track bytes that have left the device, and a closed lane's unsent buffer is subtracted again.
-- **Automatic promotion:** In **Auto**, a transfer over 10 MB moves to the relay if WebRTC cannot connect in 5 s, lands on TURN, or stays under 25 Mbps for 5 s. Only the byte ranges the receiver is missing are sent.
+- **Automatic promotion:** In **Auto**, a transfer over 10 MB moves to the relay if WebRTC cannot connect in 5 s, lands on TURN, or stays under 25 Mbps for 5 s. Only the byte ranges the receiver is missing are sent. One stuck lane does not count while the others stay fast.
 - **Chunk size:** `64 KB`, stepping the next transfer down to `32 KB` and `16 KB` above 180 ms RTT or on stalls.
+- **Automatic lanes:** Direct WebRTC starts with 4 lanes when the round trip is under 12 ms, otherwise with 16 (8 on phones). It then adds lanes only while each step makes the transfer at least 15% faster.
+- **No dead wait at the end:** Chunks stuck behind a slow lane are sent again over idle ones, and the receiver's requests for them do not have to queue behind that lane.
 - **Staggered auxiliary lanes:** Opens Lanes `1 → 2 → 3` progressively with `iceCandidatePoolSize: 2` on auxiliary connections so routers and NAT tables are never flooded with simultaneous offer storms.
-- **Active SCTP Deadlock Breaker:** If a lane holds `>= 512 KB` buffered with `0` bytes drained for `4s` and all lanes stall `< 1 MB/s`, Starlink triggers targeted requeue/recovery automatically.
+- **Active SCTP Deadlock Breaker:** If a lane holds `>= 128 KB` buffered with `0` bytes drained for `4s`, Starlink replaces that lane and sends only its missing chunks again.
 - **Smart on-the-fly compression:** Uses native `CompressionStream('deflate-raw')` for compressible content and automatically bypasses videos, archives, and images that do not shrink.
 
 ### 3-Tier Direct-to-Disk Receiver Engine
