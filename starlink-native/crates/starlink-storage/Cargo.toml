@@ -1,0 +1,25 @@
+[package]
+name = "starlink-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+starlink-protocol.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+postcard.workspace = true
+redb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+fs4.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "starlink-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Lets tests corrupt a block after it was hashed. Never enabled in the shipped binary.
+fault-injection = []
+
+[lints]
+workspace = true
+
+[dependencies]
+starlink-protocol.workspace = true
+starlink-storage.workspace = true
+starlink-transport.workspace = true
+starlink-discovery.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

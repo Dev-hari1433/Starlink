@@ -1,0 +1,676 @@
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use starlink_protocol::{
+    BLOCK_SIZE, BlockBitSet, ControlFrame, Digest, DigestLedger, Manifest, PeerAuth, ProtocolError,
+    TransferId, TransferPlan, hash_block,
+};
+use starlink_storage::{BlockSink, DiskSink, IncomingRecord, StorageError};
+use starlink_transport::{LaneRx, TransportError, TransportSession};
+use tokio::sync::mpsc;
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
+
+use crate::{
+    AcceptPolicy, NodeEvent, TransferError, TransferState,
+    link::Link,
+    node::Inner,
+    send::{MAX_RESENDS, STALL_TIMEOUT, apply_remote_pause, set_progress, unexpected},
+    transfer::{SessionEnd, Transfer},
+};
+
+/// Commit a checkpoint after this many bytes or this much time.
+const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const PREVIEW_FILES: usize = 10;
+
+enum Event {
+    Written { index: u32, digest: Digest },
+    Corrupt { index: u32 },
+    Committed(Result<(), Vec<(u32, Digest)>>),
+    Lost(String),
+    Failed(TransferError),
+}
+
+/// Receiver state that survives reconnects.
+pub(crate) struct ReceiveState {
+    wire_id: TransferId,
+    manifest: Arc<Manifest>,
+    plan: Arc<TransferPlan>,
+    sink: Arc<BlockSink>,
+    received: BlockBitSet,
+    ledger: DigestLedger,
+    /// Digests not yet in the checkpoint database.
+    uncommitted: Vec<(u32, Digest)>,
+    uncommitted_bytes: u64,
+    last_commit: Instant,
+    committing: bool,
+    events_tx: mpsc::UnboundedSender<Event>,
+    /// Unbounded, but every producer holds a pool slab, so at most a pool's
+    /// worth of events is ever queued.
+    events: mpsc::UnboundedReceiver<Event>,
+    /// Lanes and disk jobs; must be idle before files are renamed or removed.
+    jobs: TaskTracker,
+}
+
+impl ReceiveState {
+    fn new(
+        wire_id: TransferId,
+        manifest: Arc<Manifest>,
+        plan: Arc<TransferPlan>,
+        sink: BlockSink,
+        received: BlockBitSet,
+        ledger: DigestLedger,
+    ) -> Self {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let jobs = TaskTracker::new();
+        Self {
+            wire_id,
+            manifest,
+            plan,
+            sink: Arc::new(sink),
+            received,
+            ledger,
+            uncommitted: Vec::new(),
+            uncommitted_bytes: 0,
+            last_commit: Instant::now(),
+            committing: false,
+            events_tx,
+            events,
+            jobs,
+        }
+    }
+
+    fn record(&mut self, index: u32, digest: Digest) -> bool {
+        self.ledger.record(index, digest);
+        let fresh = self.received.insert(index);
+        if fresh {
+            self.uncommitted.push((index, digest));
+            self.uncommitted_bytes += self.plan.content_len(index);
+        }
+        fresh
+    }
+
+    /// Waits for all lanes and disk jobs of the ended session and keeps what
+    /// they managed to write.
+    pub async fn settle(&mut self) {
+        self.jobs.close();
+        self.jobs.wait().await;
+        self.jobs.reopen();
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Written { index, digest } => {
+                    self.record(index, digest);
+                }
+                Event::Committed(result) => self.committed(result),
+                Event::Corrupt { .. } | Event::Lost(_) | Event::Failed(_) => {}
+            }
+        }
+    }
+
+    fn committed(&mut self, result: Result<(), Vec<(u32, Digest)>>) {
+        self.committing = false;
+        if let Err(mut digests) = result {
+            // Keep them for the next attempt.
+            self.uncommitted.append(&mut digests);
+        }
+    }
+
+    fn commit_due(&self) -> bool {
+        !self.uncommitted.is_empty()
+            && (self.uncommitted_bytes >= CHECKPOINT_BYTES
+                || self.last_commit.elapsed() >= CHECKPOINT_INTERVAL)
+    }
+
+    /// Starts a background commit unless one is running.
+    fn commit(&mut self, node: &Arc<Inner>) {
+        if self.committing
+            || self.uncommitted.is_empty()
+            || matches!(*self.sink, BlockSink::Discard)
+        {
+            return;
+        }
+        self.committing = true;
+        self.last_commit = Instant::now();
+        self.uncommitted_bytes = 0;
+        let digests = std::mem::take(&mut self.uncommitted);
+        let received = self.received.clone();
+        let (store, sink, id) = (node.store.clone(), self.sink.clone(), self.wire_id);
+        let events = self.events_tx.clone();
+        self.jobs.spawn_blocking(move || {
+            // Data first, then the record that claims it.
+            let synced = match &*sink {
+                BlockSink::Disk(disk) => disk.sync_dirty(),
+                BlockSink::Discard => Ok(()),
+            };
+            let result = synced.and_then(|()| store.commit_progress(id, &received, &digests));
+            let _ = events.send(Event::Committed(result.map_err(|error| {
+                tracing::warn!(%error, "checkpoint commit failed");
+                digests
+            })));
+        });
+    }
+
+    /// Commits whatever is pending and waits for it.
+    pub async fn flush(&mut self, node: &Arc<Inner>) {
+        self.settle().await;
+        self.commit(node);
+        self.settle().await;
+    }
+
+    /// Removes part files and the checkpoint. Call `settle` first.
+    pub async fn discard(&self, node: &Arc<Inner>) {
+        if matches!(*self.sink, BlockSink::Discard) {
+            return;
+        }
+        let (store, sink, id) = (node.store.clone(), self.sink.clone(), self.wire_id);
+        let cleaned = node
+            .io
+            .run(move || {
+                // If the process dies here, the next start finishes the job.
+                store.mark_cancelled(id)?;
+                if let BlockSink::Disk(disk) = &*sink {
+                    disk.discard();
+                }
+                store.remove_incoming(id)
+            })
+            .await;
+        if let Err(error) = cleaned {
+            tracing::warn!(%error, "cleanup is incomplete and will be repeated at start-up");
+        }
+    }
+}
+
+/// Receives everything still missing over one connection.
+pub(crate) async fn run(
+    node: &Arc<Inner>,
+    transfer: &Arc<Transfer>,
+    slot: &mut Option<ReceiveState>,
+    link: &mut Link,
+) -> SessionEnd {
+    match session(node, transfer, slot, link).await {
+        Ok(end) | Err(end) => end,
+    }
+}
+
+async fn session(
+    node: &Arc<Inner>,
+    transfer: &Arc<Transfer>,
+    slot: &mut Option<ReceiveState>,
+    link: &mut Link,
+) -> Result<SessionEnd, SessionEnd> {
+    let (wire_id, manifest) = match link.recv().await? {
+        ControlFrame::TransferOffer {
+            transfer_id,
+            manifest,
+        } => (transfer_id, manifest),
+        ControlFrame::Cancel => return Ok(SessionEnd::PeerCancelled),
+        ControlFrame::Error { message } => return Err(TransferError::Remote(message).into()),
+        other => return Err(unexpected(&other)),
+    };
+    {
+        let mut known = crate::transfer::lock(&transfer.wire_id);
+        if known.is_some_and(|known| known != wire_id) {
+            return Err(TransferError::Protocol("transfer id changed".into()).into());
+        }
+        *known = Some(wire_id);
+    }
+    let state = match slot {
+        Some(state) if *state.manifest == manifest => state,
+        Some(_) => return Err(TransferError::Protocol("manifest changed".into()).into()),
+        None => {
+            if transfer.state() != TransferState::Reconnecting {
+                transfer.advance(TransferState::Offering)?;
+            }
+            slot.insert(prepare(node, transfer, wire_id, manifest, link).await?)
+        }
+    };
+    set_progress(transfer, &state.plan, &state.received);
+    transfer.note_resumed();
+    link.send(ControlFrame::TransferAccept {
+        transfer_id: wire_id,
+    })
+    .await?;
+    link.send(ControlFrame::BitSetSync {
+        received: state.received.clone(),
+    })
+    .await?;
+    if *transfer.paused.borrow() {
+        transfer.advance(TransferState::Paused)?;
+        link.send(ControlFrame::Pause).await?;
+    } else {
+        transfer.advance(TransferState::Transferring)?;
+    }
+    let root = receive_blocks(node, transfer, state, link).await?;
+    finalize(node, transfer, state, link, root).await
+}
+
+/// Decides about a new offer, or picks up its checkpoint.
+async fn prepare(
+    node: &Arc<Inner>,
+    transfer: &Arc<Transfer>,
+    wire_id: TransferId,
+    manifest: Manifest,
+    link: &mut Link,
+) -> Result<ReceiveState, SessionEnd> {
+    let peer = link.peer.clone();
+    let manifest = Arc::new(manifest);
+    let plan = Arc::new(TransferPlan::new(&manifest).map_err(TransferError::from)?);
+    let stats = &transfer.stats;
+    stats
+        .total_bytes
+        .store(plan.total_bytes(), Ordering::Relaxed);
+    stats
+        .total_blocks
+        .store(plan.total_blocks(), Ordering::Relaxed);
+    stats
+        .file_count
+        .store(manifest.files.len() as u32, Ordering::Relaxed);
+
+    if !node.config.discard_received
+        && let Some(state) = load_checkpoint(node, wire_id, &peer, &manifest, &plan).await?
+    {
+        return Ok(state);
+    }
+    if node.config.accept == AcceptPolicy::Ask {
+        transfer.emit(NodeEvent::OfferReceived {
+            transfer_id: transfer.id.clone(),
+            peer_id: peer.device_id.to_string(),
+            peer_name: peer.device_name.clone(),
+            file_count: manifest.files.len() as u32,
+            total_bytes: plan.total_bytes(),
+            preview: manifest
+                .files
+                .iter()
+                .take(PREVIEW_FILES)
+                .map(|file| file.path.clone())
+                .collect(),
+        });
+        let mut decision = transfer.offer_decision.subscribe();
+        let decided = link
+            .wait_for(async { decision.wait_for(Option::is_some).await.map(|value| *value) })
+            .await?;
+        match decided {
+            None => return Err(SessionEnd::PeerCancelled),
+            Some(Ok(Some(true))) => {}
+            Some(_) => {
+                let _ = link
+                    .send(ControlFrame::TransferReject {
+                        transfer_id: wire_id,
+                        reason: "declined by the user".into(),
+                    })
+                    .await;
+                return Err(SessionEnd::Cancelled);
+            }
+        }
+    }
+    let total = plan.total_blocks();
+    let sink = if node.config.discard_received {
+        BlockSink::Discard
+    } else {
+        let (manifest, plan) = (manifest.clone(), plan.clone());
+        let (store, out_dir) = (node.store.clone(), node.config.download_dir.clone());
+        node.io
+            .run(move || {
+                let record_manifest = manifest.as_ref().clone();
+                DiskSink::create(manifest, plan, &out_dir, |layout| {
+                    let record = IncomingRecord {
+                        peer_id: peer.device_id,
+                        peer_name: peer.device_name,
+                        manifest: record_manifest,
+                        layout: layout.clone(),
+                        cancelled: false,
+                    };
+                    store.insert_incoming(wire_id, &record, total)
+                })
+                .map(BlockSink::Disk)
+                .inspect_err(|_| {
+                    let _ = store.remove_incoming(wire_id);
+                })
+            })
+            .await
+            .map_err(TransferError::from)?
+    };
+    Ok(ReceiveState::new(
+        wire_id,
+        manifest,
+        plan,
+        sink,
+        BlockBitSet::new(total),
+        DigestLedger::new(total),
+    ))
+}
+
+async fn load_checkpoint(
+    node: &Arc<Inner>,
+    wire_id: TransferId,
+    peer: &PeerAuth,
+    manifest: &Arc<Manifest>,
+    plan: &Arc<TransferPlan>,
+) -> Result<Option<ReceiveState>, SessionEnd> {
+    let store = node.store.clone();
+    let loaded = node
+        .io
+        .run(move || store.load_incoming(wire_id))
+        .await
+        .map_err(TransferError::from)?;
+    let Some(checkpoint) = loaded else {
+        return Ok(None);
+    };
+    if checkpoint.record.peer_id != peer.device_id || checkpoint.record.manifest != **manifest {
+        return Err(TransferError::Protocol("transfer id is already in use".into()).into());
+    }
+    let mut slab = node
+        .pool
+        .acquire(BLOCK_SIZE)
+        .await
+        .map_err(TransferError::from)?;
+    let (manifest_ref, plan_ref) = (manifest.clone(), plan.clone());
+    let (sink, received, digests) = node
+        .io
+        .run(move || {
+            let sink = DiskSink::reopen(manifest_ref, plan_ref, checkpoint.record.layout);
+            let mut received = checkpoint.received;
+            // Trust, but verify: nothing on disk is believed without its hash.
+            sink.audit(&mut received, &checkpoint.digests, slab.as_mut())?;
+            Ok::<_, StorageError>((sink, received, checkpoint.digests))
+        })
+        .await
+        .map_err(TransferError::from)?;
+    let mut ledger = DigestLedger::new(plan.total_blocks());
+    for index in received.iter_set() {
+        if let Some(digest) = digests.get(index) {
+            ledger.record(index, digest);
+        }
+    }
+    tracing::info!(
+        have = received.count(),
+        total = plan.total_blocks(),
+        "resuming from checkpoint"
+    );
+    Ok(Some(ReceiveState::new(
+        wire_id,
+        manifest.clone(),
+        plan.clone(),
+        BlockSink::Disk(sink),
+        received,
+        ledger,
+    )))
+}
+
+/// Runs until every block is verified and the sender has announced its root.
+async fn receive_blocks(
+    node: &Arc<Inner>,
+    transfer: &Arc<Transfer>,
+    state: &mut ReceiveState,
+    link: &mut Link,
+) -> Result<Digest, SessionEnd> {
+    let _stop_lanes = spawn_lanes(node, transfer, state, link.session.clone());
+    let mut paused = transfer.paused.subscribe();
+    let mut peer_knows_paused = *paused.borrow_and_update();
+    let mut last_progress = Instant::now();
+    let mut ticks = tokio::time::interval(Duration::from_millis(250));
+    let mut damaged = 0u32;
+    let mut root = None;
+    loop {
+        if let Some(root) = root
+            && state.received.is_complete()
+        {
+            return Ok(root);
+        }
+        tokio::select! {
+            Some(event) = state.events.recv() => {
+                let mut acks = Vec::new();
+                let mut next = Some(event);
+                while let Some(event) = next {
+                    match event {
+                        Event::Written { index, digest } => {
+                            if state.record(index, digest) {
+                                let bytes = state.plan.content_len(index);
+                                transfer.stats.verified_blocks.fetch_add(1, Ordering::Relaxed);
+                                transfer.stats.verified_bytes.fetch_add(bytes, Ordering::Relaxed);
+                            }
+                            acks.push(index);
+                        }
+                        Event::Corrupt { index } => {
+                            tracing::warn!(index, "damaged block, requesting it again");
+                            transfer.stats.corrupt_blocks.fetch_add(1, Ordering::Relaxed);
+                            damaged += 1;
+                            if damaged > MAX_RESENDS {
+                                return Err(TransferError::Integrity(
+                                    "too many damaged blocks".into(),
+                                ).into());
+                            }
+                            link.send(ControlFrame::BlockResendRequest { block_index: index })
+                                .await?;
+                        }
+                        Event::Committed(result) => state.committed(result),
+                        Event::Lost(reason) => return Err(SessionEnd::Lost(reason)),
+                        Event::Failed(error) => return Err(error.into()),
+                    }
+                    next = state.events.try_recv().ok();
+                }
+                if !acks.is_empty() {
+                    last_progress = Instant::now();
+                    link.send(ControlFrame::BlockAck { indices: acks }).await?;
+                }
+                if state.commit_due() {
+                    state.commit(node);
+                }
+            }
+            frame = link.recv() => match frame? {
+                ControlFrame::Complete { root: announced } => root = Some(announced),
+                ControlFrame::Pause => {
+                    peer_knows_paused = true;
+                    apply_remote_pause(transfer, true)?;
+                }
+                ControlFrame::Resume => {
+                    peer_knows_paused = false;
+                    apply_remote_pause(transfer, false)?;
+                    link.send(ControlFrame::BitSetSync { received: state.received.clone() }).await?;
+                }
+                ControlFrame::Cancel => return Err(SessionEnd::PeerCancelled),
+                ControlFrame::Error { message } => {
+                    return Err(TransferError::Remote(message).into());
+                }
+                other => return Err(unexpected(&other)),
+            },
+            _ = paused.changed() => {
+                let now_paused = *paused.borrow_and_update();
+                if now_paused != peer_knows_paused {
+                    peer_knows_paused = now_paused;
+                    if now_paused {
+                        link.send(ControlFrame::Pause).await?;
+                    } else {
+                        link.send(ControlFrame::Resume).await?;
+                        link.send(ControlFrame::BitSetSync { received: state.received.clone() })
+                            .await?;
+                    }
+                }
+                if now_paused {
+                    state.commit(node);
+                }
+                last_progress = Instant::now();
+            }
+            _ = ticks.tick() => {
+                if state.commit_due() || *transfer.paused.borrow() {
+                    state.commit(node);
+                }
+                let idle_ok = *transfer.paused.borrow() || state.received.is_complete();
+                if !idle_ok && last_progress.elapsed() > STALL_TIMEOUT {
+                    return Err(SessionEnd::Lost("no progress".into()));
+                }
+            }
+        }
+    }
+}
+
+/// Checks the root, makes the files final and tells the sender.
+async fn finalize(
+    node: &Arc<Inner>,
+    transfer: &Arc<Transfer>,
+    state: &mut ReceiveState,
+    link: &mut Link,
+    announced: Digest,
+) -> Result<SessionEnd, SessionEnd> {
+    transfer.advance(TransferState::Verifying)?;
+    let started = Instant::now();
+    let root = state.ledger.root();
+    let verify = started.elapsed();
+    transfer
+        .stats
+        .verify_us
+        .store(verify.as_micros().max(1) as u64, Ordering::Relaxed);
+    if root != Some(announced) {
+        return Err(TransferError::Integrity("root hash mismatch".into()).into());
+    }
+    state.settle().await;
+    let started = Instant::now();
+    let mut saved = Vec::new();
+    if matches!(*state.sink, BlockSink::Disk(_)) {
+        let (sink, store, id) = (state.sink.clone(), node.store.clone(), state.wire_id);
+        let io = node.io.clone();
+        // Tracked, so a cancellation in this moment waits for the renames
+        // instead of deleting files underneath them.
+        let job = state.jobs.spawn(async move {
+            io.run(move || {
+                let paths = match &*sink {
+                    BlockSink::Disk(disk) => disk.finalize()?,
+                    BlockSink::Discard => Vec::new(),
+                };
+                store.remove_incoming(id)?;
+                Ok::<_, StorageError>(paths)
+            })
+            .await
+        });
+        saved = job
+            .await
+            .unwrap_or(Err(StorageError::WorkerFailed))
+            .map_err(TransferError::from)?;
+    }
+    transfer
+        .stats
+        .finalize_us
+        .store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    transfer.finish(
+        announced,
+        saved
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+    );
+    // The files are in place; losing the peer now changes nothing here.
+    let _ = link.send(ControlFrame::Complete { root: announced }).await;
+    Ok(SessionEnd::Completed)
+}
+
+/// Accepts data lanes and starts a reader on each. Dropping the guard stops all.
+fn spawn_lanes(
+    node: &Arc<Inner>,
+    transfer: &Arc<Transfer>,
+    state: &ReceiveState,
+    session: Arc<dyn TransportSession>,
+) -> DropGuard {
+    let stop = CancellationToken::new();
+    let context = LaneContext {
+        node: node.clone(),
+        transfer: transfer.clone(),
+        plan: state.plan.clone(),
+        sink: state.sink.clone(),
+        events: state.events_tx.clone(),
+        jobs: state.jobs.clone(),
+    };
+    let token = stop.clone();
+    state.jobs.spawn(async move {
+        let accept = async {
+            let mut open = 0;
+            while let Ok(Some(lane)) = session.next_recv_lane().await {
+                open += 1;
+                context.transfer.stats.lanes.store(open, Ordering::Relaxed);
+                let (context, token) = (context.clone(), token.clone());
+                context.jobs.clone().spawn(async move {
+                    tokio::select! {
+                        () = token.cancelled() => {}
+                        result = context.read_lane(lane) => if let Err(error) = result {
+                            let _ = context.events.send(error);
+                        }
+                    }
+                });
+            }
+        };
+        tokio::select! {
+            () = token.cancelled() => {}
+            () = accept => {}
+        }
+    });
+    stop.drop_guard()
+}
+
+#[derive(Clone)]
+struct LaneContext {
+    node: Arc<Inner>,
+    transfer: Arc<Transfer>,
+    plan: Arc<TransferPlan>,
+    sink: Arc<BlockSink>,
+    events: mpsc::UnboundedSender<Event>,
+    jobs: TaskTracker,
+}
+
+impl From<TransportError> for Event {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::Protocol(error) => error.into(),
+            other => Self::Lost(other.to_string()),
+        }
+    }
+}
+
+impl From<ProtocolError> for Event {
+    fn from(error: ProtocolError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl LaneContext {
+    async fn read_lane(&self, mut lane: LaneRx) -> Result<(), Event> {
+        while let Some(header) = lane.recv_header().await? {
+            let block = self.plan.block(header.block_index)?;
+            header.check(&block)?;
+            let mut slab = self
+                .node
+                .pool
+                .acquire(block.payload_len as usize)
+                .await
+                .map_err(|error| Event::Failed(error.into()))?;
+            let digest = lane.recv_payload(slab.as_mut()).await?;
+            self.transfer
+                .stats
+                .wire_bytes
+                .fetch_add(slab.len() as u64, Ordering::Relaxed);
+            // Verified and written off the network threads, while this lane
+            // already reads the next block.
+            let (io, sink, events) = (self.node.io.clone(), self.sink.clone(), self.events.clone());
+            let index = header.block_index;
+            self.jobs.spawn(async move {
+                let result = io
+                    .run(move || {
+                        if hash_block(slab.as_ref()) != digest {
+                            return Err(StorageError::CorruptBlock(index));
+                        }
+                        sink.write_block(index, slab.as_ref())
+                    })
+                    .await;
+                let _ = events.send(match result {
+                    Ok(()) => Event::Written { index, digest },
+                    Err(StorageError::CorruptBlock(_)) => Event::Corrupt { index },
+                    Err(error) => Event::Failed(error.into()),
+                });
+            });
+        }
+        Ok(())
+    }
+}
