@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -116,6 +116,7 @@ impl SlidingRate {
 /// Publishes telemetry until the node shuts down.
 pub(crate) async fn run(node: Arc<Inner>) {
     let mut rates: HashMap<String, SlidingRate> = HashMap::new();
+    let mut reported: HashSet<String> = HashSet::new();
     let mut kinds: HashMap<String, TransportKind> = HashMap::new();
     let mut ticks = tokio::time::interval(TELEMETRY_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -128,10 +129,12 @@ pub(crate) async fn run(node: Arc<Inner>) {
         for transfer in node.all_transfers() {
             let snapshot = transfer.snapshot();
             let ended = snapshot.state.is_terminal();
-            if ended && rates.remove(&transfer.id).is_none() {
-                continue;
-            }
             if ended {
+                // Also for a transfer too quick to be seen while it ran.
+                if !reported.insert(transfer.id.clone()) {
+                    continue;
+                }
+                rates.remove(&transfer.id);
                 kinds.remove(&transfer.id);
             } else if transfer.active_lanes() > 0
                 && let Some(current) = snapshot.transport

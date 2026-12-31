@@ -131,11 +131,26 @@ pub(crate) struct RouteInfo {
     pub rtt_ms: Option<f64>,
 }
 
+impl ActiveSession {
+    fn route(&self) -> RouteInfo {
+        let path = self.session.path();
+        let measured = self.rtt_us.load(Ordering::Relaxed);
+        RouteInfo {
+            remote: path.remote,
+            rtt_ms: path
+                .rtt
+                .map(|rtt| rtt.as_secs_f64() * 1e3)
+                .or_else(|| (measured > 0).then_some(measured as f64 / 1e3)),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Details {
     peer: Option<PeerAuth>,
     active: Option<ActiveSession>,
     last_transport: Option<TransportKind>,
+    last_route: Option<RouteInfo>,
     clock: Clock,
     root: Option<Digest>,
     saved_paths: Vec<String>,
@@ -275,7 +290,10 @@ impl Transfer {
 
     pub fn detach(&self) {
         self.stats.lanes.store(0, Ordering::Relaxed);
-        lock(&self.details).active = None;
+        let mut details = lock(&self.details);
+        if let Some(active) = details.active.take() {
+            details.last_route = Some(active.route());
+        }
     }
 
     pub fn finish(&self, root: Digest, saved_paths: Vec<String>) {
@@ -331,17 +349,14 @@ impl Transfer {
         }
     }
 
+    /// The route in use, or the last one after the transfer ended.
     pub fn route_info(&self) -> Option<RouteInfo> {
-        let active = lock(&self.details).active.clone()?;
-        let path = active.session.path();
-        let measured = active.rtt_us.load(Ordering::Relaxed);
-        Some(RouteInfo {
-            remote: path.remote,
-            rtt_ms: path
-                .rtt
-                .map(|rtt| rtt.as_secs_f64() * 1e3)
-                .or_else(|| (measured > 0).then_some(measured as f64 / 1e3)),
-        })
+        let ended = self.state().is_terminal();
+        let details = lock(&self.details);
+        match &details.active {
+            Some(active) => Some(active.route()),
+            None => details.last_route.clone().filter(|_| ended),
+        }
     }
 
     pub fn snapshot(&self) -> TransferSnapshot {

@@ -19,7 +19,8 @@ Pod::Spec.new do |s|
   s.source_files = 'Classes/**/*'
   s.dependency 'Flutter'
   # What the network crates below the engine call.
-  s.frameworks = 'CoreFoundation', 'Security', 'SystemConfiguration'
+  s.frameworks = 'CoreFoundation', 'Security', 'SystemConfiguration', 'Network'
+  s.libraries = 'resolv'
   s.platform = :ios, '11.0'
 
   # Flutter.framework does not contain a i386 slice.
