@@ -28,13 +28,21 @@ Future<void> _until(WidgetTester tester, Finder finder) async {
   await tester.pump(const Duration(milliseconds: 400));
 }
 
+/// Scrolls to it first, as a person on a small phone would.
+Future<void> _tap(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.tap(finder);
+}
+
 void main() {
+  WidgetController.hitTestWarningShouldBeFatal = true;
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('another device sends a file to this app', (tester) async {
     await app.main(const []);
     await _until(tester, find.text('Show my QR code'));
-    await tester.tap(find.text('Show my QR code'));
+    await _tap(tester, find.text('Show my QR code'));
     await _until(tester, find.byType(TicketQr));
     final link = tester.widget<TicketQr>(find.byType(TicketQr)).data;
 
@@ -63,12 +71,11 @@ void main() {
 
     await _until(tester, find.text('Accept'));
     expect(find.textContaining('Test phone'), findsWidgets);
-    await tester.tap(find.text('Accept'));
-    final status = find.byKey(const Key('transfer-status'));
-    if (status.evaluate().isEmpty &&
-        find.text('Transfers').evaluate().isNotEmpty) {
-      await tester.tap(find.text('Transfers').last);
+    await _tap(tester, find.text('Accept'));
+    while (find.text('Accept').evaluate().isNotEmpty) {
+      await tester.pump(const Duration(milliseconds: 100));
     }
+    await tester.tap(find.text('Transfers').last);
     await _until(tester, find.textContaining('Received', findRichText: true));
 
     final paths = await peer.watchTransfers().firstWhere(
