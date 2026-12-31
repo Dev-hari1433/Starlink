@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, Copy } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 interface LandingFooterProps {
-  onEnterApp: (tab: HeaderTab) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 const WORDMARK_LETTERS = ['S', 't', 'a', 'r', 'l', 'i', 'n', 'k'];
@@ -148,7 +148,6 @@ export function LandingFooter({ onEnterApp }: LandingFooterProps) {
                   Receive Files
                 </button>
               </li>
-              <li><a href="#check">Join With Code</a></li>
               <li><a href="#mb-cta">Quick Start</a></li>
             </ul>
           </div>

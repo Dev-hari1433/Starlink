@@ -1,19 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
-import { isValidRoomId, normalizeRoomId } from '../../lib/pairing.js';
-import type { HeaderTab } from '../Header.js';
 
-interface LandingCtaBandProps {
-  onEnterApp: (tab: HeaderTab, pairingInput?: string) => void;
-}
-
-export function LandingCtaBand({ onEnterApp }: LandingCtaBandProps) {
-  const [joinValue, setJoinValue] = useState('');
+export function LandingCtaBand() {
   const [inView, setInView] = useState(false);
   const secRef = useRef<HTMLElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
-
-  const looksReady = isValidRoomId(normalizeRoomId(joinValue)) || joinValue.includes('/r/');
 
   useEffect(() => {
     const sec = secRef.current;
@@ -74,12 +64,6 @@ export function LandingCtaBand({ onEnterApp }: LandingCtaBandProps) {
     el.style.setProperty('--cm-ry', '0deg');
   };
 
-  const handleJoin = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = joinValue.trim();
-    onEnterApp('receive', cleaned || undefined);
-  };
-
   return (
     <section
       id="mb-cta"
@@ -118,67 +102,13 @@ export function LandingCtaBand({ onEnterApp }: LandingCtaBandProps) {
               </span>
             </h2>
             <p className="cm-lede">
-              Start a private transfer in seconds, or paste a 6-character code or link below to receive files straight to your device.
+              Starlink is moving out of the browser and into its own app. It is being built now and is not ready to download yet.
             </p>
           </div>
 
           <div className="cm-divider" aria-hidden="true" />
 
-          <form onSubmit={handleJoin}>
-            <div className="cm-grid">
-              <label className="cm-f">
-                <span>Share link or 6-character room code</span>
-                <span className="cm-input-wrap">
-                  <input
-                    type="text"
-                    value={joinValue}
-                    onChange={(e) => setJoinValue(e.target.value)}
-                    placeholder="7WJLK9 or https://.../r/..."
-                    autoCapitalize="characters"
-                    autoCorrect="off"
-                    spellCheck={false}
-                  />
-                  <span className="cm-input-beam" aria-hidden="true" />
-                </span>
-              </label>
-
-              <div className="cm-f">
-                <span>Transfer mode</span>
-                <div className="cm-mode-val">
-                  <span className="cm-live-dot" aria-hidden="true" />
-                  <span>{looksReady ? 'Valid target detected' : 'Auto-detected from link'}</span>
-                </div>
-              </div>
-
-              <div className="cm-actions">
-                <button
-                  type="submit"
-                  className={`cm-btn-white${looksReady ? ' is-ready' : ''}`}
-                >
-                  <span className="cm-roll">
-                    <span>
-                      <span>{joinValue.trim() ? 'Receive now' : 'Receive files'}</span>
-                      <span aria-hidden="true">{joinValue.trim() ? 'Receive now' : 'Receive files'}</span>
-                    </span>
-                  </span>
-                  <span className="cm-btn-arr" aria-hidden="true">
-                    <ArrowRight size={15} strokeWidth={2.2} />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="cm-btn-ghost"
-                  onClick={() => onEnterApp('send')}
-                >
-                  Send files
-                </button>
-              </div>
-            </div>
-
-            <p className="cm-foot-note">
-              Zero cloud storage. No sign-up. Secret keys stay strictly inside your browser.
-            </p>
-          </form>
+          <p className="cm-foot-note">Zero cloud storage. No sign-up.</p>
         </div>
       </div>
     </section>

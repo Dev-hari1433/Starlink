@@ -1,5 +1,5 @@
 import { ArrowRight } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 const ANSWERS = [
   {
@@ -25,7 +25,7 @@ const ANSWERS = [
 ];
 
 interface LandingFaqProps {
-  onEnterApp: (tab: HeaderTab) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 export function LandingFaq({ onEnterApp }: LandingFaqProps) {

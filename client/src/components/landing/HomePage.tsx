@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 import { LandingChapters } from './LandingChapters.js';
 import { LandingCtaBand } from './LandingCtaBand.js';
 import { LandingFaq } from './LandingFaq.js';
@@ -15,7 +15,7 @@ import { useMeridianMotion } from './useMeridianMotion.js';
 import './meridian-landing.css';
 
 interface HomePageProps {
-  onEnterApp: (tab: HeaderTab, pairingInput?: string) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 export function HomePage({ onEnterApp }: HomePageProps) {
@@ -34,7 +34,7 @@ export function HomePage({ onEnterApp }: HomePageProps) {
         <LandingMarquee onEnterApp={onEnterApp} />
         <LandingSteps />
         <LandingFaq onEnterApp={onEnterApp} />
-        <LandingCtaBand onEnterApp={onEnterApp} />
+        <LandingCtaBand />
       </main>
       <LandingFooter onEnterApp={onEnterApp} />
     </div>
