@@ -5,13 +5,11 @@
 Pod::Spec.new do |s|
   s.name             = 'starlink_ffi'
   s.version          = '0.0.1'
-  s.summary          = 'A new Flutter FFI plugin project.'
-  s.description      = <<-DESC
-A new Flutter FFI plugin project.
-                       DESC
-  s.homepage         = 'http://example.com'
+  s.summary          = 'The Starlink engine for the app.'
+  s.description      = 'Builds the Rust crate starlink-ffi into the app.'
+  s.homepage         = 'https://github.com/Dev-hari1433/Starlink'
   s.license          = { :file => '../LICENSE' }
-  s.author           = { 'Your Company' => 'email@example.com' }
+  s.author           = 'Starlink'
 
   # This will ensure the source files in Classes/ are included in the native
   # builds of apps using this FFI plugin. Podspec does not support relative
@@ -20,6 +18,8 @@ A new Flutter FFI plugin project.
   s.source           = { :path => '.' }
   s.source_files = 'Classes/**/*'
   s.dependency 'Flutter'
+  # What the network crates below the engine call.
+  s.frameworks = 'CoreFoundation', 'Security', 'SystemConfiguration'
   s.platform = :ios, '11.0'
 
   # Flutter.framework does not contain a i386 slice.
