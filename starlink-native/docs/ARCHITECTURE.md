@@ -205,17 +205,17 @@ sender and receiver in one process over loopback, on a shared cloud container
 
 | Case | Gbps | MB/s | Gbps incl. sync | Verification ms | Peak slab pool MiB |
 |---|---|---|---|---|---|
-| LAN TCP + TLS 1.3, disk to disk | 10.77 | 1346 | 10.71 | 0.034 | 64 |
-| iroh QUIC, disk to disk | 3.51 | 438 | 3.49 | 0.012 | 64 |
-| LAN TCP + TLS 1.3, 1,000 files | 10.12 | 1265 | 4.80 | 0.007 | 56 |
-| iroh QUIC, 1,000 files | 3.06 | 383 | 2.23 | 0.009 | 64 |
-| LAN TCP + TLS 1.3, RAM to RAM | 14.60 | 1825 | 14.60 | 0.046 | 56 |
-| iroh QUIC, RAM to RAM | 3.58 | 448 | 3.58 | 0.013 | 64 |
+| LAN TCP + TLS 1.3, disk to disk | 14.46 | 1808 | 14.26 | 0.009 | 64 |
+| iroh QUIC, disk to disk | 4.04 | 505 | 4.02 | 0.018 | 64 |
+| LAN TCP + TLS 1.3, 1,000 files | 11.08 | 1385 | 5.36 | 0.008 | 56 |
+| iroh QUIC, 1,000 files | 3.52 | 441 | 2.54 | 0.006 | 64 |
+| LAN TCP + TLS 1.3, RAM to RAM | 17.83 | 2229 | 17.83 | 0.019 | 56 |
+| iroh QUIC, RAM to RAM | 4.31 | 539 | 4.31 | 0.014 | 64 |
 
 * Speed is counted from the first payload byte to the last verified, written block.
   "Incl. sync" also waits for the device flush and the renames.
 * Source files are read through the operating system's cache.
-* A plain single-threaded write and sync of 1 GiB reached 10.04 Gbps on the same
+* A plain single-threaded write and sync of 1 GiB reached 10.83 Gbps on the same
   machine. Results vary by around 40 % between runs because the host is shared.
 * Peak memory of the separate CLI processes: 109 MiB sending and 117 MiB receiving
   100 MB; 111 MiB and 140 MiB for 8 GB.
@@ -225,11 +225,14 @@ its slowest link: about 0.94 Gbps on gigabit Ethernet, usually less on Wi-Fi.
 
 ## Tests
 
-`cargo test --workspace --release` runs unit tests and eight end-to-end tests
+`cargo test --workspace --release` runs unit tests and twelve end-to-end tests
 (`crates/starlink-cli/tests/e2e.rs`) over real encrypted connections, including a
 receiver process that is killed and restarted. The bit-flip test uses the
 `fault-injection` feature, which release builds of the program do not contain.
+`-- --ignored` adds a transfer over the public relay.
 
-Tested on Linux x86-64. The code also passes `cargo clippy` for
-`x86_64-pc-windows-gnu` and `cargo check` with Rust 1.91, but it has not been run on
-Windows, macOS, Android or iOS, nor through a real NAT or relay.
+`.github/workflows/ci.yml` runs all of it on Linux and Windows, sends a file from a
+Windows machine to a Linux machine over the internet, and builds and tests the app
+on every platform. Android runs in an emulator; iOS is only compiled.
+
+Not covered: phones and computers on real Wi-Fi, mobile networks, and a real iPhone.
