@@ -48,7 +48,11 @@ Future<AppModel?> _start(List<String> arguments) async {
     platform = desktop = DesktopPlatform();
     name = Platform.localHostname;
     final folder = await getDownloadsDirectory();
-    downloads = '${(folder ?? support).path}${Platform.pathSeparator}Starlink';
+    // Linux without desktop folders has no answer.
+    final home = Platform.environment['HOME'];
+    final base =
+        folder?.path ?? (home == null ? support.path : '$home/Downloads');
+    downloads = '$base${Platform.pathSeparator}Starlink';
     arguments = paths;
   } else {
     final mobile = MobilePlatform();

@@ -13,9 +13,9 @@ protocol version 1 as implemented in this workspace.
 | `starlink-discovery` | mDNS, tickets, 6-character codes. |
 | `starlink-core` | `StarlinkNode`: transfer state machine, controls, events, telemetry. The only crate an app needs. |
 | `starlink-cli` | The `starlink` program, the benchmark and the end-to-end tests. |
+| `starlink-ffi` | `flutter_rust_bridge` 2.13 bindings of `starlink-core` for the app in `app/`. |
 
-`starlink-core` exposes flat structs and enums, string ids and
-`tokio::sync::broadcast` streams, so `flutter_rust_bridge` can bind to it as is.
+The app is described in `app/README.md`.
 
 ## Using the CLI
 
@@ -29,6 +29,7 @@ starlink receive --out ~/Downloads             # waits; prints its own ticket
 starlink send video.mp4 --to <TICKET or DEVICE ID>
 
 starlink discover
+starlink doctor                                # adapters, relay, NAT, storage
 starlink bench --size-mb 1024 --transport all --disk
 ```
 
@@ -179,6 +180,22 @@ state except `Completed` can move to `Cancelled` or (unless already cancelled)
   Windows names or control characters.
 * **Not hidden**: mDNS shows the device name and a tag derived from an active code to
   the local network; relays see device ids, addresses and traffic volume.
+
+* **Limits on what a peer may send**: list and text lengths are capped while they are
+  decoded (`starlink-protocol/src/bounded.rs`), before memory is reserved for them.
+
+## Networks and devices
+
+* **Adapters** are classified (`starlink-discovery/src/nic.rs`). WSL, Hyper-V, Docker,
+  VirtualBox, VMware and link-local addresses never enter a ticket, unless the adapter
+  carries the default route. LAN TCP is offered on private addresses only.
+* **Path**: a QUIC transfer may start over a relay and move to a direct path. Telemetry
+  names the current one (`LAN Kernel TCP`, `QUIC Direct P2P`, `QUIC Relay`) and
+  `PathChanged` reports each move.
+* **Mobile profile** (`RuntimeProfile::Mobile`): 24 MiB of buffers, 2 I/O threads and
+  smaller QUIC windows.
+* **Windows**: part files are sparse, and renames are retried while a virus scanner or
+  the search index holds the file.
 
 ## Measured performance
 

@@ -20,6 +20,7 @@ class _ConnectPanelState extends State<ConnectPanel> {
   String? _error;
   String? _inbox;
   bool _busy = false;
+  bool _makingTicket = false;
 
   @override
   void dispose() {
@@ -50,11 +51,15 @@ class _ConnectPanelState extends State<ConnectPanel> {
   Future<void> _toggleInbox() async {
     if (_inbox != null) return setState(() => _inbox = null);
     final model = AppScope.of(context);
+    // Finding the way in from the internet can take a few seconds.
+    setState(() => _makingTicket = true);
     try {
       final ticket = await model.engine.receiveTicket();
       if (mounted) setState(() => _inbox = inboxLink(ticket));
     } on Object catch (error) {
       model.say(readableError(error));
+    } finally {
+      if (mounted) setState(() => _makingTicket = false);
     }
   }
 
@@ -108,8 +113,13 @@ class _ConnectPanelState extends State<ConnectPanel> {
                   label: const Text('Scan'),
                 ),
               OutlinedButton.icon(
-                onPressed: _toggleInbox,
-                icon: const Icon(Icons.qr_code_2, size: 18),
+                onPressed: _makingTicket ? null : _toggleInbox,
+                icon: _makingTicket
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.qr_code_2, size: 18),
                 label: Text(inbox == null ? 'Show my QR code' : 'Hide QR code'),
               ),
             ],

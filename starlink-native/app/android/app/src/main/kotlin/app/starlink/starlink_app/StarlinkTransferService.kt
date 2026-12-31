@@ -95,6 +95,11 @@ class StarlinkTransferService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // The transfer may have ended while Android was starting this service.
+        if (intent != null && !status.active) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         holdLocks()
         return START_STICKY
     }

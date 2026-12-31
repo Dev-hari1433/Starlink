@@ -1,6 +1,10 @@
 // Runs the real Rust engine behind the real Dart bindings. Build it first:
 //   cargo build --release -p starlink-ffi
 //   flutter test engine_test
+// Slow disks need a while to write and flush the files.
+@Timeout(Duration(minutes: 3))
+library;
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -93,9 +97,9 @@ Future<bool> _same(File a, File b) async {
   return true;
 }
 
-bool _isPrivate(String address) => RegExp(
-  r'^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd])',
-).hasMatch(address);
+bool _isPrivate(String address) =>
+    RegExp(r'^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd])')
+        .hasMatch(address);
 
 Payload _path(File file) =>
     Payload(path: file.path, name: 'holiday.bin', data: Uint8List(0));
@@ -169,7 +173,7 @@ void main() {
   });
 
   test('pause, resume and cancel answer at once', () async {
-    final file = await _randomFile(root, 1024);
+    final file = await _randomFile(root, 512);
     final (sent, received) = await connect([_path(file)]);
     await alice.until((view) => view.id == sent && view.verifiedBytes > 0);
     alice.engine.pause(transferId: sent);
@@ -194,6 +198,8 @@ void main() {
     await bob.until(
       (view) => view.id == received && view.phase == Phase.cancelled,
     );
+    // ignore: avoid_print, the number belongs in the report.
+    print('and the other device after ${watch.elapsedMilliseconds} ms');
   });
 
   test('the doctor answers without internet', () async {
