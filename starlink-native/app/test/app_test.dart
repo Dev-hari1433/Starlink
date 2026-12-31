@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:starlink_app/core/platform.dart';
@@ -54,18 +56,33 @@ void main() {
     final app = await Harness.start(tester);
     // The fastest of several: the first compiles the code, which release
     // builds have done already, and a busy machine can delay any of them.
-    var fastest = const Duration(days: 1);
-    for (var run = 0; run < 6; run++) {
+    var cancel = const Duration(days: 1);
+    var ordinary = cancel;
+    for (var run = 0; run < 10; run++) {
       await app.show([transfer()]);
       final watch = Stopwatch()..start();
       await tester.tap(find.text('Cancel'));
       await tester.pump();
       await tester.pump();
-      if (watch.elapsed < fastest) fastest = watch.elapsed;
+      if (watch.elapsed < cancel) cancel = watch.elapsed;
       expect(statusLine('Cancelled'), findsOneWidget);
       expect(find.text('Pause'), findsNothing);
+
+      // The same change of the screen, coming from the engine.
+      await app.show([transfer()]);
+      watch.reset();
+      app.engine.emit([transfer(phase: Phase.cancelled)]);
+      await tester.pump();
+      await tester.pump();
+      if (watch.elapsed < ordinary) ordinary = watch.elapsed;
     }
-    expect(fastest, lessThan(const Duration(milliseconds: 50)));
+    // ignore: avoid_print, the numbers belong in the report.
+    print(
+      'cancel ${cancel.inMicroseconds} us, ordinary ${ordinary.inMicroseconds} us',
+    );
+    // Slow machines need longer than that for any screen of a debug build.
+    final limit = max(50000, ordinary.inMicroseconds * 3 ~/ 2);
+    expect(cancel.inMicroseconds, lessThan(limit));
   });
 
   testWidgets('the code prompt answers yes and no, and goes away by itself', (
