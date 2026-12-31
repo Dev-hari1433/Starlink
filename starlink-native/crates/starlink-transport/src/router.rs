@@ -1,0 +1,306 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use starlink_protocol::DeviceIdentity;
+use tokio::sync::mpsc;
+
+use crate::{
+    AuthenticatedSession, PeerAddr, RelayPolicy, TransportError, TransportMode,
+    quic::IrohQuicTransport,
+    tcp::{LanTcpTransport, local_lan_ips},
+};
+
+/// If QUIC wins the race, LAN TCP still gets this long to take over.
+const LAN_GRACE: Duration = Duration::from_millis(750);
+/// Sessions authenticated but not yet picked up by the application.
+const READY_BACKLOG: usize = 16;
+
+/// How this device takes part in the network.
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub device_name: String,
+    /// Which engines listen; `Auto` runs both.
+    pub mode: TransportMode,
+    /// `0` picks a free port.
+    pub lan_port: u16,
+    pub relays: RelayPolicy,
+    /// Also advertise loopback addresses, for peers on the same machine.
+    pub advertise_loopback: bool,
+}
+
+/// Owns both engines and chooses one per connection.
+#[derive(Debug)]
+pub struct TransportRouter {
+    config: RouterConfig,
+    tcp: Option<LanTcpTransport>,
+    quic: Option<IrohQuicTransport>,
+}
+
+impl TransportRouter {
+    /// Starts the configured engines. Authenticated incoming sessions of either
+    /// engine arrive on the returned channel.
+    pub async fn bind(
+        identity: Arc<DeviceIdentity>,
+        config: RouterConfig,
+    ) -> Result<(Self, mpsc::Receiver<AuthenticatedSession>), TransportError> {
+        crate::install_crypto_provider();
+        let (ready_tx, ready_rx) = mpsc::channel(READY_BACKLOG);
+        let tcp = if config.mode == TransportMode::QuicOnly {
+            None
+        } else {
+            let transport = LanTcpTransport::bind(
+                identity.clone(),
+                config.device_name.clone(),
+                config.lan_port,
+                ready_tx.clone(),
+            );
+            Some(transport.await?)
+        };
+        let quic = if config.mode == TransportMode::LanTcpOnly {
+            None
+        } else {
+            let transport = IrohQuicTransport::bind(
+                identity,
+                config.device_name.clone(),
+                &config.relays,
+                ready_tx,
+            );
+            Some(transport.await?)
+        };
+        Ok((Self { config, tcp, quic }, ready_rx))
+    }
+
+    pub fn lan_port(&self) -> Option<u16> {
+        self.tcp.as_ref().map(LanTcpTransport::port)
+    }
+
+    /// Local UDP port of the QUIC engine.
+    pub fn quic_port(&self) -> Option<u16> {
+        let sockets = self.quic.as_ref()?.bound_sockets();
+        sockets
+            .iter()
+            .find(|socket| socket.is_ipv4())
+            .or(sockets.first())
+            .map(SocketAddr::port)
+    }
+
+    /// Addresses where the LAN engine can be reached right now.
+    pub fn lan_addrs(&self) -> Vec<SocketAddr> {
+        let Some(port) = self.lan_port() else {
+            return Vec::new();
+        };
+        local_lan_ips(self.config.advertise_loopback)
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    }
+
+    /// Direct QUIC addresses and home relay to put into a ticket.
+    pub async fn quic_route(&self) -> (Vec<SocketAddr>, Option<String>) {
+        let Some(quic) = &self.quic else {
+            return (Vec::new(), None);
+        };
+        let (mut addrs, relay) = quic.advertised().await;
+        if self.config.advertise_loopback {
+            for socket in quic.bound_sockets() {
+                if socket.is_ipv4() {
+                    addrs.push(SocketAddr::from(([127, 0, 0, 1], socket.port())));
+                }
+            }
+        }
+        (addrs, relay)
+    }
+
+    /// Connects with the preferred engine for this peer.
+    pub async fn connect(
+        &self,
+        peer: &PeerAddr,
+        mode: TransportMode,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        match mode {
+            TransportMode::LanTcpOnly => self.connect_lan(peer, lanes).await,
+            TransportMode::QuicOnly => self.connect_quic(peer).await,
+            TransportMode::Auto => self.race(peer, lanes).await,
+        }
+    }
+
+    async fn connect_lan(
+        &self,
+        peer: &PeerAddr,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        match &self.tcp {
+            Some(tcp) => tcp.connect(&peer.lan_addrs, peer.device_id, lanes).await,
+            None => Err(TransportError::Disabled("LAN TCP")),
+        }
+    }
+
+    async fn connect_quic(&self, peer: &PeerAddr) -> Result<AuthenticatedSession, TransportError> {
+        match &self.quic {
+            Some(quic) => quic.connect(peer).await,
+            None => Err(TransportError::Disabled("QUIC")),
+        }
+    }
+
+    /// Runs both engines at once. LAN TCP wins whenever it connects within the
+    /// grace period; otherwise the first engine to succeed is used.
+    async fn race(
+        &self,
+        peer: &PeerAddr,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        let lan = self.connect_lan(peer, lanes);
+        let quic = self.connect_quic(peer);
+        tokio::pin!(lan, quic);
+        tokio::select! {
+            biased;
+            result = &mut lan => match result {
+                Ok(session) => Ok(session),
+                Err(lan_error) => {
+                    tracing::debug!(%lan_error, "LAN TCP unavailable, falling back to QUIC");
+                    quic.await.map_err(|quic_error| {
+                        TransportError::Unreachable(format!("LAN: {lan_error}; QUIC: {quic_error}"))
+                    })
+                }
+            },
+            result = &mut quic => match result {
+                Err(_) => lan.await,
+                Ok(quic_session) => match tokio::time::timeout(LAN_GRACE, lan).await {
+                    Ok(Ok(lan_session)) => {
+                        quic_session.session.close();
+                        Ok(lan_session)
+                    }
+                    _ => Ok(quic_session),
+                },
+            },
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(tcp) = &self.tcp {
+            tcp.shutdown();
+        }
+        if let Some(quic) = &self.quic {
+            quic.shutdown().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransportKind;
+    use bytes::Bytes;
+    use starlink_protocol::{BlockDesc, BlockLayout, DataHeader, DeviceId, hash_block};
+
+    async fn node(
+        mode: TransportMode,
+    ) -> Result<
+        (
+            TransportRouter,
+            mpsc::Receiver<AuthenticatedSession>,
+            DeviceId,
+        ),
+        TransportError,
+    > {
+        let identity = Arc::new(DeviceIdentity::generate()?);
+        let id = identity.id();
+        let config = RouterConfig {
+            device_name: "test".into(),
+            mode,
+            lan_port: 0,
+            relays: RelayPolicy::Disabled,
+            advertise_loopback: true,
+        };
+        let (router, ready) = TransportRouter::bind(identity, config).await?;
+        Ok((router, ready, id))
+    }
+
+    async fn addr_of(router: &TransportRouter, id: DeviceId) -> PeerAddr {
+        let (quic_addrs, relay_url) = router.quic_route().await;
+        PeerAddr {
+            device_id: Some(id),
+            lan_addrs: router.lan_addrs(),
+            quic_addrs,
+            relay_url,
+        }
+    }
+
+    async fn exchange(
+        mode: TransportMode,
+        mangle: impl Fn(&mut PeerAddr),
+    ) -> Result<TransportKind, TransportError> {
+        let (server, mut ready, id) = node(TransportMode::Auto).await?;
+        let (client, _keep, client_id) = node(TransportMode::Auto).await?;
+        let mut peer = addr_of(&server, id).await;
+        mangle(&mut peer);
+        let dialed = client.connect(&peer, mode, 2).await?;
+        let kind = dialed.session.path().kind;
+        let accepted = loop {
+            let session = ready.recv().await.ok_or(TransportError::Closed)?;
+            let same_engine = (session.session.path().kind == TransportKind::LanTcp)
+                == (kind == TransportKind::LanTcp);
+            if same_engine {
+                break session;
+            }
+        };
+        assert_eq!(accepted.peer.device_id, client_id);
+        assert_eq!(accepted.peer.transcript, dialed.peer.transcript);
+        assert_ne!(accepted.peer.transcript, [0; 32]);
+
+        // The accepting side sends, to prove that lanes work against the dial direction.
+        let payload = Bytes::from(vec![7u8; 100_000]);
+        let header = DataHeader::for_block(
+            &BlockDesc {
+                index: 0,
+                payload_len: payload.len() as u32,
+                layout: BlockLayout::File {
+                    file_id: 0,
+                    offset: 0,
+                },
+            },
+            false,
+        );
+        let mut lanes = accepted.session.open_send_lanes(2).await?;
+        assert_eq!(lanes.len(), 2);
+        lanes[0]
+            .send_block(&header, payload.clone(), &hash_block(&payload))
+            .await?;
+        for lane in &mut lanes {
+            lane.finish().await?;
+        }
+        let mut blocks = 0;
+        for _ in 0..2 {
+            let Some(mut lane) = dialed.session.next_recv_lane().await? else {
+                break;
+            };
+            while let Some(got) = lane.recv_header().await? {
+                let mut out = vec![0; got.payload_len as usize];
+                let digest = lane.recv_payload(&mut out).await?;
+                assert_eq!((got, digest), (header, hash_block(&out)));
+                blocks += 1;
+            }
+        }
+        assert_eq!(blocks, 1);
+        Ok(kind)
+    }
+
+    #[tokio::test]
+    async fn lan_and_quic_sessions_carry_blocks() -> Result<(), TransportError> {
+        let lan = exchange(TransportMode::LanTcpOnly, |_| {}).await?;
+        assert_eq!(lan, TransportKind::LanTcp);
+        let quic = exchange(TransportMode::QuicOnly, |_| {}).await?;
+        assert_eq!(quic, TransportKind::QuicDirect);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_impostor_on_the_lan_is_not_used() -> Result<(), TransportError> {
+        // The LAN address belongs to a different device than the ticket names.
+        let (impostor, _ready, _) = node(TransportMode::LanTcpOnly).await?;
+        let addrs = impostor.lan_addrs();
+        let kind = exchange(TransportMode::Auto, |peer| peer.lan_addrs = addrs.clone()).await?;
+        assert_eq!(kind, TransportKind::QuicDirect);
+        Ok(())
+    }
+}

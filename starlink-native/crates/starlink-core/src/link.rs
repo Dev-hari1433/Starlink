@@ -1,0 +1,195 @@
+use std::{
+    collections::VecDeque,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use starlink_protocol::{ControlFrame, PeerAuth};
+use starlink_transport::{AuthenticatedSession, ControlRx, ControlTx, TransportSession};
+use tokio::{sync::mpsc, task::JoinSet};
+
+const HEARTBEAT: Duration = Duration::from_secs(1);
+/// A peer that sends nothing, not even heartbeats, for this long is gone.
+const LIVENESS: Duration = Duration::from_secs(10);
+/// How long a closing side waits for its last message to be taken.
+const LINGER: Duration = Duration::from_millis(300);
+
+/// The connection ended before the transfer did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lost(pub String);
+
+enum Outgoing {
+    Frame(ControlFrame),
+    Finish,
+}
+
+/// An authenticated session with its control stream running: heartbeats, RTT
+/// and liveness are handled here, everything else is passed on in order.
+pub(crate) struct Link {
+    pub session: Arc<dyn TransportSession>,
+    pub peer: PeerAuth,
+    /// The peer proved possession of a ticket secret, or we dialed by ticket.
+    pub verified: bool,
+    pub rtt_us: Arc<AtomicU64>,
+    outgoing: mpsc::Sender<Outgoing>,
+    incoming: mpsc::Receiver<ControlFrame>,
+    stash: VecDeque<ControlFrame>,
+    _tasks: JoinSet<()>,
+}
+
+impl Link {
+    pub fn new(authenticated: AuthenticatedSession) -> Self {
+        let AuthenticatedSession {
+            session,
+            control_tx,
+            control_rx,
+            peer,
+            role: _,
+        } = authenticated;
+        let (out_tx, out_rx) = mpsc::channel(64);
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let rtt_us = Arc::new(AtomicU64::new(0));
+        let epoch = Instant::now();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(write_loop(control_tx, out_rx, epoch));
+        tasks.spawn(read_loop(
+            control_rx,
+            in_tx,
+            out_tx.clone(),
+            rtt_us.clone(),
+            epoch,
+        ));
+        Self {
+            session,
+            peer,
+            verified: false,
+            rtt_us,
+            outgoing: out_tx,
+            incoming: in_rx,
+            stash: VecDeque::new(),
+            _tasks: tasks,
+        }
+    }
+
+    pub async fn send(&self, frame: ControlFrame) -> Result<(), Lost> {
+        self.outgoing
+            .send(Outgoing::Frame(frame))
+            .await
+            .map_err(|_| Lost("control stream closed".into()))
+    }
+
+    /// Next frame from the peer. Cancel-safe.
+    pub async fn recv(&mut self) -> Result<ControlFrame, Lost> {
+        if let Some(frame) = self.stash.pop_front() {
+            return Ok(frame);
+        }
+        self.incoming
+            .recv()
+            .await
+            .ok_or_else(|| Lost("peer disconnected".into()))
+    }
+
+    /// Waits for `future` (usually a person) while still noticing that the peer
+    /// left or cancelled. Other frames are kept for later.
+    pub async fn wait_for<T>(
+        &mut self,
+        future: impl Future<Output = T>,
+    ) -> Result<Option<T>, Lost> {
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                value = &mut future => return Ok(Some(value)),
+                frame = self.incoming.recv() => match frame {
+                    None => return Err(Lost("peer disconnected".into())),
+                    Some(ControlFrame::Cancel) => return Ok(None),
+                    Some(frame) => self.stash.push_back(frame),
+                },
+            }
+        }
+    }
+
+    /// Sends a last message, gives the peer a moment to take it, and closes.
+    pub async fn close_with(mut self, last: Option<ControlFrame>) {
+        let goodbye = async {
+            if let Some(frame) = last {
+                let _ = self.send(frame).await;
+            }
+            let _ = self.outgoing.send(Outgoing::Finish).await;
+            while self.incoming.recv().await.is_some() {}
+        };
+        let _ = tokio::time::timeout(LINGER, goodbye).await;
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.session.close();
+    }
+}
+
+async fn write_loop(
+    mut control: ControlTx,
+    mut outgoing: mpsc::Receiver<Outgoing>,
+    epoch: Instant,
+) {
+    let mut heartbeat = tokio::time::interval(HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let frame = tokio::select! {
+            message = outgoing.recv() => match message {
+                Some(Outgoing::Frame(frame)) => frame,
+                Some(Outgoing::Finish) | None => {
+                    let _ = control.finish().await;
+                    return;
+                }
+            },
+            _ = heartbeat.tick() => ControlFrame::Ping {
+                seq: epoch.elapsed().as_micros() as u64,
+            },
+        };
+        if let Err(error) = control.send(&frame).await {
+            tracing::debug!(%error, "control stream write failed");
+            return;
+        }
+    }
+}
+
+async fn read_loop(
+    mut control: ControlRx,
+    incoming: mpsc::Sender<ControlFrame>,
+    outgoing: mpsc::Sender<Outgoing>,
+    rtt_us: Arc<AtomicU64>,
+    epoch: Instant,
+) {
+    loop {
+        match tokio::time::timeout(LIVENESS, control.recv()).await {
+            Ok(Ok(ControlFrame::Ping { seq })) => {
+                let _ = outgoing
+                    .send(Outgoing::Frame(ControlFrame::Pong { seq }))
+                    .await;
+            }
+            // The echoed value is our own clock, so no per-ping state is needed.
+            Ok(Ok(ControlFrame::Pong { seq })) => {
+                let now = epoch.elapsed().as_micros() as u64;
+                rtt_us.store(now.saturating_sub(seq).max(1), Ordering::Relaxed);
+            }
+            Ok(Ok(frame)) => {
+                if incoming.send(frame).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "control stream ended");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!("peer stopped responding");
+                return;
+            }
+        }
+    }
+}

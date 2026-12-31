@@ -1,0 +1,267 @@
+use std::path::PathBuf;
+
+use starlink_core::{
+    AcceptPolicy, Direction, NodeConfig, NodeEvent, PayloadSource, PeerTarget, StarlinkNode,
+    TransferState,
+};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::{
+    CliError,
+    args::{DeviceArgs, ReceiveArgs, SendArgs},
+    ui,
+};
+
+fn default_name() -> String {
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Starlink device".to_owned())
+}
+
+/// Per-user state directory following each platform's convention.
+fn default_state_dir() -> Result<PathBuf, CliError> {
+    let var = |key: &str| std::env::var_os(key).filter(|value| !value.is_empty());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        var("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+    };
+    base.map(|base| base.join("starlink"))
+        .ok_or(CliError::Usage("no home directory found; pass --state-dir"))
+}
+
+fn node_config(device: &DeviceArgs, download_dir: PathBuf) -> Result<NodeConfig, CliError> {
+    let state_dir = match &device.state_dir {
+        Some(dir) => dir.clone(),
+        None => default_state_dir()?,
+    };
+    let name = device.name.clone().unwrap_or_else(default_name);
+    let mut config = NodeConfig::new(name, state_dir, download_dir);
+    config.relays = device.relay.clone();
+    config.advertise_loopback = true;
+    Ok(config)
+}
+
+fn peer_target(text: &str) -> PeerTarget {
+    if text.trim().starts_with("starlink1:") {
+        PeerTarget::Ticket(text.to_owned())
+    } else if text.trim().len() == 64 {
+        PeerTarget::Nearby(text.trim().to_owned())
+    } else {
+        PeerTarget::Code(text.to_owned())
+    }
+}
+
+/// `starlink send`
+pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
+    let mut config = node_config(device, PathBuf::from("."))?;
+    config.mode = args.mode.into();
+    config.lanes = args.lanes;
+    let node = StarlinkNode::start(config).await?;
+    let sources = args.paths.into_iter().map(PayloadSource::Path).collect();
+    let outcome = async {
+        let id = match args.to {
+            Some(to) => {
+                let target = peer_target(&to);
+                if matches!(target, PeerTarget::Code(_)) {
+                    return Err(CliError::Usage("--to needs a ticket or a device id"));
+                }
+                node.send(sources, target).await?
+            }
+            None => {
+                let share = node.share(sources).await?;
+                println!("Ticket: {}", share.ticket);
+                if let Some(code) = &share.code {
+                    println!("Code:   {code} (same network)");
+                }
+                println!("On the other device: starlink receive --ticket <TICKET or CODE>");
+                share.transfer_id
+            }
+        };
+        follow(&node, Some(&id), false).await
+    }
+    .await;
+    node.shutdown().await;
+    outcome
+}
+
+/// `starlink receive`
+pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliError> {
+    let mut config = node_config(device, args.out)?;
+    config.mode = args.mode.into();
+    config.lan_port = args.port;
+    if args.accept_all {
+        config.accept = AcceptPolicy::AcceptAll;
+        config.auto_confirm_sas = true;
+    }
+    let node = StarlinkNode::start(config).await?;
+    let outcome = async {
+        match args.ticket {
+            Some(ticket) => {
+                let id = node.receive_from(peer_target(&ticket)).await?;
+                // The user already named the sender; a ticket needs no second yes.
+                follow(&node, Some(&id), true).await
+            }
+            None => {
+                println!("Device: {}", node.device_id());
+                println!("Ticket: {}", node.receive_ticket().await?);
+                println!("Waiting for files. Press Ctrl+C to stop.");
+                follow(&node, None, false).await
+            }
+        }
+    }
+    .await;
+    node.shutdown().await;
+    outcome
+}
+
+/// `starlink discover`
+pub async fn discover(device: &DeviceArgs) -> Result<(), CliError> {
+    let node = StarlinkNode::start(node_config(device, PathBuf::from("."))?).await?;
+    let mut events = node.subscribe_events();
+    println!("Looking for nearby devices. Press Ctrl+C to stop.");
+    loop {
+        let event = tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            event = events.recv() => event,
+        };
+        let describe = |verb: &str, peer: &starlink_core::NearbyDevice| {
+            println!(
+                "{verb} {} · {} · {} · protocol {}",
+                ui::printable(&peer.name),
+                peer.device_id,
+                peer.addresses.join(", "),
+                peer.protocol_version
+            );
+        };
+        match event {
+            Ok(NodeEvent::PeerDiscovered(peer)) => describe("+", &peer),
+            Ok(NodeEvent::PeerUpdated(peer)) => describe("~", &peer),
+            Ok(NodeEvent::PeerLost { device_id }) => println!("- {device_id}"),
+            Err(RecvError::Closed) => break,
+            _ => {}
+        }
+    }
+    node.shutdown().await;
+    Ok(())
+}
+
+/// Shows progress and answers prompts. Returns when `only` ends, or on Ctrl+C.
+async fn follow(
+    node: &StarlinkNode,
+    only: Option<&str>,
+    preapproved: bool,
+) -> Result<(), CliError> {
+    let mut events = node.subscribe_events();
+    let mut telemetry = node.subscribe_telemetry();
+    // Catches anything that happened before subscribing.
+    if let Some(id) = only {
+        let state = node.snapshot(id)?.state;
+        if state.is_terminal() {
+            return report(node, id, &state);
+        }
+    }
+    let concerns = |id: &str| only.is_none_or(|only| only == id);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\nStopped. Unfinished transfers can be resumed.");
+                return Ok(());
+            }
+            event = telemetry.recv() => if let Ok(event) = event
+                && concerns(&event.transfer_id)
+                && matches!(event.state, TransferState::Transferring | TransferState::Paused)
+            {
+                ui::status_line(&ui::progress(&event));
+            },
+            event = events.recv() => match event {
+                Ok(NodeEvent::StateChanged { transfer_id, state, .. }) if concerns(&transfer_id) => {
+                    if state.is_terminal() {
+                        let result = report(node, &transfer_id, &state);
+                        match (only, result) {
+                            (Some(_), result) => return result,
+                            (None, Err(error)) => eprintln!("{error}"),
+                            (None, Ok(())) => {}
+                        }
+                    } else if state == TransferState::Reconnecting {
+                        eprintln!("\nConnection lost, reconnecting…");
+                    }
+                }
+                Ok(NodeEvent::OfferReceived {
+                    transfer_id, peer_name, file_count, total_bytes, preview, ..
+                }) if concerns(&transfer_id) => {
+                    let question = format!(
+                        "{} wants to send {file_count} file(s), {}:\n  {}\nAccept?",
+                        ui::printable(&peer_name),
+                        ui::bytes(total_bytes),
+                        ui::printable(&preview.join(", ")),
+                    );
+                    if preapproved || ui::confirm(question).await {
+                        node.accept(&transfer_id)?;
+                    } else {
+                        node.reject(&transfer_id)?;
+                    }
+                }
+                Ok(NodeEvent::SasChallenge {
+                    transfer_id, peer_name, code, needs_confirmation, ..
+                }) if concerns(&transfer_id) => {
+                    let peer_name = ui::printable(&peer_name);
+                    if needs_confirmation {
+                        let question = format!(
+                            "Verification code with {peer_name}: {code}\nDoes the other screen show the same code?"
+                        );
+                        let same = ui::confirm(question).await;
+                        node.confirm_sas(&transfer_id, same)?;
+                    } else {
+                        eprintln!("Verification code with {peer_name}: {code}");
+                    }
+                }
+                Err(RecvError::Closed) => return Ok(()),
+                Err(RecvError::Lagged(_)) => if let Some(id) = only {
+                    let state = node.snapshot(id)?.state;
+                    if state.is_terminal() {
+                        return report(node, id, &state);
+                    }
+                },
+                Ok(_) => {}
+            },
+        }
+    }
+}
+
+fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), CliError> {
+    ui::status_line("");
+    let done = node.snapshot(id)?;
+    match state {
+        TransferState::Completed => {
+            let verb = match done.direction {
+                Direction::Send => "Sent",
+                Direction::Receive => "Received",
+            };
+            println!(
+                "{verb} {} file(s), {} · {:.2} Gbps · verified in {:.2} ms",
+                done.file_count,
+                ui::bytes(done.total_bytes),
+                done.average_gbps(),
+                done.verify_ms,
+            );
+            for path in done.saved_paths.iter().take(10) {
+                println!("  {}", ui::printable(path));
+            }
+            if done.saved_paths.len() > 10 {
+                println!("  … and {} more", done.saved_paths.len() - 10);
+            }
+            Ok(())
+        }
+        TransferState::Failed(error) => Err(CliError::Unfinished(error.to_string())),
+        _ => Err(CliError::Unfinished("cancelled".to_owned())),
+    }
+}

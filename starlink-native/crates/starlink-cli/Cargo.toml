@@ -1,0 +1,33 @@
+[package]
+name = "starlink-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "starlink_cli"
+
+[[bin]]
+name = "starlink"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+starlink-core.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+starlink-core = { workspace = true, features = ["fault-injection"] }
+starlink-discovery.workspace = true
+starlink-storage.workspace = true

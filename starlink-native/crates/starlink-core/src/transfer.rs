@@ -1,0 +1,346 @@
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use starlink_protocol::{DeviceId, Digest, Intent, PeerAuth, TransferId};
+use starlink_transport::{PeerAddr, TransportKind, TransportMode, TransportSession};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    CoreError, Direction, NodeEvent, TransferError, TransferSnapshot, TransferState,
+    fsm::TransferFsm,
+    link::{Link, Lost},
+    receive::ReceiveState,
+    send::SendState,
+};
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How this side gets a connection, first and after every drop.
+#[derive(Debug, Clone)]
+pub(crate) enum Route {
+    Dial {
+        peer: PeerAddr,
+        mode: TransportMode,
+        lanes: usize,
+        intent: Intent,
+        /// The address came from a ticket, which authenticates both sides.
+        verified: bool,
+    },
+    Listen,
+}
+
+/// Direction-specific state that outlives a single connection.
+pub(crate) enum Work {
+    Send(SendState),
+    Receive(Option<ReceiveState>),
+}
+
+/// How one connection ended.
+#[derive(Debug)]
+pub(crate) enum SessionEnd {
+    Completed,
+    /// This device cancelled.
+    Cancelled,
+    PeerCancelled,
+    Lost(String),
+    Failed(TransferError),
+    Shutdown,
+}
+
+impl From<Lost> for SessionEnd {
+    fn from(lost: Lost) -> Self {
+        Self::Lost(lost.0)
+    }
+}
+
+impl From<TransferError> for SessionEnd {
+    fn from(error: TransferError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<CoreError> for SessionEnd {
+    /// The only core errors inside a session are refused transitions, which
+    /// happen when `cancel` won the race.
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::IllegalTransition {
+                from: TransferState::Cancelled,
+                ..
+            } => Self::Cancelled,
+            other => Self::Failed(TransferError::Protocol(other.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Clock {
+    running_since: Option<Instant>,
+    accumulated: Duration,
+}
+
+impl Clock {
+    fn elapsed(&self) -> Duration {
+        self.accumulated + self.running_since.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+
+    fn stop(&mut self) {
+        self.accumulated = self.elapsed();
+        self.running_since = None;
+    }
+
+    fn start(&mut self) {
+        self.running_since.get_or_insert_with(Instant::now);
+    }
+}
+
+/// Counters, updated from many tasks without locking.
+#[derive(Debug, Default)]
+pub(crate) struct Stats {
+    pub total_bytes: AtomicU64,
+    pub total_blocks: AtomicU32,
+    pub file_count: AtomicU32,
+    pub verified_bytes: AtomicU64,
+    pub verified_blocks: AtomicU32,
+    pub wire_bytes: AtomicU64,
+    pub resumed_bytes: AtomicU64,
+    pub corrupt_blocks: AtomicU32,
+    pub resent_blocks: AtomicU32,
+    pub lanes: AtomicU32,
+    pub verify_us: AtomicU64,
+    pub finalize_us: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSession {
+    session: Arc<dyn TransportSession>,
+    rtt_us: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RouteInfo {
+    pub remote: String,
+    pub rtt_ms: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+struct Details {
+    peer: Option<PeerAuth>,
+    active: Option<ActiveSession>,
+    last_transport: Option<TransportKind>,
+    clock: Clock,
+    root: Option<Digest>,
+    saved_paths: Vec<String>,
+}
+
+/// Shared handle of one transfer: the state machine, controls and counters.
+pub(crate) struct Transfer {
+    pub id: String,
+    pub direction: Direction,
+    pub route: Route,
+    /// Identifier used on the wire; known up front for pushes.
+    pub wire_id: Mutex<Option<TransferId>>,
+    pub cancel: CancellationToken,
+    pub paused: watch::Sender<bool>,
+    pub offer_decision: watch::Sender<Option<bool>>,
+    pub sas_decision: watch::Sender<Option<bool>>,
+    /// Skips the current reconnect delay.
+    pub retry_now: Notify,
+    pub inbound_tx: mpsc::Sender<Link>,
+    pub inbound_rx: AsyncMutex<mpsc::Receiver<Link>>,
+    pub work: AsyncMutex<Work>,
+    pub stats: Stats,
+    fsm: Mutex<TransferFsm>,
+    details: Mutex<Details>,
+    events: broadcast::Sender<NodeEvent>,
+}
+
+impl Transfer {
+    pub fn new(
+        id: String,
+        direction: Direction,
+        route: Route,
+        wire_id: Option<TransferId>,
+        work: Work,
+        events: broadcast::Sender<NodeEvent>,
+    ) -> Arc<Self> {
+        let (inbound_tx, inbound_rx) = mpsc::channel(2);
+        Arc::new(Self {
+            id,
+            direction,
+            route,
+            wire_id: Mutex::new(wire_id),
+            cancel: CancellationToken::new(),
+            paused: watch::Sender::new(false),
+            offer_decision: watch::Sender::new(None),
+            sas_decision: watch::Sender::new(None),
+            retry_now: Notify::new(),
+            inbound_tx,
+            inbound_rx: AsyncMutex::new(inbound_rx),
+            work: AsyncMutex::new(work),
+            stats: Stats::default(),
+            fsm: Mutex::new(TransferFsm::new()),
+            details: Mutex::default(),
+            events,
+        })
+    }
+
+    pub fn state(&self) -> TransferState {
+        lock(&self.fsm).state().clone()
+    }
+
+    /// The only way to change state. Emits an event for every real change.
+    pub fn advance(&self, next: TransferState) -> Result<(), CoreError> {
+        let mut fsm = lock(&self.fsm);
+        if fsm.advance(next.clone())? {
+            {
+                let mut details = lock(&self.details);
+                if next == TransferState::Transferring {
+                    details.clock.start();
+                } else {
+                    details.clock.stop();
+                }
+            }
+            tracing::debug!(id = %self.id, state = ?next, "transfer state");
+            // Sent under the lock, so observers see changes in order.
+            let _ = self.events.send(NodeEvent::StateChanged {
+                transfer_id: self.id.clone(),
+                direction: self.direction,
+                state: next,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn emit(&self, event: NodeEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Applies a pause or resume from either side.
+    pub fn set_paused(&self, paused: bool) -> Result<(), CoreError> {
+        self.advance(if paused {
+            TransferState::Paused
+        } else {
+            TransferState::Transferring
+        })?;
+        self.paused.send_replace(paused);
+        Ok(())
+    }
+
+    /// Progress present before this run moved any byte came from an earlier one.
+    pub fn note_resumed(&self) {
+        if self.stats.wire_bytes.load(Ordering::Relaxed) == 0 {
+            let present = self.stats.verified_bytes.load(Ordering::Relaxed);
+            self.stats.resumed_bytes.store(present, Ordering::Relaxed);
+        }
+    }
+
+    pub fn peer_id(&self) -> Option<DeviceId> {
+        lock(&self.details).peer.as_ref().map(|peer| peer.device_id)
+    }
+
+    pub fn bind_peer(&self, peer: &PeerAuth) {
+        lock(&self.details).peer = Some(peer.clone());
+    }
+
+    pub fn attach(&self, link: &Link) {
+        let mut details = lock(&self.details);
+        details.last_transport = Some(link.session.path().kind);
+        details.active = Some(ActiveSession {
+            session: link.session.clone(),
+            rtt_us: link.rtt_us.clone(),
+        });
+    }
+
+    pub fn detach(&self) {
+        self.stats.lanes.store(0, Ordering::Relaxed);
+        lock(&self.details).active = None;
+    }
+
+    pub fn finish(&self, root: Digest, saved_paths: Vec<String>) {
+        let mut details = lock(&self.details);
+        details.root = Some(root);
+        details.saved_paths = saved_paths;
+    }
+
+    pub fn root(&self) -> Option<Digest> {
+        lock(&self.details).root
+    }
+
+    pub fn active_lanes(&self) -> u32 {
+        self.stats.lanes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes to base speed on: socket-drained when sending, verified and
+    /// written when receiving.
+    pub fn moved_bytes(&self) -> u64 {
+        match self.direction {
+            Direction::Send => self.stats.wire_bytes.load(Ordering::Relaxed),
+            Direction::Receive => self
+                .stats
+                .verified_bytes
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.stats.resumed_bytes.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub fn route_info(&self) -> Option<RouteInfo> {
+        let active = lock(&self.details).active.clone()?;
+        let path = active.session.path();
+        let measured = active.rtt_us.load(Ordering::Relaxed);
+        Some(RouteInfo {
+            remote: path.remote,
+            rtt_ms: path
+                .rtt
+                .map(|rtt| rtt.as_secs_f64() * 1e3)
+                .or_else(|| (measured > 0).then(|| measured as f64 / 1e3)),
+        })
+    }
+
+    pub fn snapshot(&self) -> TransferSnapshot {
+        let state = self.state();
+        let details = lock(&self.details);
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let load32 = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
+        TransferSnapshot {
+            transfer_id: self.id.clone(),
+            direction: self.direction,
+            state,
+            peer_id: details.peer.as_ref().map(|peer| peer.device_id.to_string()),
+            peer_name: details.peer.as_ref().map(|peer| peer.device_name.clone()),
+            transport: details
+                .active
+                .as_ref()
+                .map(|active| active.session.path().kind)
+                .or(details.last_transport),
+            file_count: load32(&self.stats.file_count),
+            total_bytes: load(&self.stats.total_bytes),
+            verified_bytes: load(&self.stats.verified_bytes),
+            wire_bytes: load(&self.stats.wire_bytes),
+            resumed_bytes: load(&self.stats.resumed_bytes),
+            total_blocks: load32(&self.stats.total_blocks),
+            verified_blocks: load32(&self.stats.verified_blocks),
+            corrupt_blocks: load32(&self.stats.corrupt_blocks),
+            resent_blocks: load32(&self.stats.resent_blocks),
+            transfer_ms: details.clock.elapsed().as_secs_f64() * 1e3,
+            verify_ms: load(&self.stats.verify_us) as f64 / 1e3,
+            finalize_ms: load(&self.stats.finalize_us) as f64 / 1e3,
+            root_hash: details.root.map(|root| DeviceId(root).to_string()),
+            saved_paths: details.saved_paths.clone(),
+        }
+    }
+}
+
+/// Resolves once the transfer is not paused.
+pub(crate) async fn unpaused(paused: &mut watch::Receiver<bool>) {
+    // An error means the transfer is gone, and with it this task.
+    let _ = paused.wait_for(|paused| !paused).await;
+}
