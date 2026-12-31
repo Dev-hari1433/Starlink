@@ -186,15 +186,16 @@ jobs:
       - run: flutter build ${{ matrix.target }} --release ${{ matrix.target == 'ios' && '--no-codesign' || '' }}
       - name: The Windows release is complete and starts
         if: matrix.target == 'windows'
+        shell: pwsh
         run: |
-          $folder = "${{ matrix.output }}"
+          $folder = Resolve-Path "${{ matrix.output }}"
           foreach ($name in 'msvcp140', 'vcruntime140', 'vcruntime140_1') {
             if (!(Test-Path "$folder/$name.dll")) { throw "$name.dll is missing" }
           }
           $app = Start-Process "$folder/starlink_app.exe" -PassThru
           Start-Sleep 15
           if ($app.HasExited) { throw "the app stopped with code $($app.ExitCode)" }
-          Stop-Process $app
+          Stop-Process -Id $app.Id
       - if: matrix.target == 'apk'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
