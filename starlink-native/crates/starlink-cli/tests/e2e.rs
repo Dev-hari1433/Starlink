@@ -725,3 +725,44 @@ async fn live_public_relay_64_mib() {
     );
     pair.stop().await;
 }
+
+/// The data lanes close at the moment the cancel message is on its way. The
+/// other device must not take that for a lost connection and wait for a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_12_every_cancel_reaches_the_other_device() {
+    let _serial = SERIAL.lock().await;
+    for mode in [TransportMode::LanTcpOnly, TransportMode::QuicOnly] {
+        let pair = Pair::start(mode, |_| {}).await.unwrap();
+        let source = pair.dir.path().join("file.bin");
+        random_file(&source, 12, 256 * MIB).unwrap();
+        let mut slowest = Duration::ZERO;
+        for round in 0..30u64 {
+            let (sent, received) = pair.begin(file_source(&source)).await.unwrap();
+            wait_until(&pair.receiver, &received, WAIT, |at| {
+                at.verified_bytes >= (1 + round % 7) * MIB
+            })
+            .await
+            .unwrap();
+            let sides = [(&pair.receiver, &received), (&pair.sender, &sent)];
+            let (own, other) = if round % 3 == 0 {
+                (sides[0], sides[1])
+            } else {
+                (sides[1], sides[0])
+            };
+            own.0.cancel(own.1).unwrap();
+            let started = Instant::now();
+            while other.0.snapshot(other.1).unwrap().state != TransferState::Cancelled {
+                let state = other.0.snapshot(other.1).unwrap().state;
+                let waited = started.elapsed();
+                assert!(
+                    waited < Duration::from_secs(5),
+                    "round {round}, {mode:?}: still {state:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            slowest = slowest.max(started.elapsed());
+        }
+        eprintln!("{mode:?}: 30 of 30 cancels arrived, the slowest after {slowest:?}");
+        pair.stop().await;
+    }
+}

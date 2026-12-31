@@ -678,18 +678,22 @@ impl Inner {
     /// Wire id for sending this content to this peer: stable while unfinished,
     /// so that the receiver finds its checkpoint even after we restart.
     async fn wire_id(&self, fingerprint: Digest, peer: DeviceId) -> Result<TransferId, CoreError> {
+        // Only a failed transfer may be picked up again. The same content sent
+        // twice at once, or again after a cancel, is a transfer of its own.
+        let taken: Vec<TransferId> = self
+            .all_transfers()
+            .iter()
+            .filter(|other| {
+                other.direction == Direction::Send
+                    && !matches!(other.state(), TransferState::Failed(_))
+            })
+            .filter_map(|other| *lock(&other.wire_id))
+            .collect();
         let store = self.store.clone();
         let id = self
             .io
-            .run(move || store.outgoing_id(outgoing_key(fingerprint, peer)))
+            .run(move || store.outgoing_id(outgoing_key(fingerprint, peer), &taken))
             .await?;
-        // Sending the same thing twice at once needs two ids.
-        if self
-            .by_wire_id(id, Direction::Send)
-            .is_some_and(|other| !other.state().is_terminal())
-        {
-            return Ok(TransferId::random()?);
-        }
         Ok(id)
     }
 
@@ -706,6 +710,7 @@ impl Inner {
     /// Settles local state after the last connection of a transfer.
     async fn wrap_up(self: &Arc<Self>, transfer: &Transfer, end: &SessionEnd) {
         let mut work = transfer.work.lock().await;
+        let wire_id = *lock(&transfer.wire_id);
         let discard = match end {
             SessionEnd::Cancelled | SessionEnd::PeerCancelled => true,
             SessionEnd::Failed(error) => !error.is_retryable(),
@@ -728,9 +733,10 @@ impl Inner {
             Work::Send(state) => {
                 if (discard || matches!(end, SessionEnd::Completed))
                     && let Some(peer) = transfer.peer_id()
+                    && let Some(id) = wire_id
                 {
                     let (store, key) = (self.store.clone(), outgoing_key(state.fingerprint, peer));
-                    if let Err(error) = self.io.run(move || store.remove_outgoing(key)).await {
+                    if let Err(error) = self.io.run(move || store.remove_outgoing(key, id)).await {
                         tracing::warn!(%error, "cannot forget the outgoing id");
                     }
                 }
@@ -984,6 +990,20 @@ async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
                     SessionEnd::Lost("replaced by a newer connection".into())
                 }
                 end = node.session(&transfer, &mut work, &mut link) => end,
+            };
+            let end = match end {
+                SessionEnd::Lost(reason) if next.is_none() => tokio::select! {
+                    biased;
+                    () = transfer.cancel.cancelled() => SessionEnd::Cancelled,
+                    last = link.last_word() => match last {
+                        Some(ControlFrame::Cancel) => SessionEnd::PeerCancelled,
+                        Some(ControlFrame::Error { message }) => {
+                            SessionEnd::Failed(TransferError::Remote(message))
+                        }
+                        _ => SessionEnd::Lost(reason),
+                    },
+                },
+                end => end,
             };
             transfer.detach();
             let goodbye = match &end {

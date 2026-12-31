@@ -337,7 +337,11 @@ impl CheckpointStore {
 
     /// Returns the id to use for sending `fingerprint`: the one from an earlier
     /// unfinished attempt, so the receiver can resume, or a fresh one.
-    pub fn outgoing_id(&self, fingerprint: Digest) -> Result<TransferId, StorageError> {
+    pub fn outgoing_id(
+        &self,
+        fingerprint: Digest,
+        taken: &[TransferId],
+    ) -> Result<TransferId, StorageError> {
         let tx = self.db.begin_write().map_err(db)?;
         let id = {
             let mut table = tx.open_table(OUTGOING).map_err(db)?;
@@ -346,8 +350,8 @@ impl CheckpointStore {
                 .map_err(db)?
                 .and_then(|raw| decode::<Outgoing>(raw.value()).ok());
             let transfer_id = match known {
-                Some(entry) => entry.transfer_id,
-                None => TransferId::random()?,
+                Some(entry) if !taken.contains(&entry.transfer_id) => entry.transfer_id,
+                _ => TransferId::random()?,
             };
             let entry = Outgoing {
                 transfer_id,
@@ -362,12 +366,19 @@ impl CheckpointStore {
         Ok(id)
     }
 
-    pub fn remove_outgoing(&self, fingerprint: Digest) -> Result<(), StorageError> {
+    /// Forgets `id`. A newer id for the same content stays.
+    pub fn remove_outgoing(&self, fingerprint: Digest, id: TransferId) -> Result<(), StorageError> {
         let tx = self.db.begin_write().map_err(db)?;
-        tx.open_table(OUTGOING)
-            .map_err(db)?
-            .remove(fingerprint)
-            .map_err(db)?;
+        {
+            let mut table = tx.open_table(OUTGOING).map_err(db)?;
+            let known = table
+                .get(fingerprint)
+                .map_err(db)?
+                .and_then(|raw| decode::<Outgoing>(raw.value()).ok());
+            if known.is_some_and(|entry| entry.transfer_id == id) {
+                table.remove(fingerprint).map_err(db)?;
+            }
+        }
         tx.commit().map_err(db)
     }
 
@@ -496,10 +507,14 @@ mod tests {
     fn outgoing_ids_are_stable_until_finished() -> Result<(), StorageError> {
         let dir = tempfile::tempdir().map_err(StorageError::io("t", ""))?;
         let store = CheckpointStore::open(dir.path())?;
-        let first = store.outgoing_id([1; 32])?;
-        assert_eq!(store.outgoing_id([1; 32])?, first);
-        store.remove_outgoing([1; 32])?;
-        assert_ne!(store.outgoing_id([1; 32])?, first);
+        let first = store.outgoing_id([1; 32], &[])?;
+        assert_eq!(store.outgoing_id([1; 32], &[])?, first);
+        let second = store.outgoing_id([1; 32], &[first])?;
+        assert_ne!(second, first);
+        store.remove_outgoing([1; 32], first)?;
+        assert_eq!(store.outgoing_id([1; 32], &[])?, second);
+        store.remove_outgoing([1; 32], second)?;
+        assert_ne!(store.outgoing_id([1; 32], &[])?, second);
         let peer = TrustedPeer {
             device_id: DeviceId([2; 32]),
             name: "phone".into(),

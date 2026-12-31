@@ -112,6 +112,23 @@ impl Link {
         }
     }
 
+    /// Looks for a goodbye after the connection seemed to break. A peer that
+    /// cancels closes its data lanes while the message is still on its way.
+    pub async fn last_word(&mut self) -> Option<ControlFrame> {
+        let search = async {
+            loop {
+                match self.recv().await {
+                    Ok(frame @ (ControlFrame::Cancel | ControlFrame::Error { .. })) => {
+                        return Some(frame);
+                    }
+                    Ok(_) => {}
+                    Err(Lost(_)) => return None,
+                }
+            }
+        };
+        tokio::time::timeout(LINGER, search).await.ok().flatten()
+    }
+
     /// Sends a last message, gives the peer a moment to take it, and closes.
     pub async fn close_with(mut self, last: Option<ControlFrame>) {
         let goodbye = async {
