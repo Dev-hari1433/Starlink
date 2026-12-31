@@ -431,6 +431,7 @@ mod tests {
             peer_id: DeviceId([1; 32]),
             peer_name: "peer".into(),
             manifest: Manifest {
+                content: Default::default(),
                 files: vec![FileEntry {
                     path: "f".into(),
                     size: 20 * 1024 * 1024,

@@ -4,11 +4,11 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, IfPredicate, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use starlink_protocol::{DeviceId, PROTOCOL_VERSION};
 use tokio::sync::broadcast;
 
-use crate::{DiscoveryError, PairingCode};
+use crate::{DiscoveryError, PairingCode, nic};
 
 /// DNS-SD service type.
 pub const SERVICE_TYPE: &str = "_starlink._tcp.local.";
@@ -70,6 +70,16 @@ impl Discovery {
     /// Starts browsing. `own_id` is filtered from the results.
     pub fn start(own_id: DeviceId) -> Result<Self, DiscoveryError> {
         let daemon = ServiceDaemon::new().map_err(mdns)?;
+        // Asked again whenever the set of adapters changes.
+        let unusable = IfPredicate::new(|interface| {
+            let ip = interface.ip();
+            !nic::adapters()
+                .iter()
+                .any(|adapter| adapter.address == ip && adapter.is_usable())
+        });
+        daemon
+            .disable_interface(IfKind::Predicate(unusable))
+            .map_err(mdns)?;
         let receiver = daemon.browse(SERVICE_TYPE).map_err(mdns)?;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         let peers = PeerMap::default();
@@ -196,8 +206,11 @@ fn parse(service: &ResolvedService) -> Option<NearbyPeer> {
         .addresses
         .iter()
         .map(mdns_sd::ScopedIp::to_ip_addr)
-        // Link-local IPv6 needs an interface scope that does not survive here.
-        .filter(|ip| !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+        .filter(|ip| match ip {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local(),
+            // Link-local IPv6 needs an interface scope that does not survive here.
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
+        })
         .collect();
     ips.sort();
     let sockets = |port: Option<u16>| {
@@ -246,6 +259,12 @@ mod tests {
         assert_eq!((peer.device_id, peer.name.as_str()), (bob, "Bob's laptop"));
         assert!(peer.lan_addrs.iter().all(|addr| addr.port() == 4242));
         assert!(!peer.lan_addrs.is_empty());
+        let adapters = nic::adapters();
+        assert!(peer.lan_addrs.iter().all(|addr| {
+            adapters
+                .iter()
+                .any(|adapter| adapter.address == addr.ip() && adapter.is_usable())
+        }));
         assert_eq!(browser.find_by_code(&code).map(|p| p.device_id), Some(bob));
         advertisement.code = None;
         announcer.advertise(&advertisement)?;

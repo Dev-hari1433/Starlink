@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths: ["starlink-native/**", ".github/workflows/ci.yml"]
+  pull_request:
+    paths: ["starlink-native/**", ".github/workflows/ci.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: starlink-native
+
+jobs:
+  engine:
+    name: Engine (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # aws-lc-rs assembles its Windows cryptography with NASM.
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: starlink-native
+      - run: cargo fmt --all --check
+        if: runner.os == 'Linux'
+      - run: cargo clippy --workspace --all-targets --release -- -D warnings
+      - run: cargo test --workspace --release -- --nocapture
+
+  # The relay test, then a real transfer between two machines behind NAT.
+  internet-receive:
+    name: Internet transfer, Linux receives
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: starlink-native
+      - run: cargo build --release -p starlink-cli
+      - run: target/release/starlink doctor
+      - run: cargo test --release -p starlink-cli -- --ignored --nocapture
+      - name: Start the receiver
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ticket"
+          target/release/starlink receive --accept-all --out "$RUNNER_TEMP/out" \
+            > "$RUNNER_TEMP/receive.log" 2>&1 &
+          for _ in $(seq 60); do
+            sed -n 's/^Ticket: //p' "$RUNNER_TEMP/receive.log" > "$RUNNER_TEMP/ticket/ticket.txt"
+            [ -s "$RUNNER_TEMP/ticket/ticket.txt" ] && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/receive.log"; exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ticket
+          path: ${{ runner.temp }}/ticket/ticket.txt
+          retention-days: 1
+      - name: Wait for the file and compare it
+        shell: bash
+        run: |
+          for _ in $(seq 1500); do
+            grep -q '^Received' "$RUNNER_TEMP/receive.log" && break
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/receive.log"
+          head -c 268435456 /dev/zero | openssl enc -aes-128-ctr -nosalt \
+            -K 000102030405060708090a0b0c0d0e0f -iv 00000000000000000000000000000000 \
+            | cmp - "$RUNNER_TEMP/out/random.bin"
+
+  internet-send:
+    name: Internet transfer, Windows sends
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: starlink-native
+      - run: cargo build --release -p starlink-cli
+      - run: target/release/starlink doctor
+      - name: Send 256 MiB
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head -c 268435456 /dev/zero | openssl enc -aes-128-ctr -nosalt \
+            -K 000102030405060708090a0b0c0d0e0f -iv 00000000000000000000000000000000 \
+            > random.bin
+          for _ in $(seq 150); do
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n ticket -D ticket 2>/dev/null && break
+            sleep 10
+          done
+          target/release/starlink send random.bin --to "$(cat ticket/ticket.txt)"

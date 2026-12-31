@@ -1,0 +1,263 @@
+//! Which of this device's addresses another device on the same network can reach.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+/// What an address of this device is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterKind {
+    /// Wi-Fi, Ethernet, hotspot: reachable by devices nearby.
+    Physical,
+    Loopback,
+    /// Self-assigned address of an adapter without a network.
+    LinkLocal,
+    /// WSL, Hyper-V, Docker, VirtualBox and similar host-only networks.
+    Virtual,
+    /// Tunnels. Peers behind them are reached over QUIC instead.
+    Vpn,
+    Cellular,
+}
+
+/// One address of one network adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAdapter {
+    pub name: String,
+    pub address: IpAddr,
+    pub kind: AdapterKind,
+}
+
+impl NetworkAdapter {
+    pub fn is_usable(&self) -> bool {
+        self.kind == AdapterKind::Physical
+    }
+}
+
+/// Host-only and container networks, by the start of the lowercase name.
+const VIRTUAL_PREFIXES: [&str; 21] = [
+    "vethernet",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vboxnet",
+    "virtualbox",
+    "vmnet",
+    "vmware",
+    "lxc",
+    "lxdbr",
+    "cni",
+    "flannel",
+    "cali",
+    "podman",
+    "incusbr",
+    "bridge1",
+    "dummy",
+    "hyper-v",
+    "awdl",
+    "llw",
+];
+/// The same, anywhere in the name.
+const VIRTUAL_PARTS: [&str; 4] = ["wsl", "virtualbox", "vmware", "docker"];
+const VPN_PREFIXES: [&str; 11] = [
+    "tun",
+    "tap",
+    "utun",
+    "wg",
+    "ppp",
+    "ipsec",
+    "tailscale",
+    "zt",
+    "wireguard",
+    "nordlynx",
+    "openvpn",
+];
+const CELLULAR_PREFIXES: [&str; 5] = ["rmnet", "ccmni", "pdp_ip", "wwan", "v4-rmnet"];
+/// VirtualBox gives its host-only adapter a plain name such as "Ethernet 3".
+const VIRTUALBOX_HOST_MAC: [u8; 3] = [0x0a, 0x00, 0x27];
+
+fn classify(
+    name: &str,
+    address: IpAddr,
+    mac: Option<[u8; 6]>,
+    point_to_point: bool,
+    holds_default_route: bool,
+) -> AdapterKind {
+    if address.is_loopback() {
+        return AdapterKind::Loopback;
+    }
+    let link_local = match address {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    if link_local {
+        return AdapterKind::LinkLocal;
+    }
+    let name = name.to_ascii_lowercase();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+    if starts(&CELLULAR_PREFIXES) {
+        return AdapterKind::Cellular;
+    }
+    if point_to_point || starts(&VPN_PREFIXES) {
+        return AdapterKind::Vpn;
+    }
+    let looks_virtual = starts(&VIRTUAL_PREFIXES)
+        || VIRTUAL_PARTS.iter().any(|part| name.contains(part))
+        || mac.is_some_and(|mac| mac[..3] == VIRTUALBOX_HOST_MAC);
+    // With an external Hyper-V switch the real network moves to a "vEthernet"
+    // adapter. That one carries the default route; host-only networks never do.
+    if looks_virtual && !holds_default_route {
+        return AdapterKind::Virtual;
+    }
+    AdapterKind::Physical
+}
+
+/// Source address the system would use towards the internet. Sends nothing.
+fn default_route_address(probe: IpAddr) -> Option<IpAddr> {
+    let any: SocketAddr = match probe {
+        IpAddr::V4(_) => ([0u8; 4], 0).into(),
+        IpAddr::V6(_) => ([0u16; 8], 0).into(),
+    };
+    let socket = UdpSocket::bind(any).ok()?;
+    socket.connect((probe, 9)).ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
+/// Every address of this device with its classification.
+pub fn adapters() -> Vec<NetworkAdapter> {
+    let interfaces = match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces,
+        Err(error) => {
+            tracing::warn!(%error, "cannot list network adapters");
+            return Vec::new();
+        }
+    };
+    // Documentation address: routable by the table, never contacted.
+    let default_route = default_route_address(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)));
+    let mut adapters: Vec<NetworkAdapter> = interfaces
+        .into_iter()
+        .map(|interface| {
+            let address = interface.ip();
+            let mac = interface.mac_addr.map(|mac| mac.octets());
+            NetworkAdapter {
+                kind: classify(
+                    &interface.name,
+                    address,
+                    mac,
+                    interface.is_p2p,
+                    default_route == Some(address),
+                ),
+                name: interface.name,
+                address,
+            }
+        })
+        .collect();
+    adapters.sort_by(|a, b| (&a.name, a.address).cmp(&(&b.name, b.address)));
+    adapters.dedup();
+    adapters
+}
+
+/// Addresses that can only belong to a local network.
+pub fn is_private_address(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_loopback(),
+    }
+}
+
+/// Private addresses worth putting into a ticket. Loopback only on request, for
+/// peers on this same machine.
+pub fn lan_ips(include_loopback: bool) -> Vec<IpAddr> {
+    adapters()
+        .into_iter()
+        .filter(|adapter| {
+            adapter.is_usable() || (include_loopback && adapter.kind == AdapterKind::Loopback)
+        })
+        .map(|adapter| adapter.address)
+        .filter(is_private_address)
+        .collect()
+}
+
+/// Whether `ip` belongs to an adapter of this device that nobody else can reach.
+pub fn is_unreachable_own_address(adapters: &[NetworkAdapter], ip: IpAddr) -> bool {
+    adapters.iter().any(|adapter| {
+        adapter.address == ip
+            && !matches!(
+                adapter.kind,
+                AdapterKind::Physical | AdapterKind::Vpn | AdapterKind::Cellular
+            )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(name: &str, ip: &str) -> AdapterKind {
+        let ip = ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        classify(name, ip, None, false, false)
+    }
+
+    #[test]
+    fn real_networks_are_kept() {
+        for name in [
+            "Wi-Fi",
+            "Ethernet",
+            "Ethernet 2",
+            "Local Area Connection* 10",
+            "eth0",
+            "enp5s0",
+            "wlan0",
+            "wlp2s0",
+            "en0",
+            "bridge0",
+            "ap0",
+            "swlan0",
+        ] {
+            assert_eq!(kind(name, "192.168.1.20"), AdapterKind::Physical, "{name}");
+        }
+    }
+
+    #[test]
+    fn virtual_and_unreachable_adapters_are_filtered() {
+        for name in [
+            "vEthernet (WSL (Hyper-V firewall))",
+            "vEthernet (Default Switch)",
+            "docker0",
+            "br-1f2e3d",
+            "veth12ab",
+            "VirtualBox Host-Only Network",
+            "VMware Network Adapter VMnet8",
+            "vboxnet0",
+            "virbr0",
+            "bridge100",
+        ] {
+            assert_eq!(kind(name, "172.20.0.1"), AdapterKind::Virtual, "{name}");
+        }
+        assert_eq!(kind("Ethernet", "169.254.7.7"), AdapterKind::LinkLocal);
+        assert_eq!(kind("Wi-Fi", "fe80::1"), AdapterKind::LinkLocal);
+        assert_eq!(kind("lo", "127.0.0.1"), AdapterKind::Loopback);
+        assert_eq!(kind("tailscale0", "100.64.0.1"), AdapterKind::Vpn);
+        assert_eq!(kind("rmnet_data0", "10.1.2.3"), AdapterKind::Cellular);
+    }
+
+    #[test]
+    fn mac_and_default_route_decide_unclear_cases() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 56, 1));
+        let vbox = Some([0x0a, 0x00, 0x27, 0, 0, 5]);
+        assert_eq!(
+            classify("Ethernet 3", ip, vbox, false, false),
+            AdapterKind::Virtual
+        );
+        assert_eq!(
+            classify("vEthernet (External)", ip, None, false, true),
+            AdapterKind::Physical
+        );
+    }
+
+    #[test]
+    fn tickets_never_contain_filtered_addresses() {
+        let all = adapters();
+        for ip in lan_ips(false) {
+            assert!(all.iter().any(|a| a.address == ip && a.is_usable()), "{ip}");
+        }
+    }
+}

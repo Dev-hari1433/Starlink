@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use starlink_storage::MemoryProfile;
+use starlink_protocol::ContentKind;
 use starlink_transport::{RelayPolicy, TransportKind, TransportMode};
 
-use crate::{TelemetryEvent, TransferState};
+use crate::{RuntimeProfile, TelemetryEvent, TransferState};
 
 /// What to do with offers from other devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11,6 +11,8 @@ pub enum AcceptPolicy {
     /// Emit [`NodeEvent::OfferReceived`] and wait for `accept` or `reject`.
     #[default]
     Ask,
+    /// Accept offers from trusted devices, ask about all others.
+    AcceptTrusted,
     AcceptAll,
 }
 
@@ -27,7 +29,7 @@ pub struct NodeConfig {
     pub lanes: u32,
     /// `0` picks a free port.
     pub lan_port: u16,
-    pub memory: MemoryProfile,
+    pub profile: RuntimeProfile,
     pub relays: RelayPolicy,
     /// Announce this device and browse for others on the local network.
     pub discovery: bool,
@@ -60,7 +62,7 @@ impl NodeConfig {
             mode: TransportMode::Auto,
             lanes: 4,
             lan_port: 0,
-            memory: MemoryProfile::Desktop,
+            profile: RuntimeProfile::Desktop,
             relays: RelayPolicy::Public,
             discovery: true,
             advertise_loopback: false,
@@ -137,6 +139,13 @@ pub enum NodeEvent {
         code: String,
         needs_confirmation: bool,
     },
+    /// The connection moved to another kind of path, for example from a relay to
+    /// a direct one.
+    PathChanged {
+        transfer_id: String,
+        previous: TransportKind,
+        current: TransportKind,
+    },
     PeerDiscovered(NearbyDevice),
     PeerUpdated(NearbyDevice),
     PeerLost {
@@ -174,6 +183,23 @@ pub struct TransferSnapshot {
     pub finalize_ms: f64,
     pub root_hash: Option<String>,
     pub saved_paths: Vec<String>,
+    /// Files, or something from the sender's clipboard.
+    pub content: ContentKind,
+    /// The first file names.
+    pub preview: Vec<String>,
+    /// 4-digit code to compare with the other device, once known.
+    pub sas_code: Option<String>,
+    /// Waiting for [`crate::StarlinkNode::confirm_sas`].
+    pub awaiting_sas: bool,
+    /// Waiting for [`crate::StarlinkNode::accept`] or `reject`.
+    pub awaiting_accept: bool,
+}
+
+/// One file of a transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFile {
+    pub path: String,
+    pub size: u64,
 }
 
 impl TransferSnapshot {

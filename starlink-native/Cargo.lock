@@ -3125,6 +3125,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "data-encoding",
+ "if-addrs 0.16.0",
  "mdns-sd",
  "postcard",
  "serde",
@@ -3161,6 +3162,7 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3169,11 +3171,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "if-addrs 0.16.0",
  "iroh",
  "rcgen",
  "rustls",
  "socket2",
+ "starlink-discovery",
  "starlink-protocol",
  "thiserror 2.0.28",
  "tokio",

@@ -10,10 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+starlink-discovery.workspace = true
 starlink-protocol.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-if-addrs.workspace = true
 iroh.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

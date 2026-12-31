@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, VecDeque},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use starlink_transport::TransportKind;
 
-use crate::{Direction, TransferState, node::Inner};
+use crate::{Direction, NodeEvent, TransferState, node::Inner};
 
 /// Interval between telemetry events.
 pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -29,6 +30,8 @@ pub struct TelemetryEvent {
     pub average_bytes_per_sec: u64,
     pub eta_ms: Option<u64>,
     pub transport: Option<TransportKind>,
+    /// The route in words, such as `LAN Kernel TCP (4 lanes)`.
+    pub path: String,
     pub remote_address: Option<String>,
     pub lanes: u32,
     pub rtt_ms: Option<f64>,
@@ -38,6 +41,49 @@ pub struct TelemetryEvent {
     pub pool_in_use_bytes: u64,
     pub pool_peak_bytes: u64,
     pub pool_capacity_bytes: u64,
+}
+
+/// Human name of the region in a relay URL; the host itself if it is not known.
+pub(crate) fn relay_region(url: &str) -> String {
+    let host = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('.');
+    let region = match host.split(['-', '.']).next().unwrap_or(host) {
+        "use1" => "US East",
+        "usw1" => "US West",
+        "euc1" | "euw1" => "Europe",
+        "aps1" => "Asia Pacific",
+        _ => host,
+    };
+    region.to_owned()
+}
+
+/// Describes the active route for people.
+pub(crate) fn describe_path(
+    kind: Option<TransportKind>,
+    remote: Option<&str>,
+    lanes: u32,
+) -> String {
+    let Some(kind) = kind else {
+        return "Connecting".to_owned();
+    };
+    let remote = remote.unwrap_or_default();
+    match kind {
+        TransportKind::LanTcp if lanes > 0 => format!("{kind} ({lanes} lanes)"),
+        TransportKind::QuicDirect => match remote.parse::<SocketAddr>() {
+            Ok(addr) if addr.is_ipv4() => format!("{kind} (IPv4)"),
+            Ok(_) => format!("{kind} (IPv6)"),
+            Err(_) => kind.to_string(),
+        },
+        TransportKind::QuicRelay if remote.contains("://") => {
+            format!("QUIC Encrypted Relay ({})", relay_region(remote))
+        }
+        TransportKind::LanTcp | TransportKind::QuicRelay => kind.to_string(),
+    }
 }
 
 /// Bytes moved within the last second.
@@ -70,6 +116,7 @@ impl SlidingRate {
 /// Publishes telemetry until the node shuts down.
 pub(crate) async fn run(node: Arc<Inner>) {
     let mut rates: HashMap<String, SlidingRate> = HashMap::new();
+    let mut kinds: HashMap<String, TransportKind> = HashMap::new();
     let mut ticks = tokio::time::interval(TELEMETRY_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -83,6 +130,19 @@ pub(crate) async fn run(node: Arc<Inner>) {
             let ended = snapshot.state.is_terminal();
             if ended && rates.remove(&transfer.id).is_none() {
                 continue;
+            }
+            if ended {
+                kinds.remove(&transfer.id);
+            } else if transfer.active_lanes() > 0
+                && let Some(current) = snapshot.transport
+                && let Some(previous) = kinds.insert(transfer.id.clone(), current)
+                && previous != current
+            {
+                transfer.emit(NodeEvent::PathChanged {
+                    transfer_id: transfer.id.clone(),
+                    previous,
+                    current,
+                });
             }
             let moved = transfer.moved_bytes();
             let rate = if ended {
@@ -112,6 +172,11 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 average_bytes_per_sec: average,
                 eta_ms: (rate > 0).then(|| (remaining as f64 * 1000.0 / rate as f64) as u64),
                 transport: snapshot.transport,
+                path: describe_path(
+                    snapshot.transport,
+                    route.as_ref().map(|route| route.remote.as_str()),
+                    transfer.active_lanes(),
+                ),
                 remote_address: route.as_ref().map(|route| route.remote.clone()),
                 lanes: transfer.active_lanes(),
                 rtt_ms: route.and_then(|route| route.rtt_ms),
@@ -129,6 +194,27 @@ pub(crate) async fn run(node: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_described_for_people() {
+        use TransportKind as K;
+        let text = |kind, remote| describe_path(Some(kind), Some(remote), 4);
+        assert_eq!(text(K::LanTcp, "10.0.0.2:1"), "LAN Kernel TCP (4 lanes)");
+        assert_eq!(text(K::QuicDirect, "1.2.3.4:5"), "QUIC Direct P2P (IPv4)");
+        assert_eq!(
+            text(K::QuicDirect, "[2001:db8::1]:5"),
+            "QUIC Direct P2P (IPv6)"
+        );
+        assert_eq!(
+            text(K::QuicRelay, "https://aps1-1.relay.n0.iroh.link./"),
+            "QUIC Encrypted Relay (Asia Pacific)"
+        );
+        assert_eq!(
+            text(K::QuicRelay, "https://relay.example.in/"),
+            "QUIC Encrypted Relay (relay.example.in)"
+        );
+        assert_eq!(describe_path(None, None, 0), "Connecting");
+    }
 
     #[test]
     fn rate_covers_the_last_second_only() {

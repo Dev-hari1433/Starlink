@@ -6,13 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use starlink_protocol::{DeviceId, Digest, Intent, PeerAuth, TransferId};
+use starlink_protocol::{ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId};
 use starlink_transport::{PeerAddr, TransportKind, TransportMode, TransportSession};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CoreError, Direction, NodeEvent, TransferError, TransferSnapshot, TransferState,
+    CoreError, Direction, NodeEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
     fsm::TransferFsm,
     link::{Link, Lost},
     receive::ReceiveState,
@@ -139,7 +139,20 @@ struct Details {
     clock: Clock,
     root: Option<Digest>,
     saved_paths: Vec<String>,
+    manifest: Option<Arc<Manifest>>,
+    sas_code: Option<String>,
+    question: Option<Question>,
 }
+
+/// What a person has to answer before the transfer goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    DoCodesMatch,
+    AcceptOffer,
+}
+
+/// Files listed in a snapshot.
+pub(crate) const PREVIEW_FILES: usize = 10;
 
 /// Shared handle of one transfer: the state machine, controls and counters.
 pub(crate) struct Transfer {
@@ -271,6 +284,32 @@ impl Transfer {
         details.saved_paths = saved_paths;
     }
 
+    pub fn set_manifest(&self, manifest: Arc<Manifest>) {
+        lock(&self.details).manifest = Some(manifest);
+    }
+
+    pub fn set_sas_code(&self, code: &str) {
+        lock(&self.details).sas_code = Some(code.to_owned());
+    }
+
+    /// Set before the matching event is sent and cleared once answered.
+    pub fn set_question(&self, question: Option<Question>) {
+        lock(&self.details).question = question;
+    }
+
+    pub fn files(&self, limit: usize) -> Vec<TransferFile> {
+        let manifest = lock(&self.details).manifest.clone();
+        manifest.map_or_else(Vec::new, |manifest| {
+            let files = manifest.files.iter().take(limit);
+            files
+                .map(|file| TransferFile {
+                    path: file.path.clone(),
+                    size: file.size,
+                })
+                .collect()
+        })
+    }
+
     pub fn root(&self) -> Option<Digest> {
         lock(&self.details).root
     }
@@ -307,6 +346,7 @@ impl Transfer {
 
     pub fn snapshot(&self) -> TransferSnapshot {
         let state = self.state();
+        let ended = state.is_terminal();
         let details = lock(&self.details);
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let load32 = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
@@ -335,6 +375,17 @@ impl Transfer {
             finalize_ms: load(&self.stats.finalize_us) as f64 / 1e3,
             root_hash: details.root.map(|root| DeviceId(root).to_string()),
             saved_paths: details.saved_paths.clone(),
+            content: details
+                .manifest
+                .as_ref()
+                .map_or(ContentKind::Files, |manifest| manifest.content),
+            preview: details.manifest.as_ref().map_or_else(Vec::new, |manifest| {
+                let files = manifest.files.iter().take(PREVIEW_FILES);
+                files.map(|file| file.path.clone()).collect()
+            }),
+            sas_code: details.sas_code.clone(),
+            awaiting_sas: details.question == Some(Question::DoCodesMatch) && !ended,
+            awaiting_accept: details.question == Some(Question::AcceptOffer) && !ended,
         }
     }
 }

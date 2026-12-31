@@ -2,7 +2,9 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockBitSet, DeviceId, Digest, Manifest, ProtocolError};
+use crate::{
+    BlockBitSet, DeviceId, Digest, Manifest, ProtocolError, bounded, identity::MAX_DEVICE_NAME_LEN,
+};
 
 /// Largest control frame accepted before the peer is authenticated.
 pub const MAX_PREAUTH_FRAME: usize = 4 * 1024;
@@ -71,6 +73,7 @@ pub enum ControlFrame {
     Hello {
         version: u16,
         device_id: DeviceId,
+        #[serde(deserialize_with = "bounded::string::<_, MAX_DEVICE_NAME_LEN>")]
         device_name: String,
         /// BLAKE3 commitment to the nonce revealed in `AuthChallenge`.
         commitment: Digest,

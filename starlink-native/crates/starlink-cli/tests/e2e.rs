@@ -15,8 +15,8 @@ use starlink_cli::bench::{
     random_file, random_folder, wait_until,
 };
 use starlink_core::{
-    PayloadSource, PeerTarget, StarlinkNode, TransferSnapshot, TransferState, TransportKind,
-    TransportMode,
+    NodeEvent, PayloadSource, PeerTarget, RelayPolicy, StarlinkNode, TransferSnapshot,
+    TransferState, TransportKind, TransportMode,
 };
 use starlink_discovery::Ticket;
 use starlink_storage::CheckpointStore;
@@ -309,7 +309,14 @@ async fn test_6_receiver_crash_resumes_missing_blocks_only() {
     // The receiver is the real program in its own process, so that it can be
     // killed without any chance to clean up.
     let mut process = Command::new(env!("CARGO_BIN_EXE_starlink"))
-        .args(["--relay", "none", "--name", "receiver", "--state-dir"])
+        .args([
+            "--relay",
+            "none",
+            "--loopback",
+            "--name",
+            "receiver",
+            "--state-dir",
+        ])
         .arg(&config.state_dir)
         .args(["receive", "--accept-all", "--mode", "lan", "--out"])
         .arg(&config.download_dir)
@@ -459,4 +466,245 @@ async fn test_8_damaged_block_is_resent_alone() {
         assert_received(&received, &source);
         pair.stop().await;
     }
+}
+
+/// Answers the code comparison with yes and returns the code seen.
+fn confirm_code(node: &StarlinkNode) -> impl Future<Output = Option<String>> {
+    let mut events = node.subscribe_events();
+    async move {
+        while let Ok(event) = events.recv().await {
+            if let NodeEvent::SasChallenge {
+                transfer_id,
+                code,
+                needs_confirmation,
+                ..
+            } = event
+            {
+                assert!(needs_confirmation);
+                assert!(node.snapshot(&transfer_id).unwrap().awaiting_sas);
+                node.confirm_sas(&transfer_id, true).unwrap();
+                return Some(code);
+            }
+        }
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_9_same_network_by_code_over_lan_tcp() {
+    let _serial = SERIAL.lock().await;
+    // Loopback is off: both sides find each other only through mDNS on the
+    // real network adapter.
+    let pair = Pair::start(TransportMode::Auto, |config| {
+        config.discovery = true;
+        config.advertise_loopback = false;
+    })
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("file.bin");
+    random_file(&source, 10, 64 * MIB).unwrap();
+    let sender_code = confirm_code(&pair.sender);
+    let receiver_code = confirm_code(&pair.receiver);
+
+    let share = pair.sender.share(file_source(&source)).await.unwrap();
+    let code = share.code.unwrap();
+    assert_eq!(code.len(), 6);
+    let started = Instant::now();
+    let id = pair
+        .receiver
+        .receive_from(PeerTarget::Code(code))
+        .await
+        .unwrap();
+    let (sender_code, receiver_code, received) =
+        tokio::join!(sender_code, receiver_code, completed(&pair.receiver, &id));
+    let received = received.unwrap();
+    eprintln!("found, verified and received in {:?}", started.elapsed());
+    assert_eq!(received.transport, Some(TransportKind::LanTcp));
+    assert_received(&received, &source);
+    assert_eq!(sender_code.as_ref().map(String::len), Some(4));
+    assert_eq!(
+        sender_code, receiver_code,
+        "both screens show the same code"
+    );
+    pair.stop().await;
+
+    // Addresses of virtual adapters that nobody answers do not cost LAN speed.
+    let pair = Pair::start(TransportMode::Auto, |_| {}).await.unwrap();
+    let ticket = pair.receiver.receive_ticket().await.unwrap();
+    let mut ticket: Ticket = ticket.parse().unwrap();
+    for unreachable in ["172.31.255.254:9", "10.255.255.254:9", "169.254.77.77:9"] {
+        ticket.lan_addrs.insert(0, unreachable.parse().unwrap());
+    }
+    let started = Instant::now();
+    let target = PeerTarget::Ticket(ticket.to_string());
+    let id = pair
+        .sender
+        .send(file_source(&source), target)
+        .await
+        .unwrap();
+    let sent = completed(&pair.sender, &id).await.unwrap();
+    eprintln!("past unreachable addresses in {:?}", started.elapsed());
+    assert_eq!(sent.transport, Some(TransportKind::LanTcp));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    pair.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_10_different_network_uses_quic() {
+    let _serial = SERIAL.lock().await;
+    let pair = Pair::start(TransportMode::Auto, |_| {}).await.unwrap();
+    let source = pair.dir.path().join("file.bin");
+    random_file(&source, 11, 64 * MIB).unwrap();
+    let ticket = pair.receiver.receive_ticket().await.unwrap();
+    let mut ticket: Ticket = ticket.parse().unwrap();
+    assert!(!ticket.lan_addrs.is_empty());
+    ticket.lan_addrs.clear();
+    let mut telemetry = pair.sender.subscribe_telemetry();
+    let target = PeerTarget::Ticket(ticket.to_string());
+    let id = pair
+        .sender
+        .send(file_source(&source), target)
+        .await
+        .unwrap();
+    let sent = completed(&pair.sender, &id).await.unwrap();
+    assert_eq!(sent.transport, Some(TransportKind::QuicDirect));
+    assert_eq!(sent.root_hash, Some(expected_root(&source)));
+    let mut paths = Vec::new();
+    while let Ok(event) = telemetry.try_recv() {
+        paths.push(event.path);
+    }
+    assert!(
+        paths.iter().any(|path| path == "QUIC Direct P2P (IPv4)"),
+        "{paths:?}"
+    );
+    pair.stop().await;
+}
+
+/// Highest resident memory of a process so far, in MiB.
+#[cfg(target_os = "linux")]
+fn peak_memory_mib(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"));
+    let kib = line.and_then(|line| line.split_whitespace().nth(1));
+    kib.unwrap().parse::<u64>().unwrap() / 1024
+}
+
+/// Two real processes with the settings phones use.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_11_mobile_profile_stays_below_80_mib() {
+    let _serial = SERIAL.lock().await;
+    for mode in ["lan", "quic"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("file.bin");
+        random_file(&source, 12, 512 * MIB).unwrap();
+        let start = |name: &str, args: &[&std::ffi::OsStr]| {
+            Command::new(env!("CARGO_BIN_EXE_starlink"))
+                .args(["--relay", "none", "--loopback", "--profile", "mobile"])
+                .args(["--name", name, "--state-dir"])
+                .arg(dir.path().join(name))
+                .args(args)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let out = dir.path().join("out");
+        let mut receiver = start(
+            "receiver",
+            &[
+                "receive".as_ref(),
+                "--accept-all".as_ref(),
+                "--mode".as_ref(),
+                mode.as_ref(),
+                "--out".as_ref(),
+                out.as_os_str(),
+            ],
+        );
+        let mut lines = BufReader::new(receiver.stdout.take().unwrap()).lines();
+        let ticket = lines
+            .find_map(|line| line.unwrap().strip_prefix("Ticket: ").map(str::to_owned))
+            .unwrap();
+        let mut sender = start(
+            "sender",
+            &[
+                "send".as_ref(),
+                source.as_os_str(),
+                "--mode".as_ref(),
+                mode.as_ref(),
+                "--to".as_ref(),
+                ticket.as_ref(),
+            ],
+        );
+        // The process prints its result before it exits, so memory is read then.
+        let mut sent = BufReader::new(sender.stdout.take().unwrap()).lines();
+        let result = sent.next().unwrap().unwrap();
+        let memory = (peak_memory_mib(sender.id()), peak_memory_mib(receiver.id()));
+        assert!(sender.wait().unwrap().success());
+        receiver.kill().unwrap();
+        receiver.wait().unwrap();
+        eprintln!(
+            "{mode}: {result}; peak memory {} MiB sending, {} MiB receiving",
+            memory.0, memory.1
+        );
+        assert!(memory.0 < 80 && memory.1 < 80, "{memory:?} MiB");
+        assert_eq!(expected_root(&out.join("file.bin")), expected_root(&source));
+    }
+}
+
+/// Needs internet access. Run with
+/// `cargo test --release -p starlink-cli -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "uses the public relays; run it on request"]
+async fn live_public_relay_64_mib() {
+    let _serial = SERIAL.lock().await;
+    let pair = Pair::start(TransportMode::Auto, |config| {
+        config.relays = RelayPolicy::Public;
+        config.advertise_loopback = false;
+    })
+    .await
+    .unwrap();
+    let report = pair.receiver.doctor().await;
+    assert!(report.relay_connected, "{:?}", report.problems);
+    let source = pair.dir.path().join("file.bin");
+    random_file(&source, 13, 64 * MIB).unwrap();
+    // Without any address, the first packets have to go through the relay.
+    let ticket = pair.receiver.receive_ticket().await.unwrap();
+    let mut ticket: Ticket = ticket.parse().unwrap();
+    ticket.lan_addrs.clear();
+    ticket.quic_addrs.clear();
+    assert!(ticket.relay_url.is_some());
+
+    let mut telemetry = pair.sender.subscribe_telemetry();
+    let mut events = pair.sender.subscribe_events();
+    let target = PeerTarget::Ticket(ticket.to_string());
+    let id = pair
+        .sender
+        .send(file_source(&source), target)
+        .await
+        .unwrap();
+    let sent = completed(&pair.sender, &id).await.unwrap();
+    assert_eq!(sent.root_hash, Some(expected_root(&source)));
+    let mut last = String::new();
+    while let Ok(event) = telemetry.try_recv() {
+        if event.lanes > 0 && event.path != last {
+            eprintln!("path: {}, rtt {:?} ms", event.path, event.rtt_ms);
+            last = event.path;
+        }
+    }
+    while let Ok(event) = events.try_recv() {
+        if let NodeEvent::PathChanged {
+            previous, current, ..
+        } = event
+        {
+            eprintln!("path changed: {previous} -> {current}");
+        }
+    }
+    eprintln!(
+        "64 MiB with home relay {:?}: finished over {:?} at {:.0} Mbps",
+        report.relay_region,
+        sent.transport,
+        sent.average_gbps() * 1000.0
+    );
+    pair.stop().await;
 }

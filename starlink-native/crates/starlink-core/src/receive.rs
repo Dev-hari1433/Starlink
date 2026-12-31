@@ -20,13 +20,12 @@ use crate::{
     link::Link,
     node::Inner,
     send::{MAX_RESENDS, STALL_TIMEOUT, apply_remote_pause, set_progress, unexpected},
-    transfer::{SessionEnd, Transfer},
+    transfer::{PREVIEW_FILES, Question, Route, SessionEnd, Transfer},
 };
 
 /// Commit a checkpoint after this many bytes or this much time.
 const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
-const PREVIEW_FILES: usize = 10;
 
 enum Event {
     Written { index: u32, digest: Digest },
@@ -260,6 +259,7 @@ async fn prepare(
     let peer = link.peer.clone();
     let manifest = Arc::new(manifest);
     let plan = Arc::new(TransferPlan::new(&manifest).map_err(TransferError::from)?);
+    transfer.set_manifest(manifest.clone());
     let stats = &transfer.stats;
     stats
         .total_bytes
@@ -276,7 +276,15 @@ async fn prepare(
     {
         return Ok(state);
     }
-    if node.config.accept == AcceptPolicy::Ask {
+    let asks = match node.config.accept {
+        // Whoever entered the ticket or code already asked for these files.
+        _ if matches!(transfer.route, Route::Dial { .. }) => false,
+        AcceptPolicy::Ask => true,
+        AcceptPolicy::AcceptTrusted => !node.is_trusted(peer.device_id, None).await,
+        AcceptPolicy::AcceptAll => false,
+    };
+    if asks {
+        transfer.set_question(Some(Question::AcceptOffer));
         transfer.emit(NodeEvent::OfferReceived {
             transfer_id: transfer.id.clone(),
             peer_id: peer.device_id.to_string(),
@@ -294,6 +302,7 @@ async fn prepare(
         let decided = link
             .wait_for(async { decision.wait_for(Option::is_some).await.map(|value| *value) })
             .await?;
+        transfer.set_question(None);
         match decided {
             None => return Err(SessionEnd::PeerCancelled),
             Some(Ok(Some(true))) => {}
@@ -313,7 +322,7 @@ async fn prepare(
         BlockSink::Discard
     } else {
         let (manifest, plan) = (manifest.clone(), plan.clone());
-        let (store, out_dir) = (node.store.clone(), node.config.download_dir.clone());
+        let (store, out_dir) = (node.store.clone(), node.download_dir());
         node.io
             .run(move || {
                 let record_manifest = manifest.as_ref().clone();

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -13,23 +14,23 @@ use starlink_protocol::{
     control::PullToken, derive_sas,
 };
 use starlink_storage::{
-    CheckpointStore, IoPool, MemoryProfile, PayloadSource, SlabPool, SlabPoolStats, SourceSet,
-    StorageError, TrustedPeer,
+    CheckpointStore, IoPool, PayloadSource, SlabPool, SlabPoolStats, SourceSet, StorageError,
+    TrustedPeer,
 };
 use starlink_transport::{
-    AuthenticatedSession, MAX_LANES, PeerAddr, RouterConfig, TransportRouter,
+    AuthenticatedSession, MAX_LANES, PeerAddr, RouterConfig, TransportMode, TransportRouter,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    CoreError, Direction, NearbyDevice, NodeConfig, NodeEvent, PeerTarget, ShareInfo,
-    TelemetryEvent, TransferError, TransferSnapshot, TransferState,
+    CoreError, Direction, DoctorReport, NearbyDevice, NodeConfig, NodeEvent, PeerTarget, ShareInfo,
+    TelemetryEvent, TransferError, TransferFile, TransferSnapshot, TransferState, doctor,
     link::Link,
     receive,
     send::{self, SendState},
     telemetry,
-    transfer::{Route, SessionEnd, Transfer, Work, lock},
+    transfer::{Question, Route, SessionEnd, Transfer, Work, lock},
 };
 
 const EVENT_BACKLOG: usize = 1024;
@@ -52,8 +53,9 @@ pub(crate) struct Inner {
     pub io: IoPool,
     pub shutdown: CancellationToken,
     pub telemetry: broadcast::Sender<TelemetryEvent>,
-    identity: Arc<DeviceIdentity>,
-    router: TransportRouter,
+    pub identity: Arc<DeviceIdentity>,
+    pub router: TransportRouter,
+    settings: Mutex<Settings>,
     discovery: Option<Discovery>,
     events: broadcast::Sender<NodeEvent>,
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
@@ -61,6 +63,12 @@ pub(crate) struct Inner {
     tasks: TaskTracker,
     #[cfg(feature = "fault-injection")]
     corrupted: std::sync::atomic::AtomicBool,
+}
+
+/// What the user may change while the node runs.
+struct Settings {
+    mode: TransportMode,
+    download_dir: PathBuf,
 }
 
 /// Secrets this device handed out.
@@ -94,10 +102,7 @@ impl Drop for StarlinkNode {
 impl StarlinkNode {
     /// Opens the state directory, sweeps stale checkpoints and goes online.
     pub async fn start(config: NodeConfig) -> Result<Self, CoreError> {
-        let io = IoPool::new(match config.memory {
-            MemoryProfile::Desktop => 8,
-            MemoryProfile::Mobile => 4,
-        });
+        let io = IoPool::new(config.profile.io_threads());
         let state_dir = config.state_dir.clone();
         let ttl = Duration::from_secs(u64::from(config.checkpoint_ttl_hours) * 3600);
         let (store, identity) = io
@@ -117,6 +122,7 @@ impl StarlinkNode {
             mode: config.mode,
             lan_port: config.lan_port,
             relays: config.relays.clone(),
+            quic_windows: config.profile.quic_windows(),
             advertise_loopback: config.advertise_loopback,
         };
         let (router, incoming) = TransportRouter::bind(identity.clone(), router_config).await?;
@@ -129,10 +135,14 @@ impl StarlinkNode {
             None
         };
         let inner = Arc::new(Inner {
-            pool: SlabPool::new(config.memory),
+            pool: SlabPool::new(config.profile.memory()),
             store: Arc::new(store),
             io,
             shutdown: CancellationToken::new(),
+            settings: Mutex::new(Settings {
+                mode: config.mode,
+                download_dir: config.download_dir.clone(),
+            }),
             telemetry: broadcast::Sender::new(EVENT_BACKLOG),
             identity,
             router,
@@ -173,6 +183,30 @@ impl StarlinkNode {
     /// One event per active transfer every 200 ms.
     pub fn subscribe_telemetry(&self) -> broadcast::Receiver<TelemetryEvent> {
         self.inner.telemetry.subscribe()
+    }
+
+    /// Transport for transfers started from now on. The engines that run were
+    /// fixed by [`NodeConfig::mode`]; start with `Auto` to be able to switch.
+    pub fn set_mode(&self, mode: TransportMode) {
+        lock(&self.inner.settings).mode = mode;
+    }
+
+    pub fn mode(&self) -> TransportMode {
+        self.inner.mode()
+    }
+
+    /// Folder for transfers accepted from now on.
+    pub fn set_download_dir(&self, dir: impl Into<PathBuf>) {
+        lock(&self.inner.settings).download_dir = dir.into();
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner.download_dir()
+    }
+
+    /// Checks network, relay and disk. Takes up to about ten seconds.
+    pub async fn doctor(&self) -> DoctorReport {
+        doctor::examine(&self.inner).await
     }
 
     pub fn memory_stats(&self) -> SlabPoolStats {
@@ -252,7 +286,7 @@ impl StarlinkNode {
             Direction::Send,
             Route::Dial {
                 peer,
-                mode: self.inner.config.mode,
+                mode: self.inner.mode(),
                 lanes: self.inner.lanes(),
                 verified: token.is_some(),
                 intent: Intent::Push {
@@ -282,7 +316,7 @@ impl StarlinkNode {
             Direction::Receive,
             Route::Dial {
                 peer,
-                mode: self.inner.config.mode,
+                mode: self.inner.mode(),
                 lanes: self.inner.lanes(),
                 verified,
                 intent: Intent::Pull { token },
@@ -371,6 +405,15 @@ impl StarlinkNode {
         all.iter().map(|transfer| transfer.snapshot()).collect()
     }
 
+    /// The first `limit` files of a transfer.
+    pub fn transfer_files(
+        &self,
+        transfer_id: &str,
+        limit: u32,
+    ) -> Result<Vec<TransferFile>, CoreError> {
+        Ok(self.inner.transfer(transfer_id)?.files(limit as usize))
+    }
+
     /// Removes an ended transfer from the list.
     pub fn forget(&self, transfer_id: &str) -> Result<(), CoreError> {
         if !self.inner.transfer(transfer_id)?.state().is_terminal() {
@@ -399,6 +442,12 @@ impl StarlinkNode {
         };
         let store = self.inner.store.clone();
         Ok(self.inner.io.run(move || store.trust(&peer)).await?)
+    }
+
+    /// Devices trusted so far.
+    pub async fn trusted_peers(&self) -> Result<Vec<TrustedPeer>, CoreError> {
+        let store = self.inner.store.clone();
+        Ok(self.inner.io.run(move || store.trusted_peers()).await?)
     }
 
     pub async fn untrust_peer(&self, device_id: &str) -> Result<bool, CoreError> {
@@ -447,6 +496,20 @@ fn nearby(peer: &NearbyPeer) -> NearbyDevice {
 }
 
 impl Inner {
+    pub fn mode(&self) -> TransportMode {
+        lock(&self.settings).mode
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        lock(&self.settings).download_dir.clone()
+    }
+
+    pub fn nearby_count(&self) -> u32 {
+        self.discovery
+            .as_ref()
+            .map_or(0, |discovery| discovery.peers().len() as u32)
+    }
+
     pub fn lanes(&self) -> usize {
         (self.config.lanes as usize).clamp(1, MAX_LANES)
     }
@@ -480,6 +543,10 @@ impl Inner {
         wire_id: Option<TransferId>,
         work: Work,
     ) -> Arc<Transfer> {
+        let manifest = match &work {
+            Work::Send(state) => Some(state.source.manifest().clone()),
+            Work::Receive(_) => None,
+        };
         let sizes = match &work {
             Work::Send(state) => Some((
                 state.source.plan().total_bytes(),
@@ -496,6 +563,9 @@ impl Inner {
             work,
             self.events.clone(),
         );
+        if let Some(manifest) = manifest {
+            transfer.set_manifest(manifest);
+        }
         if let Some((bytes, blocks, files)) = sizes {
             transfer.stats.total_bytes.store(bytes, Ordering::Relaxed);
             transfer.stats.total_blocks.store(blocks, Ordering::Relaxed);
@@ -680,7 +750,7 @@ impl Inner {
         }
     }
 
-    async fn is_trusted(&self, peer: DeviceId, wire_id: Option<TransferId>) -> bool {
+    pub async fn is_trusted(&self, peer: DeviceId, wire_id: Option<TransferId>) -> bool {
         let store = self.store.clone();
         self.io
             .run(move || {
@@ -722,11 +792,16 @@ impl Inner {
             Direction::Receive => (peer.device_id, own),
         };
         let automatic = self.config.auto_confirm_sas;
+        let code = derive_sas(&peer.transcript, &sender, &receiver);
+        transfer.set_sas_code(&code);
+        if !automatic {
+            transfer.set_question(Some(Question::DoCodesMatch));
+        }
         transfer.emit(NodeEvent::SasChallenge {
             transfer_id: transfer.id.clone(),
             peer_id: peer.device_id.to_string(),
             peer_name: peer.device_name.clone(),
-            code: derive_sas(&peer.transcript, &sender, &receiver),
+            code,
             needs_confirmation: !automatic,
         });
         if !automatic {
@@ -735,6 +810,7 @@ impl Inner {
             let confirmed = link
                 .wait_for(async { decision.wait_for(Option::is_some).await.map(|value| *value) })
                 .await?;
+            transfer.set_question(None);
             match confirmed {
                 None => return Err(SessionEnd::PeerCancelled),
                 Some(Ok(Some(true))) => {}

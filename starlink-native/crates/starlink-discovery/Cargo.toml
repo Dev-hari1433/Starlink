@@ -13,6 +13,7 @@ workspace = true
 starlink-protocol.workspace = true
 blake3.workspace = true
 data-encoding.workspace = true
+if-addrs.workspace = true
 mdns-sd.workspace = true
 postcard.workspace = true
 serde.workspace = true

@@ -7,7 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use starlink_protocol::{
-    BlockLayout, Digest, FileEntry, Manifest, TransferPlan,
+    BlockLayout, ContentKind, Digest, FileEntry, Manifest, TransferPlan,
     plan::{BundleEncodeError, encode_bundle},
 };
 
@@ -71,6 +71,12 @@ impl SourceSet {
         }
         if scan.manifest.files.is_empty() && scan.manifest.empty_dirs.is_empty() {
             return Err(StorageError::NothingToSend);
+        }
+        if inputs
+            .iter()
+            .all(|input| matches!(input, PayloadSource::Memory { .. }))
+        {
+            scan.manifest.content = ContentKind::Clipboard;
         }
         let plan = TransferPlan::new(&scan.manifest)?;
         Ok(Self {

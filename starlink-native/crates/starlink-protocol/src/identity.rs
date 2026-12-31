@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::{ControlFrame, Digest, PROTOCOL_VERSION, ProtocolError};
 
 const SIGNATURE_CONTEXT: &[u8] = b"starlink auth v1\0";
-const MAX_NAME_BYTES: usize = 128;
+/// Longest device name accepted from a peer, in bytes.
+pub const MAX_DEVICE_NAME_LEN: usize = 128;
 
 pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), ProtocolError> {
     aws_lc_rs::rand::SecureRandom::fill(&SystemRandom::new(), out)
@@ -141,7 +142,7 @@ impl<'a> Handshake<'a> {
     ) -> Result<Self, ProtocolError> {
         let nonce = random_bytes()?;
         let mut name = device_name.to_owned();
-        while name.len() > MAX_NAME_BYTES {
+        while name.len() > MAX_DEVICE_NAME_LEN {
             name.pop();
         }
         let hello = ControlFrame::Hello {
@@ -187,7 +188,7 @@ impl<'a> Handshake<'a> {
         if *version != PROTOCOL_VERSION {
             return Err(ProtocolError::UnsupportedVersion(*version));
         }
-        if device_name.len() > MAX_NAME_BYTES {
+        if device_name.len() > MAX_DEVICE_NAME_LEN {
             return Err(ProtocolError::AuthFailed("device name too long"));
         }
         if expected_peer.is_some_and(|expected| expected != *device_id) {

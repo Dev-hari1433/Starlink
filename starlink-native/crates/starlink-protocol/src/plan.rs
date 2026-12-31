@@ -283,6 +283,7 @@ mod tests {
 
     fn manifest(sizes: &[u64]) -> Manifest {
         Manifest {
+            content: Default::default(),
             files: sizes
                 .iter()
                 .enumerate()

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -530,30 +530,4 @@ async fn dial(
         peer,
         role: HandshakeRole::Dialer,
     })
-}
-
-/// Addresses that can only belong to the local network.
-pub fn is_lan_address(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_loopback(),
-    }
-}
-
-/// This device's LAN addresses. Loopback is included only on request.
-pub fn local_lan_ips(include_loopback: bool) -> Vec<IpAddr> {
-    let mut ips: Vec<IpAddr> = match if_addrs::get_if_addrs() {
-        Ok(interfaces) => interfaces
-            .into_iter()
-            .map(|interface| interface.ip())
-            .filter(|ip| is_lan_address(ip) && (include_loopback || !ip.is_loopback()))
-            .collect(),
-        Err(error) => {
-            tracing::warn!(%error, "cannot list network interfaces");
-            Vec::new()
-        }
-    };
-    ips.sort();
-    ips.dedup();
-    ips
 }

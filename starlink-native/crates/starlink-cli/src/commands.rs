@@ -46,7 +46,8 @@ fn node_config(device: &DeviceArgs, download_dir: PathBuf) -> Result<NodeConfig,
     let name = device.name.clone().unwrap_or_else(default_name);
     let mut config = NodeConfig::new(name, state_dir, download_dir);
     config.relays = device.relay.clone();
-    config.advertise_loopback = true;
+    config.profile = device.profile.into();
+    config.advertise_loopback = device.loopback;
     Ok(config)
 }
 
@@ -64,7 +65,7 @@ fn peer_target(text: &str) -> PeerTarget {
 pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
     let mut config = node_config(device, PathBuf::from("."))?;
     config.mode = args.mode.into();
-    config.lanes = args.lanes;
+    config.lanes = args.lanes.unwrap_or(config.profile.default_lanes());
     let node = StarlinkNode::start(config).await?;
     let sources = args.paths.into_iter().map(PayloadSource::Path).collect();
     let outcome = async {
@@ -86,7 +87,7 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
                 share.transfer_id
             }
         };
-        follow(&node, Some(&id), false).await
+        follow(&node, Some(&id)).await
     }
     .await;
     node.shutdown().await;
@@ -107,14 +108,13 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
         match args.ticket {
             Some(ticket) => {
                 let id = node.receive_from(peer_target(&ticket)).await?;
-                // The user already named the sender; a ticket needs no second yes.
-                follow(&node, Some(&id), true).await
+                follow(&node, Some(&id)).await
             }
             None => {
                 println!("Device: {}", node.device_id());
                 println!("Ticket: {}", node.receive_ticket().await?);
                 println!("Waiting for files. Press Ctrl+C to stop.");
-                follow(&node, None, false).await
+                follow(&node, None).await
             }
         }
     }
@@ -154,12 +154,17 @@ pub async fn discover(device: &DeviceArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `starlink doctor`
+pub async fn doctor(device: &DeviceArgs) -> Result<(), CliError> {
+    let node = StarlinkNode::start(node_config(device, PathBuf::from("."))?).await?;
+    let report = node.doctor().await;
+    node.shutdown().await;
+    print!("{}", ui::doctor(&report));
+    Ok(())
+}
+
 /// Shows progress and answers prompts. Returns when `only` ends, or on Ctrl+C.
-async fn follow(
-    node: &StarlinkNode,
-    only: Option<&str>,
-    preapproved: bool,
-) -> Result<(), CliError> {
+async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError> {
     let mut events = node.subscribe_events();
     let mut telemetry = node.subscribe_telemetry();
     // Catches anything that happened before subscribing.
@@ -204,7 +209,7 @@ async fn follow(
                         ui::bytes(total_bytes),
                         ui::printable(&preview.join(", ")),
                     );
-                    if preapproved || ui::confirm(question).await {
+                    if ui::confirm(question).await {
                         node.accept(&transfer_id)?;
                     } else {
                         node.reject(&transfer_id)?;
@@ -223,6 +228,11 @@ async fn follow(
                     } else {
                         eprintln!("Verification code with {peer_name}: {code}");
                     }
+                }
+                Ok(NodeEvent::PathChanged { transfer_id, previous, current })
+                    if concerns(&transfer_id) =>
+                {
+                    eprintln!("\nPath changed: {previous} -> {current}");
                 }
                 Err(RecvError::Closed) => return Ok(()),
                 Err(RecvError::Lagged(_)) => if let Some(id) = only {
@@ -247,11 +257,13 @@ fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), Cl
                 Direction::Receive => "Received",
             };
             println!(
-                "{verb} {} file(s), {} · {:.2} Gbps · verified in {:.2} ms",
+                "{verb} {} file(s), {} · {:.2} Gbps · verified in {:.2} ms{}",
                 done.file_count,
                 ui::bytes(done.total_bytes),
                 done.average_gbps(),
                 done.verify_ms,
+                done.transport
+                    .map_or_else(String::new, |kind| format!(" · over {kind}")),
             );
             for path in done.saved_paths.iter().take(10) {
                 println!("  {}", ui::printable(path));
