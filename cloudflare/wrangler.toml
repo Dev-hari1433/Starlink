@@ -1,26 +1,18 @@
 name = "starlink"
-main = "src/index.ts"
+main = "src/index.js"
 compatibility_date = "2026-12-21"
 
-[vars]
-ALLOWED_ORIGINS = "*"
-# Optional high-speed relay (see ../relay). Set the matching key with: wrangler secret put RELAY_SECRET
-# RELAY_URL = "wss://relay.example.com"
-STUN_URLS = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302"
-
-# Single-URL deployment: serves the React SPA from Cloudflare's edge CDN (unlimited free
-# bandwidth) while routing only /ws, /health, and /api/* through the Worker + Durable Object.
 [assets]
 directory = "../client/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/ws", "/health", "/api/*"]
 
-# SQLite-backed Durable Object (available on Workers Free plan — no credit card required).
-[[durable_objects.bindings]]
-name = "SIGNAL_HUB"
-class_name = "SignalHub"
-
+# History of the deployed Worker. v2 deletes the old signaling class and its room data on the
+# next deploy. Cloudflare requires both entries, so keep them.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SignalHub"]
+
+[[migrations]]
+tag = "v2"
+deleted_classes = ["SignalHub"]

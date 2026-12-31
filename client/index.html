@@ -3,8 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#090b0e" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -17,19 +16,6 @@
       href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Geist:wght@400;500;600;700&family=Mona+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script>
-      (() => {
-        try {
-          const saved = localStorage.getItem('starlink-theme') || localStorage.getItem('fluxdrop-theme');
-          const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-          if (saved === 'dark' || (!saved && prefersDark)) {
-            document.documentElement.classList.add('dark');
-          }
-        } catch {
-          // Ignore storage restrictions.
-        }
-      })();
-    </script>
   </head>
   <body>
     <div id="root"></div>

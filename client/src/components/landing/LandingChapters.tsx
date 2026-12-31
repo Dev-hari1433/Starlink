@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, FileVideo, Lock, QrCode, ShieldCheck } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 interface MetricTile {
   key: string;
@@ -42,7 +42,7 @@ const METRIC_TILES: MetricTile[] = [
 ];
 
 interface LandingChaptersProps {
-  onEnterApp: (tab: HeaderTab) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 export function LandingChapters({ onEnterApp }: LandingChaptersProps) {

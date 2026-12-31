@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   FileArchive,
   FileImage,
@@ -9,7 +9,7 @@ import {
   Monitor,
   Smartphone,
 } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 const PILL_COLS: Array<Array<{ label: string; hot?: boolean; kind: 'video' | 'photo' | 'zip' | 'link' }>> = [
   [
@@ -55,13 +55,12 @@ function PillIcon({ kind }: { kind: 'video' | 'photo' | 'zip' | 'link' }) {
 }
 
 interface LandingMarqueeProps {
-  onEnterApp: (tab: HeaderTab, pairingInput?: string) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 export function LandingMarquee({ onEnterApp }: LandingMarqueeProps) {
   const secRef = useRef<HTMLElement | null>(null);
   const colRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const [codeInput, setCodeInput] = useState('');
 
   useEffect(() => {
     const sec = secRef.current;
@@ -95,16 +94,6 @@ export function LandingMarquee({ onEnterApp }: LandingMarqueeProps) {
     rafId = window.requestAnimationFrame(frame);
     return () => window.cancelAnimationFrame(rafId);
   }, []);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = codeInput.trim();
-    if (trimmed) {
-      onEnterApp('receive', trimmed);
-    } else {
-      onEnterApp('send');
-    }
-  };
 
   return (
     <section
@@ -145,24 +134,14 @@ export function LandingMarquee({ onEnterApp }: LandingMarqueeProps) {
             <span>Send it straight there.</span>
           </h2>
           <p className="lede" data-mb-reveal="rise">
-            Have a 6-character code or share link? Enter it here to connect right away — or open Send to create one.
+            From your device to theirs, with nothing stored online along the way.
           </p>
 
-          <form className="nx-form" onSubmit={handleSubmit}>
-            <input
-              type="text"
-              value={codeInput}
-              onChange={(e) => setCodeInput(e.target.value)}
-              placeholder="Enter 6-character code or paste link"
-              aria-label="Room code or share link"
-              autoCapitalize="characters"
-              autoCorrect="off"
-              spellCheck={false}
-            />
-            <button type="submit">
-              {codeInput.trim() ? 'Connect now' : 'Start sending'}
+          <div className="nx-form">
+            <button type="button" onClick={() => onEnterApp('send')}>
+              Start sending
             </button>
-          </form>
+          </div>
 
           <ul className="nx-checks" aria-label="Supported browsers and devices">
             <li>Works directly in the browser on</li>

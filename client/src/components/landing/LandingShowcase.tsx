@@ -8,14 +8,14 @@ import {
   Wifi,
   Zap,
 } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 interface ShowcaseItem {
   id: string;
   tabLabel: string;
   title: string;
   description: string;
-  tab: HeaderTab;
+  tab: AppAction;
   ctaLabel: string;
   desktopPreview: React.ReactNode;
   mobilePreview: React.ReactNode;
@@ -233,7 +233,7 @@ const SHOWCASE_ITEMS: ShowcaseItem[] = [
 ];
 
 interface LandingShowcaseProps {
-  onEnterApp: (tab: HeaderTab) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 export function LandingShowcase({ onEnterApp }: LandingShowcaseProps) {

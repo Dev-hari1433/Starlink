@@ -8,7 +8,7 @@ import {
   Smartphone,
   Zap,
 } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 interface RotatingItem {
   label: string;
@@ -57,7 +57,7 @@ const ROTATING_ITEMS: RotatingItem[] = [
 ];
 
 interface LandingHeroProps {
-  onEnterApp: (tab: HeaderTab) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 export function LandingHero({ onEnterApp }: LandingHeroProps) {

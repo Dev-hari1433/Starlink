@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
-import type { HeaderTab } from '../Header.js';
+import type { AppAction } from './app-target.js';
 
 interface LandingNavProps {
-  onEnterApp: (tab: HeaderTab) => void;
+  onEnterApp: (tab: AppAction) => void;
 }
 
 const NAV_LINKS = [
@@ -30,7 +30,7 @@ export function LandingNav({ onEnterApp }: LandingNavProps) {
     };
   }, [menuOpen]);
 
-  const handleAction = (tab: HeaderTab) => {
+  const handleAction = (tab: AppAction) => {
     setMenuOpen(false);
     onEnterApp(tab);
   };
