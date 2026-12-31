@@ -184,6 +184,17 @@ jobs:
         if: matrix.target == 'windows' || matrix.target == 'macos'
         run: flutter test integration_test -d ${{ matrix.target }}
       - run: flutter build ${{ matrix.target }} --release ${{ matrix.target == 'ios' && '--no-codesign' || '' }}
+      - name: The Windows release is complete and starts
+        if: matrix.target == 'windows'
+        run: |
+          $folder = "${{ matrix.output }}"
+          foreach ($name in 'msvcp140', 'vcruntime140', 'vcruntime140_1') {
+            if (!(Test-Path "$folder/$name.dll")) { throw "$name.dll is missing" }
+          }
+          $app = Start-Process "$folder/starlink_app.exe" -PassThru
+          Start-Sleep 15
+          if ($app.HasExited) { throw "the app stopped with code $($app.ExitCode)" }
+          Stop-Process $app
       - if: matrix.target == 'apk'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \

@@ -46,7 +46,10 @@ void main() {
     await _until(tester, find.byType(TicketQr));
     final link = tester.widget<TicketQr>(find.byType(TicketQr)).data;
 
-    final root = await (await getTemporaryDirectory()).createTemp('peer');
+    // macOS names the folder but does not create it.
+    final temporary = await getTemporaryDirectory();
+    await temporary.create(recursive: true);
+    final root = await temporary.createTemp('peer');
     addTearDown(() => root.delete(recursive: true));
     final source = File('${root.path}/holiday.bin');
     final content = Uint8List(48 * 1024 * 1024 + 7);
