@@ -31,7 +31,7 @@ flutter test engine_test              # the bindings with the real engine
 ```
 
 After changing `../crates/starlink-ffi/src/api`, run
-`flutter_rust_bridge_codegen generate` here.
+`flutter_rust_bridge_codegen generate` here and `cargo fmt --all` in `..`.
 
 ## How it is put together
 
