@@ -613,6 +613,71 @@ async fn test_10_different_network_uses_quic() {
     pair.stop().await;
 }
 
+/// A relay on this machine that slows every device down to `bytes_per_second`,
+/// as public relays do.
+async fn slow_relay(bytes_per_second: u32) -> (iroh_relay::server::Server, String) {
+    use iroh_relay::server::{ClientRateLimit, Limits, RelayConfig, Server, ServerConfig};
+    let mut limits = Limits::default();
+    limits.client_rx = Some(ClientRateLimit::new(bytes_per_second.try_into().unwrap()));
+    let mut relay = RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0));
+    relay.limits = limits;
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    let server = Server::spawn(config).await.unwrap();
+    let url = format!("http://{}", server.http_addr().unwrap());
+    (server, url)
+}
+
+/// Two routers that allow no direct connection, as on many mobile networks.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_13_slow_relay_without_a_direct_path() {
+    let _serial = SERIAL.lock().await;
+    let (_relay, url) = slow_relay(384 * 1024).await;
+    let pair = Pair::start(TransportMode::QuicOnly, |config| {
+        config.relays = RelayPolicy::Only(vec![url.clone()]);
+    })
+    .await
+    .unwrap();
+    let source = pair.dir.path().join("file.bin");
+    random_file(&source, 13, 16 * MIB).unwrap();
+    let mut events = pair.sender.subscribe_events();
+    let started = Instant::now();
+    let (sent, received) = pair.transfer(file_source(&source)).await.unwrap();
+    eprintln!(
+        "16 MiB through a 384 KiB/s relay in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(sent.transport, Some(TransportKind::QuicRelay));
+    assert_received(&received, &source);
+    while let Ok(event) = events.try_recv() {
+        if let NodeEvent::StateChanged { state, .. } = event {
+            assert_ne!(
+                state,
+                TransferState::Reconnecting,
+                "the connection was lost"
+            );
+        }
+    }
+
+    // A cancel goes ahead of the file data that waits to be sent.
+    let (sent, received) = pair.begin(file_source(&source)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let started = Instant::now();
+    pair.sender.cancel(&sent).unwrap();
+    while !pair
+        .receiver
+        .snapshot(&received)
+        .unwrap()
+        .state
+        .is_terminal()
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!("cancel crossed the slow relay in {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    pair.stop().await;
+}
+
 /// Highest resident memory of a process so far, in MiB.
 #[cfg(target_os = "linux")]
 fn peak_memory_mib(pid: u32) -> u64 {

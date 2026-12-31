@@ -189,6 +189,9 @@ state except `Completed` can move to `Cancelled` or (unless already cancelled)
 * **Adapters** are classified (`starlink-discovery/src/nic.rs`). WSL, Hyper-V, Docker,
   VirtualBox, VMware and link-local addresses never enter a ticket, unless the adapter
   carries the default route. LAN TCP is offered on private addresses only.
+* **Slow connections**: QUIC lanes have priorities, so that one 4 MiB block after the
+  other gets through, and control messages go first. Any arriving data, also a part of
+  a block, counts as progress and as a sign of life.
 * **Path**: a QUIC transfer may start over a relay and move to a direct path. Telemetry
   names the current one (`LAN Kernel TCP`, `QUIC Direct P2P`, `QUIC Relay`) and
   `PathChanged` reports each move.
@@ -205,17 +208,17 @@ sender and receiver in one process over loopback, on a shared cloud container
 
 | Case | Gbps | MB/s | Gbps incl. sync | Verification ms | Peak slab pool MiB |
 |---|---|---|---|---|---|
-| LAN TCP + TLS 1.3, disk to disk | 14.46 | 1808 | 14.26 | 0.009 | 64 |
-| iroh QUIC, disk to disk | 4.04 | 505 | 4.02 | 0.018 | 64 |
-| LAN TCP + TLS 1.3, 1,000 files | 11.08 | 1385 | 5.36 | 0.008 | 56 |
-| iroh QUIC, 1,000 files | 3.52 | 441 | 2.54 | 0.006 | 64 |
-| LAN TCP + TLS 1.3, RAM to RAM | 17.83 | 2229 | 17.83 | 0.019 | 56 |
-| iroh QUIC, RAM to RAM | 4.31 | 539 | 4.31 | 0.014 | 64 |
+| LAN TCP + TLS 1.3, disk to disk | 13.17 | 1647 | 12.93 | 0.007 | 64 |
+| iroh QUIC, disk to disk | 4.24 | 529 | 4.23 | 0.013 | 64 |
+| LAN TCP + TLS 1.3, 1,000 files | 11.22 | 1403 | 5.41 | 0.006 | 56 |
+| iroh QUIC, 1,000 files | 3.84 | 481 | 2.76 | 0.005 | 64 |
+| LAN TCP + TLS 1.3, RAM to RAM | 17.54 | 2192 | 17.54 | 0.011 | 56 |
+| iroh QUIC, RAM to RAM | 4.22 | 528 | 4.22 | 0.014 | 64 |
 
 * Speed is counted from the first payload byte to the last verified, written block.
   "Incl. sync" also waits for the device flush and the renames.
 * Source files are read through the operating system's cache.
-* A plain single-threaded write and sync of 1 GiB reached 10.83 Gbps on the same
+* A plain single-threaded write and sync of 1 GiB reached 10.25 Gbps on the same
   machine. Results vary by around 40 % between runs because the host is shared.
 * Peak memory of the separate CLI processes: 109 MiB sending and 117 MiB receiving
   100 MB; 111 MiB and 140 MiB for 8 GB.
@@ -225,9 +228,10 @@ its slowest link: about 0.94 Gbps on gigabit Ethernet, usually less on Wi-Fi.
 
 ## Tests
 
-`cargo test --workspace --release` runs unit tests and twelve end-to-end tests
+`cargo test --workspace --release` runs unit tests and thirteen end-to-end tests
 (`crates/starlink-cli/tests/e2e.rs`) over real encrypted connections, including a
-receiver process that is killed and restarted. The bit-flip test uses the
+receiver process that is killed and restarted, and a relay limited to 384 KiB/s with
+no direct path. The bit-flip test uses the
 `fault-injection` feature, which release builds of the program do not contain.
 `-- --ignored` adds a transfer over the public relay.
 

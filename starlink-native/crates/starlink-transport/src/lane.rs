@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
 use iroh::endpoint::{ReadExactError, RecvStream, SendStream};
 use starlink_protocol::{DATA_HEADER_LEN, DIGEST_LEN, DataHeader, Digest};
@@ -8,6 +10,9 @@ use tokio::{
 use tokio_rustls::TlsStream;
 
 use crate::TransportError;
+
+/// How often a block that is being read counts as progress.
+const PROGRESS_STEP: usize = 64 * 1024;
 
 /// Sending end of one data lane.
 #[derive(Debug)]
@@ -85,22 +90,31 @@ impl LaneRx {
         Ok(Some(DataHeader::decode(&raw)?))
     }
 
-    /// Reads the payload into `out`, then the digest trailer.
-    pub async fn recv_payload(&mut self, out: &mut [u8]) -> Result<Digest, TransportError> {
+    /// Reads the payload into `out`, then the digest trailer. Adds to `arrived`
+    /// on the way, because one block can take a minute on a slow connection.
+    pub async fn recv_payload(
+        &mut self,
+        out: &mut [u8],
+        arrived: &AtomicU64,
+    ) -> Result<Digest, TransportError> {
         let mut digest = [0u8; DIGEST_LEN];
+        for part in out.chunks_mut(PROGRESS_STEP) {
+            self.read_exact(part).await?;
+            arrived.fetch_add(part.len() as u64, Ordering::Relaxed);
+        }
+        self.read_exact(&mut digest).await?;
+        Ok(digest)
+    }
+
+    async fn read_exact(&mut self, out: &mut [u8]) -> Result<(), TransportError> {
         match self {
             Self::Tcp(stream) => {
                 stream.read_exact(out).await?;
-                stream.read_exact(&mut digest).await?;
             }
             Self::Quic(stream) => {
                 stream.read_exact(out).await.map_err(TransportError::quic)?;
-                stream
-                    .read_exact(&mut digest)
-                    .await
-                    .map_err(TransportError::quic)?;
             }
         }
-        Ok(digest)
+        Ok(())
     }
 }

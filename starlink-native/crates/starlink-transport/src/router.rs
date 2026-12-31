@@ -290,7 +290,7 @@ mod tests {
             };
             while let Some(got) = lane.recv_header().await? {
                 let mut out = vec![0; got.payload_len as usize];
-                let digest = lane.recv_payload(&mut out).await?;
+                let digest = lane.recv_payload(&mut out, &Default::default()).await?;
                 assert_eq!((got, digest), (header, hash_block(&out)));
                 blocks += 1;
             }

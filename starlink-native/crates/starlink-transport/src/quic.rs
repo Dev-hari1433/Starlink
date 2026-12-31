@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher as _,
-    endpoint::{Connection, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets},
+    endpoint::{
+        Connection, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, RecvStream, SendStream,
+        VarInt, presets,
+    },
 };
 use starlink_discovery::nic;
 use starlink_protocol::{ALPN, DeviceIdentity, Digest, HandshakeRole, ProtocolError};
@@ -136,12 +139,15 @@ impl TransportSession for QuicSession {
 
     async fn open_send_lanes(&self, lanes: usize) -> Result<Vec<LaneTx>, TransportError> {
         let mut opened = Vec::with_capacity(lanes);
-        for _ in 0..lanes.clamp(1, MAX_LANES) {
+        for lane in 0..lanes.clamp(1, MAX_LANES) as i32 {
             let stream = self
                 .connection
                 .open_uni()
                 .await
                 .map_err(TransportError::quic)?;
+            // On a slow connection, one block after the other gets through
+            // instead of all of them at the same time.
+            stream.set_priority(-lane).map_err(TransportError::quic)?;
             opened.push(LaneTx::Quic(stream));
         }
         Ok(opened)
@@ -197,12 +203,18 @@ impl IrohQuicTransport {
             RelayPolicy::Disabled => {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             }
-            RelayPolicy::Custom(urls) => {
+            RelayPolicy::Custom(urls) | RelayPolicy::Only(urls) => {
                 let urls = urls
                     .iter()
                     .map(|url| url.parse::<RelayUrl>().map_err(TransportError::quic))
                     .collect::<Result<Vec<_>, _>>()?;
-                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(urls))
+                let builder =
+                    Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(urls));
+                if matches!(relays, RelayPolicy::Only(_)) {
+                    builder.clear_ip_transports()
+                } else {
+                    builder
+                }
             }
         };
         let endpoint = builder
@@ -334,8 +346,8 @@ impl IrohQuicTransport {
         let (send, recv) = connection.open_bi().await.map_err(TransportError::quic)?;
         establish(
             connection,
-            ControlTx::new(send),
-            ControlRx::new(recv),
+            send,
+            recv,
             HandshakeRole::Dialer,
             &self.identity,
             &self.device_name,
@@ -350,12 +362,15 @@ impl IrohQuicTransport {
 
 async fn establish(
     connection: Connection,
-    mut tx: ControlTx,
-    mut rx: ControlRx,
+    send: SendStream,
+    recv: RecvStream,
     role: HandshakeRole,
     identity: &DeviceIdentity,
     device_name: &str,
 ) -> Result<AuthenticatedSession, TransportError> {
+    // A cancel must not wait behind megabytes of file data.
+    send.set_priority(1).map_err(TransportError::quic)?;
+    let (mut tx, mut rx) = (ControlTx::new(send), ControlRx::new(recv));
     let mut binding: Digest = [0; 32];
     connection
         .export_keying_material(&mut binding, EXPORTER_LABEL, b"")
@@ -415,8 +430,8 @@ async fn accept_loop(
                 let (send, recv) = connection.accept_bi().await.map_err(TransportError::quic)?;
                 establish(
                     connection,
-                    ControlTx::new(send),
-                    ControlRx::new(recv),
+                    send,
+                    recv,
                     HandshakeRole::Listener,
                     &identity,
                     &name,

@@ -28,6 +28,7 @@ tokio.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
 starlink-core = { workspace = true, features = ["fault-injection"] }
 starlink-discovery.workspace = true
 starlink-storage.workspace = true

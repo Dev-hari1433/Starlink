@@ -11,7 +11,10 @@ use crate::{Direction, NodeEvent, TransferState, node::Inner};
 
 /// Interval between telemetry events.
 pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Shortest span that a speed is measured over.
 const WINDOW: Duration = Duration::from_secs(1);
+/// Silence this many times longer than usual means that nothing moves.
+const STALLED_AFTER: u32 = 3;
 
 /// Live measurements of one transfer, sent every 200 ms while it is active and
 /// once more when it ends.
@@ -86,30 +89,45 @@ pub(crate) fn describe_path(
     }
 }
 
-/// Bytes moved within the last second.
+/// Speed over the last second, or over the last two arrivals when these are
+/// further apart: on a slow connection a whole block takes many seconds.
 #[derive(Default)]
 struct SlidingRate {
+    /// The moments at which the total had changed.
     samples: VecDeque<(Instant, u64)>,
 }
 
 impl SlidingRate {
     fn update(&mut self, now: Instant, total: u64) -> u64 {
-        self.samples.push_back((now, total));
+        if self.samples.back().is_none_or(|(_, bytes)| *bytes != total) {
+            self.samples.push_back((now, total));
+        }
         // Keep one sample at or beyond the window edge as the baseline.
-        while self
-            .samples
-            .get(1)
-            .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+        while self.samples.len() > 2
+            && self
+                .samples
+                .get(1)
+                .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
         {
             self.samples.pop_front();
         }
-        match self.samples.front() {
-            Some((at, bytes)) if now > *at => {
-                let elapsed = now.duration_since(*at).as_secs_f64();
-                (total.saturating_sub(*bytes) as f64 / elapsed) as u64
-            }
-            _ => 0,
+        let (Some((from, bytes)), Some((last, _))) = (self.samples.front(), self.samples.back())
+        else {
+            return 0;
+        };
+        let times = self.samples.iter().map(|(at, _)| *at);
+        let gaps = times.clone().skip(1).zip(times);
+        let usual = gaps.map(|(next, at)| next - at).max().unwrap_or_default();
+        if self.samples.len() > 1 && now.duration_since(*last) >= WINDOW.max(usual * STALLED_AFTER)
+        {
+            self.samples = VecDeque::from([(now, total)]);
+            return 0;
         }
+        if now <= *from {
+            return 0;
+        }
+        let elapsed = now.duration_since(*from).as_secs_f64();
+        (total.saturating_sub(*bytes) as f64 / elapsed) as u64
     }
 }
 
@@ -149,6 +167,10 @@ pub(crate) async fn run(node: Arc<Inner>) {
             }
             let moved = transfer.moved_bytes();
             let rate = if ended {
+                0
+            } else if snapshot.state != TransferState::Transferring {
+                // Starts afresh, so that a pause does not count as slowness.
+                rates.insert(transfer.id.clone(), SlidingRate::default());
                 0
             } else {
                 rates
@@ -197,6 +219,27 @@ pub(crate) async fn run(node: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_blocks_still_have_a_speed() {
+        let (start, mut rate) = (Instant::now(), SlidingRate::default());
+        let mut at = |secs: u64, total| rate.update(start + Duration::from_secs(secs), total);
+        assert_eq!(at(0, 0), 0);
+        // One block of 4,000 bytes every 10 seconds.
+        for second in 1..10 {
+            at(second, 0);
+        }
+        assert_eq!(at(10, 4000), 400);
+        assert_eq!(at(15, 4000), 400 * 10 / 15);
+        // Nothing for a long time: it has stopped.
+        for second in 16..60 {
+            at(second, 4000);
+        }
+        assert_eq!(at(60, 4000), 0);
+        // A fast one is measured over the last second only.
+        at(61, 14_000);
+        assert_eq!(at(62, 34_000), 20_000);
+    }
 
     #[test]
     fn paths_are_described_for_people() {
