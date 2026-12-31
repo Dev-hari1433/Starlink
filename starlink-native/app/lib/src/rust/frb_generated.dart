@@ -1199,9 +1199,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  Route dco_decode_box_autoadd_route(dynamic raw) {
+  RouteKind dco_decode_box_autoadd_route_kind(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_route(raw);
+    return dco_decode_route_kind(raw);
   }
 
   @protected
@@ -1394,9 +1394,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  Route? dco_decode_opt_box_autoadd_route(dynamic raw) {
+  RouteKind? dco_decode_opt_box_autoadd_route_kind(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw == null ? null : dco_decode_box_autoadd_route(raw);
+    return raw == null ? null : dco_decode_box_autoadd_route_kind(raw);
   }
 
   @protected
@@ -1425,12 +1425,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  Route dco_decode_route(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return Route.values[raw as int];
-  }
-
-  @protected
   RouteChange dco_decode_route_change(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1438,9 +1432,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return RouteChange(
       transferId: dco_decode_String(arr[0]),
-      previous: dco_decode_route(arr[1]),
-      current: dco_decode_route(arr[2]),
+      previous: dco_decode_route_kind(arr[1]),
+      current: dco_decode_route_kind(arr[2]),
     );
+  }
+
+  @protected
+  RouteKind dco_decode_route_kind(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return RouteKind.values[raw as int];
   }
 
   @protected
@@ -1488,7 +1488,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       canRetry: dco_decode_bool(arr[4]),
       peerId: dco_decode_opt_String(arr[5]),
       peerName: dco_decode_opt_String(arr[6]),
-      route: dco_decode_opt_box_autoadd_route(arr[7]),
+      route: dco_decode_opt_box_autoadd_route_kind(arr[7]),
       path: dco_decode_String(arr[8]),
       fromClipboard: dco_decode_bool(arr[9]),
       fileCount: dco_decode_u_32(arr[10]),
@@ -1666,9 +1666,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  Route sse_decode_box_autoadd_route(SseDeserializer deserializer) {
+  RouteKind sse_decode_box_autoadd_route_kind(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_route(deserializer));
+    return (sse_decode_route_kind(deserializer));
   }
 
   @protected
@@ -1932,11 +1932,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  Route? sse_decode_opt_box_autoadd_route(SseDeserializer deserializer) {
+  RouteKind? sse_decode_opt_box_autoadd_route_kind(
+    SseDeserializer deserializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     if (sse_decode_bool(deserializer)) {
-      return (sse_decode_box_autoadd_route(deserializer));
+      return (sse_decode_box_autoadd_route_kind(deserializer));
     } else {
       return null;
     }
@@ -1970,23 +1972,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  Route sse_decode_route(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return Route.values[inner];
-  }
-
-  @protected
   RouteChange sse_decode_route_change(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_transferId = sse_decode_String(deserializer);
-    var var_previous = sse_decode_route(deserializer);
-    var var_current = sse_decode_route(deserializer);
+    var var_previous = sse_decode_route_kind(deserializer);
+    var var_current = sse_decode_route_kind(deserializer);
     return RouteChange(
       transferId: var_transferId,
       previous: var_previous,
       current: var_current,
     );
+  }
+
+  @protected
+  RouteKind sse_decode_route_kind(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return RouteKind.values[inner];
   }
 
   @protected
@@ -2027,7 +2029,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_canRetry = sse_decode_bool(deserializer);
     var var_peerId = sse_decode_opt_String(deserializer);
     var var_peerName = sse_decode_opt_String(deserializer);
-    var var_route = sse_decode_opt_box_autoadd_route(deserializer);
+    var var_route = sse_decode_opt_box_autoadd_route_kind(deserializer);
     var var_path = sse_decode_String(deserializer);
     var var_fromClipboard = sse_decode_bool(deserializer);
     var var_fileCount = sse_decode_u_32(deserializer);
@@ -2258,9 +2260,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_box_autoadd_route(Route self, SseSerializer serializer) {
+  void sse_encode_box_autoadd_route_kind(
+    RouteKind self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_route(self, serializer);
+    sse_encode_route_kind(self, serializer);
   }
 
   @protected
@@ -2478,12 +2483,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_opt_box_autoadd_route(Route? self, SseSerializer serializer) {
+  void sse_encode_opt_box_autoadd_route_kind(
+    RouteKind? self,
+    SseSerializer serializer,
+  ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     sse_encode_bool(self != null, serializer);
     if (self != null) {
-      sse_encode_box_autoadd_route(self, serializer);
+      sse_encode_box_autoadd_route_kind(self, serializer);
     }
   }
 
@@ -2512,17 +2520,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_route(Route self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
   void sse_encode_route_change(RouteChange self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.transferId, serializer);
-    sse_encode_route(self.previous, serializer);
-    sse_encode_route(self.current, serializer);
+    sse_encode_route_kind(self.previous, serializer);
+    sse_encode_route_kind(self.current, serializer);
+  }
+
+  @protected
+  void sse_encode_route_kind(RouteKind self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
   }
 
   @protected
@@ -2556,7 +2564,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.canRetry, serializer);
     sse_encode_opt_String(self.peerId, serializer);
     sse_encode_opt_String(self.peerName, serializer);
-    sse_encode_opt_box_autoadd_route(self.route, serializer);
+    sse_encode_opt_box_autoadd_route_kind(self.route, serializer);
     sse_encode_String(self.path, serializer);
     sse_encode_bool(self.fromClipboard, serializer);
     sse_encode_u_32(self.fileCount, serializer);

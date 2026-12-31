@@ -252,8 +252,6 @@ async fn test_5_pause_and_resume() {
             .await
             .unwrap();
 
-        // Blocks already handed to the network may still land.
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let progress = || {
             let (a, b) = (sender.snapshot(&sent), receiver.snapshot(&received));
             let (a, b) = (a.unwrap(), b.unwrap());
@@ -264,7 +262,19 @@ async fn test_5_pause_and_resume() {
                 b.verified_bytes,
             )
         };
-        let frozen = progress();
+        // Blocks already handed to the network may still land, and a slow disk
+        // needs time to write them: at most the 64 MiB that the pool holds.
+        let mut frozen = progress();
+        let settled_by = Instant::now() + Duration::from_secs(10);
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = progress();
+            if now == frozen {
+                break;
+            }
+            assert!(Instant::now() < settled_by, "the pause never took hold");
+            frozen = now;
+        }
         eprintln!(
             "paused at {} of 256 MiB confirmed; {} MiB once in-flight blocks had landed",
             at.verified_bytes / MIB,
@@ -336,11 +346,18 @@ async fn test_6_receiver_crash_resumes_missing_blocks_only() {
         .send(file_source(&source), PeerTarget::Ticket(ticket))
         .await
         .unwrap();
-    wait_until(&sender, &sent, WAIT, |at| {
-        at.verified_bytes >= SIZE * 45 / 100
-    })
-    .await
-    .unwrap();
+    let reached = |percent: u64| {
+        wait_until(&sender, &sent, WAIT, move |at| {
+            at.verified_bytes >= SIZE * percent / 100
+        })
+    };
+    // A short pause lets a slow disk save a first checkpoint. The crash itself
+    // happens while data flows.
+    reached(30).await.unwrap();
+    sender.pause(&sent).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    sender.resume(&sent).unwrap();
+    reached(50).await.unwrap();
     process.kill().unwrap();
     process.wait().unwrap();
     let before = wait_until(&sender, &sent, WAIT, |at| {

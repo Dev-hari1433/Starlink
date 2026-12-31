@@ -1,0 +1,216 @@
+// Runs the real Rust engine behind the real Dart bindings. Build it first:
+//   cargo build --release -p starlink-ffi
+//   flutter test engine_test
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:starlink_app/src/rust/api/engine.dart';
+import 'package:starlink_app/src/rust/api/types.dart';
+import 'package:starlink_app/src/rust/frb_generated.dart';
+
+const _mib = 1024 * 1024;
+const _wait = Duration(seconds: 60);
+
+String get _library {
+  if (Platform.isWindows) return '../target/release/starlink_ffi.dll';
+  if (Platform.isMacOS) return '../target/release/libstarlink_ffi.dylib';
+  return '../target/release/libstarlink_ffi.so';
+}
+
+/// One device, with its latest view of its transfers.
+class _Device {
+  _Device(this.engine, this.downloads) {
+    _views = engine.watchTransfers().listen((views) {
+      latest = views;
+      _changes.add(views);
+    });
+  }
+
+  static Future<_Device> start(Directory root, String name) async {
+    final downloads = Directory('${root.path}/$name-files');
+    final engine = await Engine.start(
+      config: EngineConfig(
+        deviceName: name,
+        stateDir: '${root.path}/$name-state',
+        downloadDir: downloads.path,
+        mode: Mode.values.first,
+        internet: false,
+        discovery: true,
+      ),
+    );
+    return _Device(engine, downloads);
+  }
+
+  final Engine engine;
+  final Directory downloads;
+  final _changes = StreamController<List<TransferView>>.broadcast();
+  late final StreamSubscription<List<TransferView>> _views;
+  List<TransferView> latest = const [];
+
+  Future<TransferView> until(bool Function(TransferView) test) async {
+    for (final view in latest) {
+      if (test(view)) return view;
+    }
+    final views = await _changes.stream
+        .firstWhere((views) => views.any(test))
+        .timeout(_wait);
+    return views.firstWhere(test);
+  }
+
+  Future<void> stop() async {
+    // The generated stream ends with its next event, so do not wait for it.
+    unawaited(_views.cancel());
+    await engine.shutdown();
+  }
+}
+
+Future<File> _randomFile(Directory root, int mib) async {
+  final file = File('${root.path}/holiday.bin');
+  final random = Random(7);
+  final block = Uint8List.fromList([
+    for (var i = 0; i < _mib; i++) random.nextInt(256),
+  ]);
+  final sink = file.openSync(mode: FileMode.write);
+  for (var i = 0; i < mib; i++) {
+    block.buffer.asUint32List()[0] = i;
+    sink.writeFromSync(block);
+  }
+  sink.closeSync();
+  return file;
+}
+
+/// The list matcher would take a minute for this many bytes.
+Future<bool> _same(File a, File b) async {
+  final left = (await a.readAsBytes()).buffer.asUint64List();
+  final right = (await b.readAsBytes()).buffer.asUint64List();
+  if (left.length != right.length) return false;
+  for (var i = 0; i < left.length; i++) {
+    if (left[i] != right[i]) return false;
+  }
+  return true;
+}
+
+bool _isPrivate(String address) => RegExp(
+  r'^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd])',
+).hasMatch(address);
+
+Payload _path(File file) =>
+    Payload(path: file.path, name: 'holiday.bin', data: Uint8List(0));
+
+void main() {
+  late Directory root;
+  late _Device alice;
+  late _Device bob;
+
+  setUpAll(() => RustLib.init(externalLibrary: ExternalLibrary.open(_library)));
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('starlink-engine-test');
+    alice = await _Device.start(root, 'alice');
+    bob = await _Device.start(root, 'bob');
+  });
+
+  tearDown(() async {
+    await alice.stop();
+    await bob.stop();
+    await root.delete(recursive: true);
+  });
+
+  /// Alice sends [file] to Bob's ticket and Bob accepts it.
+  Future<(String, String)> connect(List<Payload> payloads) async {
+    final ticket = await bob.engine.receiveTicket();
+    final sent = await alice.engine.send(
+      payloads: payloads,
+      target: Target(kind: TargetKind.ticket, value: ticket),
+    );
+    final offer = await bob.until((view) => view.awaitingAccept);
+    expect(offer.sending, isFalse);
+    bob.engine.accept(transferId: offer.id);
+    return (sent, offer.id);
+  }
+
+  test('a file arrives whole, and the views tell its story', () async {
+    final file = await _randomFile(root, 64);
+    final (sent, received) = await connect([_path(file)]);
+    final done = await bob.until(
+      (view) => view.id == received && view.phase == Phase.completed,
+    );
+    expect(done.verifiedBytes, 64 * _mib);
+    expect(done.peerName, 'alice');
+    // Some cloud machines have no private address; LAN TCP needs one.
+    final doctor = await alice.engine.doctor();
+    final hasLan = doctor.adapters.any(
+      (adapter) => adapter.usable && _isPrivate(adapter.address),
+    );
+    expect(done.route, hasLan ? RouteKind.lanTcp : RouteKind.quicDirect);
+    final saved = File(done.savedPaths.single);
+    expect(saved.parent.absolute.path, bob.downloads.absolute.path);
+    expect(await _same(saved, file), isTrue, reason: 'the bytes differ');
+    final sender = await alice.until(
+      (view) => view.id == sent && view.phase == Phase.completed,
+    );
+    expect(sender.averageBytesPerSec, greaterThan(0));
+  });
+
+  test('text travels from memory', () async {
+    final text = Uint8List.fromList('see you at 8'.codeUnits);
+    final (_, received) = await connect([
+      Payload(name: 'Clipboard.txt', data: text),
+    ]);
+    final done = await bob.until(
+      (view) => view.id == received && view.phase == Phase.completed,
+    );
+    expect(done.fromClipboard, isTrue);
+    final path = done.savedPaths.firstOrNull;
+    if (path != null) expect(await File(path).readAsBytes(), text);
+  });
+
+  test('pause, resume and cancel answer at once', () async {
+    final file = await _randomFile(root, 1024);
+    final (sent, received) = await connect([_path(file)]);
+    await alice.until((view) => view.id == sent && view.verifiedBytes > 0);
+    alice.engine.pause(transferId: sent);
+    await bob.until(
+      (view) => view.id == received && view.phase == Phase.paused,
+    );
+    bob.engine.resume(transferId: received);
+    await alice.until(
+      (view) => view.id == sent && view.phase == Phase.transferring,
+    );
+
+    final watch = Stopwatch()..start();
+    alice.engine.cancel(transferId: sent);
+    await alice.until(
+      (view) => view.id == sent && view.phase == Phase.cancelled,
+    );
+    final latency = watch.elapsedMilliseconds;
+    printOnFailure('cancel took $latency ms');
+    // ignore: avoid_print, the number belongs in the report.
+    print('cancel reached the app after $latency ms');
+    expect(latency, lessThan(50));
+    await bob.until(
+      (view) => view.id == received && view.phase == Phase.cancelled,
+    );
+  });
+
+  test('the doctor answers without internet', () async {
+    final view = await alice.engine.doctor();
+    expect(view.deviceName, 'alice');
+    expect(view.lanPort, greaterThan(0));
+    expect(view.internetEnabled, isFalse);
+  });
+
+  test('bad input is an error, not a crash', () async {
+    await expectLater(
+      alice.engine.send(
+        payloads: [Payload(name: 'note.txt', data: Uint8List(1))],
+        target: const Target(kind: TargetKind.ticket, value: 'nonsense'),
+      ),
+      throwsA(isNotNull),
+    );
+    expect(() => alice.engine.pause(transferId: 'none'), throwsA(isNotNull));
+  });
+}

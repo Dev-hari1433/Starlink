@@ -18,7 +18,7 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
+pub enum RouteKind {
     LanTcp,
     QuicDirect,
     QuicRelay,
@@ -113,7 +113,7 @@ pub struct TransferView {
     pub can_retry: bool,
     pub peer_id: Option<String>,
     pub peer_name: Option<String>,
-    pub route: Option<Route>,
+    pub route: Option<RouteKind>,
     /// For example `LAN Kernel TCP (4 lanes)`.
     pub path: String,
     pub from_clipboard: bool,
@@ -144,8 +144,8 @@ pub struct FileView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteChange {
     pub transfer_id: String,
-    pub previous: Route,
-    pub current: Route,
+    pub previous: RouteKind,
+    pub current: RouteKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +210,7 @@ impl From<&core::TransferState> for Phase {
     }
 }
 
-impl From<core::TransportKind> for Route {
+impl From<core::TransportKind> for RouteKind {
     fn from(kind: core::TransportKind) -> Self {
         match kind {
             core::TransportKind::LanTcp => Self::LanTcp,
@@ -281,7 +281,7 @@ impl TransferView {
             id: snapshot.transfer_id,
             peer_id: snapshot.peer_id,
             peer_name: snapshot.peer_name,
-            route: snapshot.transport.map(Route::from),
+            route: snapshot.transport.map(RouteKind::from),
             path: live.map(|live| live.path.clone()).unwrap_or_default(),
             from_clipboard: snapshot.content == core::ContentKind::Clipboard,
             file_count: snapshot.file_count,

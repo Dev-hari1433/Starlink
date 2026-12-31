@@ -88,7 +88,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
-  Route dco_decode_box_autoadd_route(dynamic raw);
+  RouteKind dco_decode_box_autoadd_route_kind(dynamic raw);
 
   @protected
   Target dco_decode_box_autoadd_target(dynamic raw);
@@ -160,7 +160,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
-  Route? dco_decode_opt_box_autoadd_route(dynamic raw);
+  RouteKind? dco_decode_opt_box_autoadd_route_kind(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
@@ -172,10 +172,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Phase dco_decode_phase(dynamic raw);
 
   @protected
-  Route dco_decode_route(dynamic raw);
+  RouteChange dco_decode_route_change(dynamic raw);
 
   @protected
-  RouteChange dco_decode_route_change(dynamic raw);
+  RouteKind dco_decode_route_kind(dynamic raw);
 
   @protected
   ShareOffer dco_decode_share_offer(dynamic raw);
@@ -266,7 +266,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
-  Route sse_decode_box_autoadd_route(SseDeserializer deserializer);
+  RouteKind sse_decode_box_autoadd_route_kind(SseDeserializer deserializer);
 
   @protected
   Target sse_decode_box_autoadd_target(SseDeserializer deserializer);
@@ -340,7 +340,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
-  Route? sse_decode_opt_box_autoadd_route(SseDeserializer deserializer);
+  RouteKind? sse_decode_opt_box_autoadd_route_kind(
+    SseDeserializer deserializer,
+  );
 
   @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
@@ -352,10 +354,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Phase sse_decode_phase(SseDeserializer deserializer);
 
   @protected
-  Route sse_decode_route(SseDeserializer deserializer);
+  RouteChange sse_decode_route_change(SseDeserializer deserializer);
 
   @protected
-  RouteChange sse_decode_route_change(SseDeserializer deserializer);
+  RouteKind sse_decode_route_kind(SseDeserializer deserializer);
 
   @protected
   ShareOffer sse_decode_share_offer(SseDeserializer deserializer);
@@ -460,7 +462,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_route(Route self, SseSerializer serializer);
+  void sse_encode_box_autoadd_route_kind(
+    RouteKind self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_target(Target self, SseSerializer serializer);
@@ -544,7 +549,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_route(Route? self, SseSerializer serializer);
+  void sse_encode_opt_box_autoadd_route_kind(
+    RouteKind? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
@@ -556,10 +564,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_phase(Phase self, SseSerializer serializer);
 
   @protected
-  void sse_encode_route(Route self, SseSerializer serializer);
+  void sse_encode_route_change(RouteChange self, SseSerializer serializer);
 
   @protected
-  void sse_encode_route_change(RouteChange self, SseSerializer serializer);
+  void sse_encode_route_kind(RouteKind self, SseSerializer serializer);
 
   @protected
   void sse_encode_share_offer(ShareOffer self, SseSerializer serializer);

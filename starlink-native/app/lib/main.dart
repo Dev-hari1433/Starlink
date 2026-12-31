@@ -1,152 +1,134 @@
-// The original content is temporarily commented out to allow generating a self-contained demo - feel free to uncomment later.
+import 'dart:async';
+import 'dart:io';
 
-// import 'package:material_ui/material_ui.dart';
-// 
-// void main() {
-//   runApp(const MyApp());
-// }
-// 
-// class MyApp extends StatelessWidget {
-//   const MyApp({super.key});
-// 
-//   // This widget is the root of your application.
-//   @override
-//   Widget build(BuildContext context) {
-//     return MaterialApp(
-//       title: 'Flutter Demo',
-//       theme: ThemeData(
-//         // This is the theme of your application.
-//         //
-//         // TRY THIS: Try running your application with "flutter run". You'll see
-//         // the application has a purple toolbar. Then, without quitting the app,
-//         // try changing the seedColor in the colorScheme below to Colors.green
-//         // and then invoke "hot reload" (save your changes or press the "hot
-//         // reload" button in a Flutter-supported IDE, or press "r" if you used
-//         // the command line to start the app).
-//         //
-//         // Notice that the counter didn't reset back to zero; the application
-//         // state is not lost during the reload. To reset the state, use hot
-//         // restart instead.
-//         //
-//         // This works for code too, not just values: Most code changes can be
-//         // tested with just a hot reload.
-//         colorScheme: .fromSeed(seedColor: Colors.deepPurple),
-//       ),
-//       home: const MyHomePage(title: 'Flutter Demo Home Page'),
-//     );
-//   }
-// }
-// 
-// class MyHomePage extends StatefulWidget {
-//   const MyHomePage({super.key, required this.title});
-// 
-//   // This widget is the home page of your application. It is stateful, meaning
-//   // that it has a State object (defined below) that contains fields that affect
-//   // how it looks.
-// 
-//   // This class is the configuration for the state. It holds the values (in this
-//   // case the title) provided by the parent (in this case the App widget) and
-//   // used by the build method of the State. Fields in a Widget subclass are
-//   // always marked "final".
-// 
-//   final String title;
-// 
-//   @override
-//   State<MyHomePage> createState() => _MyHomePageState();
-// }
-// 
-// class _MyHomePageState extends State<MyHomePage> {
-//   int _counter = 0;
-// 
-//   void _incrementCounter() {
-//     setState(() {
-//       // This call to setState tells the Flutter framework that something has
-//       // changed in this State, which causes it to rerun the build method below
-//       // so that the display can reflect the updated values. If we changed
-//       // _counter without calling setState(), then the build method would not be
-//       // called again, and so nothing would appear to happen.
-//       _counter++;
-//     });
-//   }
-// 
-//   @override
-//   Widget build(BuildContext context) {
-//     // This method is rerun every time setState is called, for instance as done
-//     // by the _incrementCounter method above.
-//     //
-//     // The Flutter framework has been optimized to make rerunning build methods
-//     // fast, so that you can just rebuild anything that needs updating rather
-//     // than having to individually change instances of widgets.
-//     return Scaffold(
-//       appBar: AppBar(
-//         // TRY THIS: Try changing the color here to a specific color (to
-//         // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-//         // change color while the other colors stay the same.
-//         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-//         // Here we take the value from the MyHomePage object that was created by
-//         // the App.build method, and use it to set our appbar title.
-//         title: Text(widget.title),
-//       ),
-//       body: Center(
-//         // Center is a layout widget. It takes a single child and positions it
-//         // in the middle of the parent.
-//         child: Column(
-//           // Column is also a layout widget. It takes a list of children and
-//           // arranges them vertically. By default, it sizes itself to fit its
-//           // children horizontally, and tries to be as tall as its parent.
-//           //
-//           // Column has various properties to control how it sizes itself and
-//           // how it positions its children. Here we use mainAxisAlignment to
-//           // center the children vertically; the main axis here is the vertical
-//           // axis because Columns are vertical (the cross axis would be
-//           // horizontal).
-//           //
-//           // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-//           // action in the IDE, or press "p" in the console), to see the
-//           // wireframe for each widget.
-//           mainAxisAlignment: .center,
-//           children: [
-//             const Text('You have pushed the button this many times:'),
-//             Text(
-//               '$_counter',
-//               style: Theme.of(context).textTheme.headlineMedium,
-//             ),
-//           ],
-//         ),
-//       ),
-//       floatingActionButton: FloatingActionButton(
-//         onPressed: _incrementCounter,
-//         tooltip: 'Increment',
-//         child: const Icon(Icons.add),
-//       ),
-//     );
-//   }
-// }
-// 
+import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 
-import 'package:flutter/material.dart';
-import 'package:starlink_app/src/rust/api/simple.dart';
-import 'package:starlink_app/src/rust/frb_generated.dart';
+import 'app.dart';
+import 'core/app_model.dart';
+import 'core/desktop_platform.dart';
+import 'core/mobile_platform.dart';
+import 'core/settings.dart';
+import 'core/shared_platform.dart';
+import 'core/single_instance.dart';
+import 'core/theme.dart';
+import 'src/rust/api/engine.dart';
+import 'src/rust/api/types.dart';
+import 'src/rust/frb_generated.dart';
 
-Future<void> main() async {
-  await RustLib.init();
-  runApp(const MyApp());
+Future<void> main(List<String> arguments) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final model = await _start(arguments);
+    if (model != null) runApp(StarlinkApp(model: model));
+  } on Object catch (error) {
+    runApp(_StartFailed(message: readableError(error)));
+  }
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+Future<AppModel?> _start(List<String> arguments) async {
+  final support = await getApplicationSupportDirectory();
+  final stateDir = Directory('${support.path}/engine');
+  final isDesktop = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+
+  final SharedPlatform platform;
+  final String name;
+  final String downloads;
+  SingleInstance? instance;
+  DesktopPlatform? desktop;
+  if (isDesktop) {
+    final paths = [
+      for (final argument in arguments)
+        if (FileSystemEntity.typeSync(argument) !=
+            FileSystemEntityType.notFound)
+          File(argument).absolute.path,
+    ];
+    instance = await SingleInstance.claim(support, paths);
+    if (instance == null) exit(0);
+    platform = desktop = DesktopPlatform();
+    name = Platform.localHostname;
+    final folder = await getDownloadsDirectory();
+    downloads = '${(folder ?? support).path}${Platform.pathSeparator}Starlink';
+    arguments = paths;
+  } else {
+    final mobile = MobilePlatform();
+    final info = await mobile.deviceInfo();
+    platform = mobile;
+    name = info.name;
+    downloads = info.downloadDir;
+  }
+
+  await RustLib.init();
+  final settings = await AppSettings.load(
+    defaultName: name,
+    defaultDir: downloads,
+  );
+  final engine = await Engine.start(
+    config: EngineConfig(
+      deviceName: settings.deviceName,
+      stateDir: stateDir.path,
+      downloadDir: settings.downloadDir,
+      mode: settings.mode,
+      internet: true,
+      discovery: true,
+    ),
+  );
+  final model = AppModel(
+    engine: engine,
+    platform: platform,
+    settings: settings,
+  );
+
+  if (desktop != null) {
+    desktop.onQuit = engine.shutdown;
+    // The native window exists once the first frame is drawn.
+    WidgetsBinding.instance.addPostFrameCallback((_) => desktop?.startTray());
+    instance?.paths.listen((paths) {
+      desktop?.showWindow();
+      unawaited(model.addDropped(paths));
+    });
+    unawaited(model.addDropped(arguments));
+  }
+  if (platform is MobilePlatform) unawaited(platform.takeShared());
+  unawaited(_ignoreErrors(platform.startNotifications()));
+  return model;
+}
+
+/// Notifications are welcome but not needed.
+Future<void> _ignoreErrors(Future<void> work) async {
+  try {
+    await work;
+  } on Object catch (error) {
+    debugPrint('notifications are off: $error');
+  }
+}
+
+class _StartFailed extends StatelessWidget {
+  const _StartFailed({required this.message});
+
+  final String message;
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      home: Scaffold(
-        appBar: AppBar(title: const Text('flutter_rust_bridge quickstart')),
-        body: Center(
-          child: Text(
-            'Action: Call Rust `greet("Tom")`\nResult: `${greet(name: "Tom")}`',
+  Widget build(BuildContext context) => MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: starlinkTheme(Brightness.light),
+    darkTheme: starlinkTheme(Brightness.dark),
+    home: Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Starlink could not start'),
+              const SizedBox(height: 8),
+              SelectableText(message, textAlign: TextAlign.center),
+              const SizedBox(height: 8),
+              const Text('Close other copies of Starlink and open it again.'),
+            ],
           ),
         ),
       ),
-    );
-  }
+    ),
+  );
 }

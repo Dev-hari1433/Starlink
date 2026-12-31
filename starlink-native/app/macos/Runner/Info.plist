@@ -28,5 +28,13 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Starlink finds your nearby devices and sends files to them directly.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_starlink._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Starlink scans the QR code on your other device to connect to it.</string>
 </dict>
 </plist>

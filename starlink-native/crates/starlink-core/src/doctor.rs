@@ -80,8 +80,8 @@ pub(crate) async fn examine(node: &Inner) -> DoctorReport {
         free_bytes.is_some_and(|free| free < 1_000_000_000),
         "Less than 1 GB is free in the save folder.",
     );
+    let relays_on = node.config.relays != starlink_transport::RelayPolicy::Disabled;
     if let Some(internet) = &internet {
-        let relays_on = node.config.relays != starlink_transport::RelayPolicy::Disabled;
         check(
             internet.captive_portal,
             "This network wants you to sign in through a web page first.",
@@ -115,7 +115,7 @@ pub(crate) async fn examine(node: &Inner) -> DoctorReport {
         adapters,
         lan_port: node.router.lan_port(),
         nearby_devices: node.nearby_count(),
-        internet_enabled: node.router.quic_port().is_some(),
+        internet_enabled: relays_on && node.router.quic_port().is_some(),
         relay_region: quic.relay_url.as_deref().map(relay_region),
         relay_url: quic.relay_url,
         relay_connected: quic.relay_connected,

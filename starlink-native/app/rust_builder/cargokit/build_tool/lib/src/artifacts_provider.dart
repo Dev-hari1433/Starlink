@@ -73,13 +73,13 @@ class ArtifactProvider {
       final artifactNames = <String>{
         ...getArtifactNames(
           target: target,
-          libraryName: environment.crateInfo.packageName,
+          libraryName: environment.crateInfo.libraryName,
           aritifactType: AritifactType.dylib,
           remote: false,
         ),
         ...getArtifactNames(
           target: target,
-          libraryName: environment.crateInfo.packageName,
+          libraryName: environment.crateInfo.libraryName,
           aritifactType: AritifactType.staticlib,
           remote: false,
         )
@@ -91,6 +91,9 @@ class ArtifactProvider {
               ))
           .where((element) => File(element.path).existsSync())
           .toList();
+      if (artifacts.isEmpty) {
+        throw Exception('No library was built for $target: $artifactNames');
+      }
       result[target] = artifacts;
     }
     return result;
@@ -122,7 +125,7 @@ class ArtifactProvider {
     for (final target in targets) {
       final requiredArtifacts = getArtifactNames(
         target: target,
-        libraryName: environment.crateInfo.packageName,
+        libraryName: environment.crateInfo.libraryName,
         remote: true,
       );
       final artifactsForTarget = <Artifact>[];

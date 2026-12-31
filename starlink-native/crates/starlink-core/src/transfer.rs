@@ -347,7 +347,10 @@ impl Transfer {
     pub fn snapshot(&self) -> TransferSnapshot {
         let state = self.state();
         let ended = state.is_terminal();
-        let details = lock(&self.details);
+        let mut details = lock(&self.details);
+        if let Some(active) = &details.active {
+            details.last_transport = Some(active.session.path().kind);
+        }
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let load32 = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
         TransferSnapshot {
@@ -356,11 +359,7 @@ impl Transfer {
             state,
             peer_id: details.peer.as_ref().map(|peer| peer.device_id.to_string()),
             peer_name: details.peer.as_ref().map(|peer| peer.device_name.clone()),
-            transport: details
-                .active
-                .as_ref()
-                .map(|active| active.session.path().kind)
-                .or(details.last_transport),
+            transport: details.last_transport,
             file_count: load32(&self.stats.file_count),
             total_bytes: load(&self.stats.total_bytes),
             verified_bytes: load(&self.stats.verified_bytes),

@@ -282,13 +282,11 @@ enum Phase {
   failed,
 }
 
-enum Route { lanTcp, quicDirect, quicRelay }
-
 /// The connection of a transfer moved to another kind of route.
 class RouteChange {
   final String transferId;
-  final Route previous;
-  final Route current;
+  final RouteKind previous;
+  final RouteKind current;
 
   const RouteChange({
     required this.transferId,
@@ -309,6 +307,8 @@ class RouteChange {
           previous == other.previous &&
           current == other.current;
 }
+
+enum RouteKind { lanTcp, quicDirect, quicRelay }
 
 class ShareOffer {
   final String transferId;
@@ -369,7 +369,7 @@ class TransferView {
   final bool canRetry;
   final String? peerId;
   final String? peerName;
-  final Route? route;
+  final RouteKind? route;
 
   /// For example `LAN Kernel TCP (4 lanes)`.
   final String path;

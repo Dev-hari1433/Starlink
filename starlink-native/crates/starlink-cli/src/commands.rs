@@ -52,10 +52,13 @@ fn node_config(device: &DeviceArgs, download_dir: PathBuf) -> Result<NodeConfig,
 }
 
 fn peer_target(text: &str) -> PeerTarget {
-    if text.trim().starts_with("starlink1:") {
+    // The app marks tickets of a device that waits for files with "to:".
+    let text = text.trim();
+    let text = text.strip_prefix("to:").unwrap_or(text);
+    if text.starts_with("starlink1:") {
         PeerTarget::Ticket(text.to_owned())
-    } else if text.trim().len() == 64 {
-        PeerTarget::Nearby(text.trim().to_owned())
+    } else if text.len() == 64 {
+        PeerTarget::Nearby(text.to_owned())
     } else {
         PeerTarget::Code(text.to_owned())
     }

@@ -27,6 +27,9 @@ const MAX_PENDING: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a new ticket waits for a relay assignment.
 const RELAY_WAIT: Duration = Duration::from_secs(5);
+/// How long it waits for the endpoint's own addresses, which usually takes
+/// a few milliseconds.
+const ADDRESS_WAIT: Duration = Duration::from_secs(2);
 
 /// How long a diagnosis waits for the first network probe.
 const PROBE_WAIT: Duration = Duration::from_secs(8);
@@ -232,7 +235,19 @@ impl IrohQuicTransport {
         {
             tracing::warn!("no relay reachable; advertising direct addresses only");
         }
-        let addr = self.endpoint.addr();
+        // Right after the start, the endpoint may not have listed its own
+        // addresses yet. A ticket without any route would be useless.
+        let mut watcher = self.endpoint.watch_addr();
+        let mut addr = watcher.get();
+        let routes = async {
+            while addr.is_empty() {
+                match watcher.updated().await {
+                    Ok(next) => addr = next,
+                    Err(_disconnected) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(ADDRESS_WAIT, routes).await;
         let relay = addr.relay_urls().next().map(ToString::to_string);
         (addr.ip_addrs().copied().collect(), relay)
     }

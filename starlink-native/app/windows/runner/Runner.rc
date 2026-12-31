@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "app.starlink" "\0"
-            VALUE "FileDescription", "starlink_app" "\0"
+            VALUE "CompanyName", "Starlink" "\0"
+            VALUE "FileDescription", "Starlink" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "starlink_app" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 app.starlink. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Starlink. All rights reserved." "\0"
             VALUE "OriginalFilename", "starlink_app.exe" "\0"
-            VALUE "ProductName", "starlink_app" "\0"
+            VALUE "ProductName", "Starlink" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END
