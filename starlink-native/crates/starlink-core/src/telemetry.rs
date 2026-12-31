@@ -170,7 +170,7 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 verified_bytes: snapshot.verified_bytes,
                 bytes_per_sec: rate,
                 average_bytes_per_sec: average,
-                eta_ms: (rate > 0).then(|| (remaining as f64 * 1000.0 / rate as f64) as u64),
+                eta_ms: (rate > 0).then_some((remaining as f64 * 1000.0 / rate as f64) as u64),
                 transport: snapshot.transport,
                 path: describe_path(
                     snapshot.transport,

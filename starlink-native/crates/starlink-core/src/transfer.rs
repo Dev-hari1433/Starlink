@@ -340,7 +340,7 @@ impl Transfer {
             rtt_ms: path
                 .rtt
                 .map(|rtt| rtt.as_secs_f64() * 1e3)
-                .or_else(|| (measured > 0).then(|| measured as f64 / 1e3)),
+                .or_else(|| (measured > 0).then_some(measured as f64 / 1e3)),
         })
     }
 

@@ -44,8 +44,9 @@ jobs:
           workspaces: starlink-native
       - run: cargo fmt --all --check
         if: runner.os == 'Linux'
-      - run: cargo clippy --workspace --all-targets --release -- -D warnings
       - run: cargo test --workspace --release -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
 
   # The relay test, then a real transfer between two machines behind NAT.
   internet-receive:

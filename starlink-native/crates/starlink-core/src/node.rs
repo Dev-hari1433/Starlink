@@ -457,7 +457,7 @@ impl StarlinkNode {
     }
 
     /// Saves checkpoints, closes connections and waits for both.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&self) {
         self.inner.shutdown.cancel();
         self.inner.tasks.close();
         if tokio::time::timeout(SHUTDOWN_GRACE, self.inner.tasks.wait())

@@ -1,0 +1,334 @@
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, OnceLock},
+};
+
+use anyhow::Result;
+use flutter_rust_bridge::frb;
+use starlink_core::{
+    AcceptPolicy, NodeConfig, NodeEvent, PeerTarget, RelayPolicy, RuntimeProfile, StarlinkNode,
+    TelemetryEvent, TransportMode,
+};
+use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
+use tracing_subscriber::EnvFilter;
+
+use super::types::{
+    Device, DoctorView, EngineConfig, FileView, MemoryView, Mode, Payload, RouteChange, ShareOffer,
+    Target, TransferView,
+};
+use crate::frb_generated::StreamSink;
+
+/// The engine runs on its own threads, sized for this kind of device.
+fn runtime() -> Result<&'static Runtime> {
+    static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| RuntimeProfile::for_this_platform().build_runtime()) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => anyhow::bail!("cannot start the engine threads: {error}"),
+    }
+}
+
+async fn on_runtime<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    runtime()?.spawn(work).await?
+}
+
+/// One running device.
+#[frb(opaque)]
+pub struct Engine {
+    node: Arc<StarlinkNode>,
+}
+
+impl Engine {
+    pub async fn start(config: EngineConfig) -> Result<Engine> {
+        // Fails when a log target exists already, as after a hot restart.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new("starlink=warn")),
+            )
+            .with_writer(std::io::stderr)
+            .try_init();
+        let profile = RuntimeProfile::for_this_platform();
+        let mut node = NodeConfig::new(config.device_name, config.state_dir, config.download_dir);
+        // Both engines always run, so that the mode can change at any time.
+        node.mode = TransportMode::Auto;
+        node.profile = profile;
+        node.lanes = profile.default_lanes();
+        node.discovery = config.discovery;
+        node.accept = AcceptPolicy::AcceptTrusted;
+        if !config.internet {
+            node.relays = RelayPolicy::Disabled;
+        }
+        let node = on_runtime(async move { Ok(StarlinkNode::start(node).await?) }).await?;
+        node.set_mode(config.mode.into());
+        Ok(Engine {
+            node: Arc::new(node),
+        })
+    }
+
+    /// Runs `work` with the node on the engine's threads.
+    #[frb(ignore)]
+    async fn with<T, F>(&self, work: impl FnOnce(Arc<StarlinkNode>) -> F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        on_runtime(work(self.node.clone())).await
+    }
+
+    #[frb(sync)]
+    pub fn device_id(&self) -> String {
+        self.node.device_id()
+    }
+
+    #[frb(sync)]
+    pub fn set_mode(&self, mode: Mode) {
+        self.node.set_mode(mode.into());
+    }
+
+    #[frb(sync)]
+    pub fn set_download_dir(&self, dir: String) {
+        self.node.set_download_dir(dir);
+    }
+
+    /// Sends all transfers whenever one changes state, and every 200 ms while
+    /// data moves. Never once per packet.
+    pub fn watch_transfers(&self, sink: StreamSink<Vec<TransferView>>) -> Result<()> {
+        let node = self.node.clone();
+        runtime()?.spawn(async move {
+            let mut events = node.subscribe_events();
+            let mut telemetry = node.subscribe_telemetry();
+            let mut live: HashMap<String, TelemetryEvent> = HashMap::new();
+            let mut order: HashMap<String, usize> = HashMap::new();
+            loop {
+                let mut views: Vec<TransferView> = node
+                    .transfers()
+                    .into_iter()
+                    .map(|snapshot| {
+                        let live = live.get(&snapshot.transfer_id);
+                        TransferView::new(snapshot, live)
+                    })
+                    .collect();
+                for view in &views {
+                    let next = order.len();
+                    order.entry(view.id.clone()).or_insert(next);
+                }
+                // The newest first.
+                views.sort_by_key(|view| std::cmp::Reverse(order.get(&view.id).copied()));
+                if sink.add(views).is_err() {
+                    return;
+                }
+                let closed = tokio::select! {
+                    event = events.recv() => matches!(event, Err(RecvError::Closed)),
+                    event = telemetry.recv() => match event {
+                        Ok(event) => {
+                            live.insert(event.transfer_id.clone(), event);
+                            false
+                        }
+                        Err(error) => matches!(error, RecvError::Closed),
+                    },
+                };
+                // One update covers everything that happened at the same time.
+                while events.try_recv().is_ok() {}
+                while let Ok(event) = telemetry.try_recv() {
+                    live.insert(event.transfer_id.clone(), event);
+                }
+                if closed {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Tells the moment a connection moves, for example from a relay to direct.
+    pub fn watch_routes(&self, sink: StreamSink<RouteChange>) -> Result<()> {
+        let mut events = self.node.subscribe_events();
+        runtime()?.spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(NodeEvent::PathChanged {
+                        transfer_id,
+                        previous,
+                        current,
+                    }) => {
+                        let change = RouteChange {
+                            transfer_id,
+                            previous: previous.into(),
+                            current: current.into(),
+                        };
+                        if sink.add(change).is_err() {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Closed) => return,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Sends the list of nearby devices whenever it changes.
+    pub fn watch_nearby(&self, sink: StreamSink<Vec<Device>>) -> Result<()> {
+        let node = self.node.clone();
+        runtime()?.spawn(async move {
+            let mut events = node.subscribe_events();
+            loop {
+                let mut devices: Vec<Device> =
+                    node.nearby_devices().into_iter().map(Into::into).collect();
+                devices.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+                if sink.add(devices).is_err() {
+                    return;
+                }
+                loop {
+                    match events.recv().await {
+                        Ok(
+                            NodeEvent::PeerDiscovered(_)
+                            | NodeEvent::PeerUpdated(_)
+                            | NodeEvent::PeerLost { .. },
+                        )
+                        | Err(RecvError::Lagged(_)) => break,
+                        Err(RecvError::Closed) => return,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Lets one other device send to this one without comparing codes.
+    pub async fn receive_ticket(&self) -> Result<String> {
+        self.with(|node| async move { Ok(node.receive_ticket().await?) })
+            .await
+    }
+
+    /// Offers files to whoever enters the ticket or the code.
+    pub async fn share(&self, payloads: Vec<Payload>) -> Result<ShareOffer> {
+        self.with(|node| async move {
+            let sources = payloads.into_iter().map(Into::into).collect();
+            let share = node.share(sources).await?;
+            Ok(ShareOffer {
+                transfer_id: share.transfer_id,
+                ticket: share.ticket,
+                code: share.code,
+            })
+        })
+        .await
+    }
+
+    /// Returns the id of the new transfer.
+    pub async fn send(&self, payloads: Vec<Payload>, target: Target) -> Result<String> {
+        self.with(|node| async move {
+            let sources = payloads.into_iter().map(Into::into).collect();
+            Ok(node.send(sources, PeerTarget::from(target)).await?)
+        })
+        .await
+    }
+
+    /// Fetches what another device shares. Returns the id of the new transfer.
+    pub async fn receive_from(&self, target: Target) -> Result<String> {
+        self.with(|node| async move { Ok(node.receive_from(target.into()).await?) })
+            .await
+    }
+
+    #[frb(sync)]
+    pub fn accept(&self, transfer_id: String) -> Result<()> {
+        Ok(self.node.accept(&transfer_id)?)
+    }
+
+    #[frb(sync)]
+    pub fn reject(&self, transfer_id: String) -> Result<()> {
+        Ok(self.node.reject(&transfer_id)?)
+    }
+
+    #[frb(sync)]
+    pub fn confirm_sas(&self, transfer_id: String, codes_match: bool) -> Result<()> {
+        Ok(self.node.confirm_sas(&transfer_id, codes_match)?)
+    }
+
+    #[frb(sync)]
+    pub fn pause(&self, transfer_id: String) -> Result<()> {
+        Ok(self.node.pause(&transfer_id)?)
+    }
+
+    #[frb(sync)]
+    pub fn resume(&self, transfer_id: String) -> Result<()> {
+        Ok(self.node.resume(&transfer_id)?)
+    }
+
+    #[frb(sync)]
+    pub fn retry(&self, transfer_id: String) -> Result<()> {
+        let _guard = runtime()?.enter();
+        Ok(self.node.retry(&transfer_id)?)
+    }
+
+    /// Ends the transfer at once. Partial files are removed in the background.
+    #[frb(sync)]
+    pub fn cancel(&self, transfer_id: String) -> Result<()> {
+        let _guard = runtime()?.enter();
+        Ok(self.node.cancel(&transfer_id)?)
+    }
+
+    /// Removes an ended transfer from the list.
+    #[frb(sync)]
+    pub fn forget(&self, transfer_id: String) -> Result<()> {
+        Ok(self.node.forget(&transfer_id)?)
+    }
+
+    #[frb(sync)]
+    pub fn transfer_files(&self, transfer_id: String, limit: u32) -> Result<Vec<FileView>> {
+        let files = self.node.transfer_files(&transfer_id, limit)?;
+        Ok(files.into_iter().map(Into::into).collect())
+    }
+
+    /// Accepts transfers from the other device without asking from now on.
+    pub async fn trust_peer(&self, transfer_id: String) -> Result<()> {
+        self.with(|node| async move { Ok(node.trust_peer(&transfer_id).await?) })
+            .await
+    }
+
+    pub async fn untrust_peer(&self, device_id: String) -> Result<()> {
+        self.with(|node| async move {
+            node.untrust_peer(&device_id).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn trusted_devices(&self) -> Result<Vec<Device>> {
+        self.with(|node| async move {
+            let peers = node.trusted_peers().await?.into_iter();
+            Ok(peers
+                .map(|peer| Device {
+                    id: peer.device_id.to_string(),
+                    name: peer.name,
+                })
+                .collect())
+        })
+        .await
+    }
+
+    #[frb(sync)]
+    pub fn memory(&self) -> MemoryView {
+        self.node.memory_stats().into()
+    }
+
+    /// Checks network, relay and disk. Takes up to about ten seconds.
+    pub async fn doctor(&self) -> Result<DoctorView> {
+        self.with(|node| async move { Ok(node.doctor().await.into()) })
+            .await
+    }
+
+    /// Saves checkpoints and closes all connections.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.with(|node| async move {
+            node.shutdown().await;
+            Ok(())
+        })
+        .await
+    }
+}
