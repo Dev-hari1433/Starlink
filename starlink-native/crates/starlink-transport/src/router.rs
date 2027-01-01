@@ -1,6 +1,10 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
-use starlink_discovery::nic;
+use starlink_discovery::nic::{self, Medium, NetworkAdapter};
 use starlink_protocol::{DeviceId, DeviceIdentity};
 use tokio::sync::mpsc;
 
@@ -171,7 +175,8 @@ impl TransportRouter {
             })
             .copied()
             .collect();
-        tcp.connect(&addrs, peer.device_id, lanes).await
+        tcp.connect(&ranked(&adapters, &addrs), peer.device_id, lanes)
+            .await
     }
 
     async fn connect_quic(&self, peer: &PeerAddr) -> Result<AuthenticatedSession, TransportError> {
@@ -193,10 +198,24 @@ impl TransportRouter {
             return Err(TransportError::Disabled("LAN TCP"));
         };
         let addrs = self.neighbors(addrs);
+        let addrs = ranked(&nic::adapters(), &addrs);
         let connecting = tcp.connect(&addrs, Some(device_id), lanes);
         tokio::time::timeout(LAN_PRIORITY, connecting)
             .await
             .map_err(|_| TransportError::Timeout("connecting back over the LAN"))?
+    }
+
+    /// Those of `addrs` that are reached over a faster medium than `current`,
+    /// for example since a USB cable was plugged in.
+    pub fn faster_than(&self, current: SocketAddr, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let adapters = nic::adapters();
+        let now = ranked(&adapters, &[current])[0].1;
+        // Unknown means that the current network has just disappeared.
+        ranked(&adapters, addrs)
+            .into_iter()
+            .filter(|(_, medium)| now.is_some() && *medium > now)
+            .map(|(addr, _)| addr)
+            .collect()
     }
 
     /// A QUIC connection that stays on the local network, next to TCP.
@@ -275,6 +294,20 @@ impl TransportRouter {
             quic.shutdown().await;
         }
     }
+}
+
+/// Every address with the medium that leads there.
+fn ranked(adapters: &[NetworkAdapter], addrs: &[SocketAddr]) -> Vec<(SocketAddr, Option<Medium>)> {
+    // Nothing to sort, and asking Windows for the types takes time.
+    if addrs.len() == 1 && adapters.iter().filter(|a| a.is_usable()).count() == 1 {
+        return vec![(addrs[0], None)];
+    }
+    let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip().to_canonical()).collect();
+    addrs
+        .iter()
+        .copied()
+        .zip(nic::media(adapters, &ips))
+        .collect()
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use rustls::pki_types::{CertificateDer, ServerName};
+use starlink_discovery::nic::Medium;
 use starlink_protocol::{
     DeviceId, DeviceIdentity, Digest, HandshakeRole, ProtocolError, identity::random_bytes,
 };
@@ -15,6 +16,7 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{Mutex as AsyncMutex, Semaphore, mpsc},
     task::JoinSet,
+    time::Instant,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,8 @@ const SOCKET_BUFFER: usize = 8 * 1024 * 1024;
 /// Below this kernel limit, Linux auto-tuning beats a fixed (clamped) buffer.
 const MIN_USEFUL_CAP: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Extra time for a cable to answer after Wi-Fi did.
+const FASTER_MEDIUM: Duration = Duration::from_millis(300);
 /// Notices a vanished peer, and keeps idle lanes open in routers and firewalls.
 const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
@@ -279,10 +283,11 @@ impl LanTcpTransport {
     }
 
     /// Dials all addresses at once and keeps the first that authenticates as
-    /// `expected_peer` (any device when `None`).
+    /// `expected_peer` (any device when `None`). One over a faster medium gets
+    /// a moment longer to answer.
     pub async fn connect(
         &self,
-        addrs: &[SocketAddr],
+        addrs: &[(SocketAddr, Option<Medium>)],
         expected_peer: Option<DeviceId>,
         lanes: usize,
     ) -> Result<AuthenticatedSession, TransportError> {
@@ -290,23 +295,55 @@ impl LanTcpTransport {
             return Err(TransportError::Unreachable("no LAN address known".into()));
         }
         let mut attempts = JoinSet::new();
-        for addr in addrs.iter().copied() {
+        let mut open: Vec<Option<Medium>> = addrs.iter().map(|(_, medium)| *medium).collect();
+        for (addr, medium) in addrs.iter().copied() {
             let identity = self.identity.clone();
             let name = self.device_name.clone();
-            attempts.spawn(async move { dial(addr, &identity, &name, expected_peer, lanes).await });
+            attempts.spawn(async move {
+                let dialed = dial(addr, &identity, &name, expected_peer, lanes).await;
+                (medium, dialed)
+            });
         }
         let mut last_error = TransportError::Closed;
-        while let Some(result) = attempts.join_next().await {
-            match result {
-                Ok(Ok(session)) => return Ok(session),
-                Ok(Err(error)) => {
+        let mut best: Option<(Option<Medium>, AuthenticatedSession)> = None;
+        let mut patience = Instant::now();
+        loop {
+            let result = if best.is_some() {
+                match tokio::time::timeout_at(patience, attempts.join_next()).await {
+                    Ok(result) => result,
+                    Err(_) => break,
+                }
+            } else {
+                attempts.join_next().await
+            };
+            let Some(result) = result else { break };
+            let Ok((medium, dialed)) = result else {
+                continue;
+            };
+            if let Some(position) = open.iter().position(|other| *other == medium) {
+                open.swap_remove(position);
+            }
+            match dialed {
+                Ok(session) => {
+                    if best.is_none() {
+                        patience = Instant::now() + FASTER_MEDIUM;
+                    }
+                    if best.as_ref().is_none_or(|(known, _)| medium > *known) {
+                        best = Some((medium, session));
+                    }
+                }
+                Err(error) => {
                     tracing::debug!(%error, "LAN candidate failed");
                     last_error = error;
                 }
-                Err(_) => {}
+            }
+            if let Some((medium, _)) = &best
+                && open.iter().all(|other| other <= medium)
+            {
+                break;
             }
         }
-        Err(last_error)
+        best.map(|(_, session)| session).ok_or(last_error)
     }
 }
 

@@ -21,8 +21,8 @@ use starlink_storage::{
     TrustedPeer,
 };
 use starlink_transport::{
-    AuthenticatedSession, MAX_LANES, PeerAddr, PreciseTimers, RelayPolicy, RouterConfig,
-    TransportError, TransportMode, TransportRouter,
+    AuthenticatedSession, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RelayPolicy, RouterConfig,
+    TransportError, TransportKind, TransportMode, TransportRouter,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -53,6 +53,9 @@ const CODE_ATTEMPTS: u32 = 3;
 const FIRST_CONNECT_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Pause between attempts to move a running transfer to a faster route.
+const FASTER_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_FASTER_RETRY_DELAY: Duration = Duration::from_secs(20);
 /// Strangers waiting for a decision at the same time.
 const MAX_UNCONFIRMED: usize = 8;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -1056,6 +1059,56 @@ impl Inner {
         }
     }
 
+    /// Keeps looking for a faster way while a transfer runs: for the local
+    /// network when it runs over QUIC, and for a cable when it runs over Wi-Fi.
+    /// A sleeping phone, a late announcement or a cable plugged in later must
+    /// not cost the whole transfer its speed. Only the side that dials does
+    /// this; the other one takes what comes.
+    async fn find_faster(&self, transfer: &Transfer, device: DeviceId, path: PathInfo) -> Link {
+        let Route::Dial {
+            peer,
+            mode: TransportMode::Auto,
+            lanes,
+            intent,
+            verified,
+        } = &transfer.route
+        else {
+            return std::future::pending().await;
+        };
+        let on_lan = path.kind == TransportKind::LanTcp;
+        let current = path.remote.parse::<SocketAddr>().ok();
+        let mut delay = FASTER_RETRY_DELAY;
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(MAX_FASTER_RETRY_DELAY);
+            if transfer.state() != TransferState::Transferring {
+                continue;
+            }
+            let mut known = peer.clone();
+            known.device_id = Some(device);
+            let mut addrs = self.refresh(&known).lan_addrs;
+            if on_lan {
+                let Some(current) = current else { continue };
+                addrs = self.router.faster_than(current, &addrs);
+                if addrs.is_empty() {
+                    continue;
+                }
+            }
+            let session = match self.router.connect_back(device, &addrs, *lanes).await {
+                Ok(session) => session,
+                Err(error) => {
+                    tracing::debug!(%error, "no faster way yet");
+                    continue;
+                }
+            };
+            let mut link = Link::new(session);
+            link.verified = *verified;
+            if link.send(ControlFrame::Open(intent.clone())).await.is_ok() {
+                return link;
+            }
+        }
+    }
+
     /// The peer's LAN port is blocked, typically by a firewall. Ours may not
     /// be, so the peer gets a chance to connect to us instead. Returns the
     /// better of both links.
@@ -1173,6 +1226,7 @@ async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
             };
             transfer.attach(&link);
             let before = transfer.moved_bytes();
+            let path = link.session.path();
             let end = tokio::select! {
                 biased;
                 () = transfer.cancel.cancelled() => SessionEnd::Cancelled,
@@ -1181,6 +1235,12 @@ async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
                 Some(newer) = inbound.recv() => {
                     next = Some(newer);
                     SessionEnd::Lost("replaced by a newer connection".into())
+                }
+                faster = node.find_faster(&transfer, link.peer.device_id, path) => {
+                    let remote = faster.session.path().remote;
+                    tracing::info!(id = %transfer.id, %remote, "moving to a faster route");
+                    next = Some(faster);
+                    SessionEnd::Lost("moving to a faster route".into())
                 }
                 end = node.session(&transfer, &mut work, &mut link) => end,
             };

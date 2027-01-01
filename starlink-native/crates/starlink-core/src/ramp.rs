@@ -28,11 +28,16 @@ const REST: Duration = Duration::from_secs(10);
 /// Above this share of lost data, ordinary TCP cannot fill a Wi-Fi link,
 /// however many lanes it has.
 const LOSSY: f64 = 0.0005;
+/// Losses count for this long.
+const LOSS_MEMORY: Duration = Duration::from_secs(3);
 /// QUIC lanes that multiply the speed by this carry the data alone.
 const TAKEOVER: f64 = 2.0;
 /// QUIC needs less time than that to show what it can do.
 const ASSIST_WINDOW: Duration = Duration::from_millis(500);
-/// The loss rate is known after this time.
+/// TCP finds the speed of a network by overflowing its queues. What is lost
+/// during this first moment says nothing about the network.
+const START: Duration = Duration::from_millis(400);
+/// The loss rate is known this long after that.
 const LOSS_WINDOW: Duration = Duration::from_millis(200);
 /// How long a requested QUIC connection may take.
 const ASSIST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -54,8 +59,9 @@ pub(crate) struct View {
     /// Payload bytes sent so far, over all lanes.
     pub bytes: u64,
     pub rtt: Option<Duration>,
-    /// Lost share of the data that TCP sent, 0 to 1.
-    pub loss: f64,
+    /// Bytes that TCP sent, and sent again, so far.
+    pub sent: u64,
+    pub resent: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,6 +86,12 @@ pub(crate) struct Ramp {
     may_assist: bool,
     phase: Phase,
     window: (Instant, u64),
+    began: Instant,
+    /// Best speed of TCP alone over a whole window. Progress comes in blocks,
+    /// so a shorter look can miss most of it.
+    best: f64,
+    /// `sent` and `resent` when the start was over, and that moment.
+    settled: Option<(Instant, u64, u64)>,
     /// More lanes did not help last time.
     enough_lanes: bool,
     rest: Duration,
@@ -94,6 +106,9 @@ impl Ramp {
             may_assist,
             phase: Phase::Steady,
             window: (now, 0),
+            began: now,
+            best: 0.0,
+            settled: None,
             enough_lanes: false,
             rest: REST,
             resting_until: None,
@@ -142,10 +157,15 @@ impl Ramp {
             }
             return None;
         }
-        let lossy = view.loss > LOSSY;
-        if lossy && self.may_assist && self.phase == Phase::Steady && elapsed >= LOSS_WINDOW {
+        let (lossy, known) = self.judge_loss(now, view);
+        if lossy
+            && known
+            && self.may_assist
+            && self.phase == Phase::Steady
+            && elapsed >= ASSIST_WINDOW
+        {
             self.restart(now, view.bytes);
-            self.phase = Phase::Requested(now, moved as f64 / elapsed.as_secs_f64());
+            self.phase = Phase::Requested(now, self.best.max(moved as f64 / elapsed.as_secs_f64()));
             return Some(Step::RequestAssist);
         }
         let enough = match self.phase {
@@ -157,10 +177,13 @@ impl Ramp {
         }
         self.restart(now, view.bytes);
         let speed = moved as f64 / elapsed.as_secs_f64();
+        if matches!(self.phase, Phase::Steady | Phase::MoreLanes(_)) {
+            self.best = self.best.max(speed);
+        }
         match self.phase {
             Phase::MoreLanes(before) if speed > before * GAIN => {
                 self.phase = Phase::Steady;
-                self.next(now, speed, view)
+                self.next(now, speed, view, lossy)
             }
             Phase::MoreLanes(_) => {
                 self.phase = Phase::Steady;
@@ -179,11 +202,30 @@ impl Ramp {
                 }
                 (speed <= before * GAIN).then_some(Step::DropAssist)
             }
-            Phase::Steady | Phase::Requested(..) | Phase::QuicOnly => self.next(now, speed, view),
+            Phase::Steady | Phase::Requested(..) | Phase::QuicOnly => {
+                self.next(now, speed, view, lossy)
+            }
         }
     }
 
-    fn next(&mut self, now: Instant, speed: f64, view: View) -> Option<Step> {
+    /// Whether the network loses data by itself, and whether that is certain.
+    fn judge_loss(&mut self, now: Instant, view: View) -> (bool, bool) {
+        if now.saturating_duration_since(self.began) < START {
+            return (false, false);
+        }
+        let (since, sent, resent) = *self.settled.get_or_insert((now, view.sent, view.resent));
+        let sent = view.sent.saturating_sub(sent).max(1) as f64;
+        let loss = view.resent.saturating_sub(resent) as f64 / sent;
+        let age = now.saturating_duration_since(since);
+        if age >= LOSS_MEMORY {
+            // One bad moment does not make a bad network.
+            self.settled = Some((now, view.sent, view.resent));
+        }
+        let known = age >= LOSS_WINDOW;
+        (loss > LOSSY, known)
+    }
+
+    fn next(&mut self, now: Instant, speed: f64, view: View, lossy: bool) -> Option<Step> {
         if moved_nothing(speed) || self.resting_until.is_some_and(|until| now < until) {
             return None;
         }
@@ -191,7 +233,7 @@ impl Ramp {
             self.enough_lanes = false;
         }
         // Lanes that recover from losses leave room for others.
-        let quick = view.loss > LOSSY || view.rtt.is_none_or(|rtt| rtt < QUICK);
+        let quick = lossy || view.rtt.is_none_or(|rtt| rtt < QUICK);
         if self.lanes < self.max_lanes && quick && !self.enough_lanes {
             self.lanes = (self.lanes + STEP).min(self.max_lanes);
             self.phase = Phase::MoreLanes(speed);
@@ -219,6 +261,8 @@ mod tests {
         ramp: Ramp,
         rtt: Duration,
         loss: f64,
+        /// Lost at the very start.
+        overflow: u64,
         quic: bool,
     }
 
@@ -231,6 +275,7 @@ mod tests {
                 ramp: Ramp::new(now, max_lanes, true),
                 rtt: Duration::from_millis(rtt_ms),
                 loss,
+                overflow: 0,
                 quic: false,
             }
         }
@@ -243,7 +288,8 @@ mod tests {
                 let view = View {
                     bytes: self.bytes,
                     rtt: Some(self.rtt),
-                    loss: self.loss,
+                    sent: self.bytes,
+                    resent: self.overflow + (self.bytes as f64 * self.loss) as u64,
                 };
                 if let Some(step) = self.ramp.observe(self.now, view) {
                     match step {
@@ -301,6 +347,13 @@ mod tests {
     }
 
     #[test]
+    fn an_overflow_at_the_start_is_no_lossy_network() {
+        let mut clean = Simulation::new(6, 25, 0.0);
+        clean.overflow = 2_000_000;
+        assert_eq!(clean.run(20, |_, _| 30), []);
+    }
+
+    #[test]
     fn a_lossy_network_without_quic_gets_more_lanes() {
         let mut lossy = Simulation::new(6, 10, 0.003);
         lossy.ramp.may_assist = false;
@@ -315,9 +368,12 @@ mod tests {
         let view = |bytes| View {
             bytes,
             rtt: None,
-            loss: 0.01,
+            sent: bytes,
+            resent: bytes / 100,
         };
         let at = |secs| now + Duration::from_secs(secs);
+        let started = now + Duration::from_millis(500);
+        assert_eq!(ramp.observe(started, view(500)), None);
         assert_eq!(ramp.observe(at(1), view(1000)), Some(Step::RequestAssist));
         assert_eq!(ramp.observe(at(5), view(5000)), None);
         for second in 8..30 {

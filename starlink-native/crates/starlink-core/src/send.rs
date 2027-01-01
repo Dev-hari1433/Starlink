@@ -567,7 +567,8 @@ impl Pipeline {
         View {
             bytes,
             rtt: health.values().map(|lane| lane.rtt).min(),
-            loss: resent as f64 / sent.max(1) as f64,
+            sent,
+            resent,
         }
     }
 }

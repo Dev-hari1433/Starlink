@@ -37,6 +37,15 @@ pub const HOME: LinkProfile = LinkProfile {
     queue: Duration::from_millis(6),
 };
 
+/// USB tethering of a phone with USB 3.
+pub const USB: LinkProfile = LinkProfile {
+    name: "USB, 1 ms, 900 Mbit/s",
+    rtt: Duration::from_millis(1),
+    loss: 0.0,
+    megabits: 900.0,
+    queue: Duration::from_millis(10),
+};
+
 pub const MOBILE_WAN: LinkProfile = LinkProfile {
     name: "5G, 45 ms, 1% loss, 300 Mbit/s",
     rtt: Duration::from_millis(45),
@@ -44,6 +53,21 @@ pub const MOBILE_WAN: LinkProfile = LinkProfile {
     megabits: 300.0,
     queue: Duration::from_millis(60),
 };
+
+/// From this moment on, nothing gets through for two seconds, as when a phone's
+/// radio sleeps; then 15% is lost for two more.
+#[derive(Debug, Clone, Copy)]
+pub struct Hiccup(pub Instant);
+
+impl Hiccup {
+    fn loss(self, now: Instant) -> f64 {
+        match now.checked_duration_since(self.0).map(|d| d.as_secs()) {
+            Some(0 | 1) => 1.0,
+            Some(2 | 3) => 0.15,
+            _ => 0.0,
+        }
+    }
+}
 
 struct Waiting<T> {
     packets: VecDeque<(Instant, T)>,
@@ -56,14 +80,16 @@ struct Waiting<T> {
 /// One direction. `push` never blocks; `pop` returns packets when they arrive.
 pub struct Link<T> {
     profile: LinkProfile,
+    hiccup: Option<Hiccup>,
     waiting: Mutex<Waiting<T>>,
     changed: Condvar,
 }
 
 impl<T> Link<T> {
-    pub fn new(profile: LinkProfile, seed: u64) -> Arc<Self> {
+    pub fn new(profile: LinkProfile, hiccup: Option<Hiccup>, seed: u64) -> Arc<Self> {
         Arc::new(Self {
             profile,
+            hiccup,
             waiting: Mutex::new(Waiting {
                 packets: VecDeque::new(),
                 line_free: Instant::now(),
@@ -87,7 +113,9 @@ impl<T> Link<T> {
         waiting.random ^= waiting.random << 13;
         waiting.random ^= waiting.random >> 7;
         waiting.random ^= waiting.random << 17;
-        if (waiting.random >> 11) as f64 / ((1u64 << 53) as f64) < self.profile.loss {
+        let hiccup = self.hiccup.map_or(0.0, |hiccup| hiccup.loss(now));
+        let loss = self.profile.loss.max(hiccup);
+        if ((waiting.random >> 11) as f64 / (1u64 << 53) as f64) < loss {
             return;
         }
         let arrival = waiting.line_free + self.profile.rtt / 2;

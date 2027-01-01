@@ -215,6 +215,64 @@ pub fn is_neighbor(adapters: &[NetworkAdapter], ip: IpAddr) -> bool {
         .any(|adapter| adapter.is_usable() && adapter.is_neighbor(ip))
 }
 
+/// How a network carries its data, from the slowest kind to the fastest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Medium {
+    Bluetooth,
+    /// Wi-Fi through a router, or the hotspot of one of the two devices.
+    Wireless,
+    /// Ethernet, and the network that a phone offers over USB.
+    Cable,
+}
+
+/// The name decides, and on Windows, where people choose the names and every
+/// language has its own, the type of the adapter.
+fn medium(adapter: &NetworkAdapter, wireless_type: bool) -> Medium {
+    const WIRELESS: [&str; 7] = ["wl", "wi-fi", "wifi", "ap", "swlan", "softap", "p2p"];
+    let name = adapter.name.to_ascii_lowercase();
+    if name.starts_with("bt-") || name.starts_with("bnep") || name.contains("bluetooth") {
+        Medium::Bluetooth
+    } else if wireless_type
+        || WIRELESS.iter().any(|prefix| name.starts_with(prefix))
+        // The virtual Wi-Fi adapters of Windows, such as its hotspot.
+        || name.starts_with("local area connection*")
+    {
+        Medium::Wireless
+    } else {
+        Medium::Cable
+    }
+}
+
+/// Addresses of this device's Wi-Fi adapters, where the system knows better
+/// than the name.
+fn wireless_addresses() -> Vec<IpAddr> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| {
+            interface.if_type == netdev::interface::types::InterfaceType::Wireless80211
+        })
+        .flat_map(|interface| interface.ip_addrs())
+        .collect()
+}
+
+/// Sorts out which of several addresses of one device is reached over the
+/// fastest medium. `None` for those that are not on a network of this device.
+pub fn media(adapters: &[NetworkAdapter], ips: &[IpAddr]) -> Vec<Option<Medium>> {
+    let wireless = wireless_addresses();
+    ips.iter()
+        .map(|ip| {
+            adapters
+                .iter()
+                .filter(|adapter| adapter.is_usable() && adapter.is_neighbor(*ip))
+                .map(|adapter| medium(adapter, wireless.contains(&adapter.address)))
+                .max()
+        })
+        .collect()
+}
+
 /// Whether `ip` belongs to an adapter of this device that nobody else can reach.
 pub fn is_unreachable_own_address(adapters: &[NetworkAdapter], ip: IpAddr) -> bool {
     adapters.iter().any(|adapter| {
@@ -271,9 +329,45 @@ mod tests {
             "bridge0",
             "ap0",
             "swlan0",
+            // Android's USB tethering, as the phone and Linux call it.
+            "rndis0",
+            "ncm0",
+            "usb0",
+            "enx0a1b2c3d4e5f",
         ] {
             assert_eq!(kind(name, "192.168.1.20"), AdapterKind::Physical, "{name}");
         }
+    }
+
+    #[test]
+    fn a_cable_comes_before_wifi() {
+        let adapter = |name: &str, last: u8, net: u8| NetworkAdapter {
+            name: name.into(),
+            address: IpAddr::V4(Ipv4Addr::new(192, 168, net, last)),
+            prefix_len: 24,
+            kind: AdapterKind::Physical,
+        };
+        let own = [
+            adapter("bt-pan", 1, 44),
+            adapter("wlan0", 20, 1),
+            adapter("rndis0", 129, 42),
+        ];
+        let ips = [7, 42, 44, 99].map(|net| {
+            let net = if net == 7 { 1 } else { net };
+            IpAddr::V4(Ipv4Addr::new(192, 168, net, 7))
+        });
+        assert_eq!(
+            media(&own, &ips),
+            [
+                Some(Medium::Wireless),
+                Some(Medium::Cable),
+                Some(Medium::Bluetooth),
+                None
+            ]
+        );
+        assert_eq!(medium(&adapter("WLAN 2", 1, 1), false), Medium::Wireless);
+        assert_eq!(medium(&adapter("Ethernet 4", 1, 1), false), Medium::Cable);
+        assert_eq!(medium(&adapter("Drahtlos", 1, 1), true), Medium::Wireless);
     }
 
     #[test]

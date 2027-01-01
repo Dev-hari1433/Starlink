@@ -21,12 +21,12 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use link::{HOME, Link, LinkProfile, MOBILE_WAN, WIFI};
+use link::{HOME, Hiccup, Link, LinkProfile, MOBILE_WAN, USB, WIFI};
 use starlink_cli::bench::random_file;
 
 const MIB: u64 = 1024 * 1024;
@@ -56,50 +56,55 @@ fn tap(name: &str) -> File {
     file
 }
 
+/// What goes wrong, counted from the start.
+#[derive(Debug, Clone, Copy, Default)]
+struct Trouble {
+    /// For this long, TCP does not get through at all.
+    tcp_blocked: Duration,
+    /// See [`Hiccup`].
+    hiccup_after: Option<Duration>,
+    /// When a USB cable joins the devices as well, as with USB tethering.
+    cable_after: Option<Duration>,
+}
+
 struct Network {
     tag: u32,
-    links: Vec<Arc<Link<Vec<u8>>>>,
+    links: Arc<Mutex<Vec<Arc<Link<Vec<u8>>>>>>,
 }
 
 impl Network {
-    fn new(profile: LinkProfile) -> Self {
-        let tag = std::process::id();
-        let sides = ["a", "b"].map(|side| {
-            let (space, adapter) = (format!("sl{tag}{side}"), format!("sl{tag}{side}"));
-            let host = if side == "a" { 1 } else { 2 };
-            let file = tap(&adapter);
+    fn new(profile: LinkProfile, trouble: Trouble) -> Self {
+        let network = Self {
+            tag: std::process::id(),
+            links: Arc::default(),
+        };
+        let tag = network.tag;
+        for side in ["a", "b"] {
             sh(&format!(
-                "ip netns add {space} && ip link set {adapter} netns {space} name wlan0 && \
-                 ip -n {space} link set lo up && \
-                 ip -n {space} addr add 192.168.77.{host}/24 dev wlan0 && \
-                 ip -n {space} link set wlan0 txqueuelen 10000 up && \
-                 ip -n {space} route add default via 192.168.77.254 && \
-                 ip -n {space} route replace 192.168.77.0/24 dev wlan0 \
+                "ip netns add sl{tag}{side} && ip -n sl{tag}{side} link set lo up"
+            ));
+        }
+        join(tag, "wlan0", 77, profile, trouble, &network.links);
+        for (side, host) in [("a", 1), ("b", 2)] {
+            sh(&format!(
+                "ip -n sl{tag}{side} route add default via 192.168.77.254 && \
+                 ip -n sl{tag}{side} route replace 192.168.77.0/24 dev wlan0 \
                  proto kernel src 192.168.77.{host} congctl cubic"
             ));
-            file
-        });
-        let mut links = Vec::new();
-        for (from, to, seed) in [(0, 1, 11), (1, 0, 97)] {
-            let link = Link::new(profile, seed);
-            let mut input = sides[from].try_clone().unwrap();
-            let mut output = sides[to].try_clone().unwrap();
-            let entrance = link.clone();
-            thread::spawn(move || {
-                let mut frame = vec![0; 2048];
-                while let Ok(len) = input.read(&mut frame) {
-                    entrance.push(frame[..len].to_vec(), len);
-                }
-            });
-            let exit = link.clone();
-            thread::spawn(move || {
-                while let Some(frame) = exit.pop() {
-                    let _ = output.write_all(&frame);
-                }
-            });
-            links.push(link);
         }
-        Self { tag, links }
+        if let Some(after) = trouble.cable_after {
+            let links = network.links.clone();
+            let plug = move || join(tag, "usb0", 42, USB, Trouble::default(), &links);
+            if after.is_zero() {
+                plug();
+            } else {
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    plug();
+                });
+            }
+        }
+        network
     }
 
     fn run(&self, side: &str, args: &[&str]) -> Child {
@@ -110,6 +115,11 @@ impl Network {
             .args(["--relay", "none"])
             .args(args)
             .stdout(Stdio::piped())
+            .stderr(if side == "a" {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .unwrap()
     }
@@ -117,7 +127,7 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
-        for link in &self.links {
+        for link in self.links.lock().unwrap().iter() {
             link.close();
         }
         for side in ["a", "b"] {
@@ -128,13 +138,69 @@ impl Drop for Network {
     }
 }
 
+/// Connects both sides through adapters called `name`.
+fn join(
+    tag: u32,
+    name: &str,
+    subnet: u8,
+    profile: LinkProfile,
+    trouble: Trouble,
+    links: &Mutex<Vec<Arc<Link<Vec<u8>>>>>,
+) {
+    let opening = Instant::now() + trouble.tcp_blocked;
+    let hiccup = trouble
+        .hiccup_after
+        .map(|after| Hiccup(Instant::now() + after));
+    let sides = [("a", 1), ("b", 2)].map(|(side, host)| {
+        let (space, adapter) = (format!("sl{tag}{side}"), format!("s{subnet}{tag}{side}"));
+        let file = tap(&adapter);
+        sh(&format!(
+            "ip link set {adapter} netns {space} name {name} && \
+             ip -n {space} addr add 192.168.{subnet}.{host}/24 dev {name} && \
+             ip -n {space} link set {name} txqueuelen 10000 up"
+        ));
+        file
+    });
+    for (from, to, seed) in [(0, 1, 11), (1, 0, 97)] {
+        let link = Link::new(profile, hiccup, seed);
+        let mut input = sides[from].try_clone().unwrap();
+        let mut output = sides[to].try_clone().unwrap();
+        let entrance = link.clone();
+        thread::spawn(move || {
+            let mut frame = vec![0; 2048];
+            while let Ok(len) = input.read(&mut frame) {
+                // IPv4 in Ethernet, carrying TCP.
+                let is_tcp = frame[12..14] == [8, 0] && frame[23] == 6;
+                if is_tcp && Instant::now() < opening {
+                    continue;
+                }
+                entrance.push(frame[..len].to_vec(), len);
+            }
+        });
+        let exit = link.clone();
+        thread::spawn(move || {
+            while let Some(frame) = exit.pop() {
+                let _ = output.write_all(&frame);
+            }
+        });
+        links.lock().unwrap().push(link);
+    }
+}
+
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// Sends from a computer to a phone and returns Mbit/s from start to finish.
-fn measure(profile: LinkProfile, mode: &str, size: u64, source: &Path) -> f64 {
-    let network = Network::new(profile);
+/// Sends from a computer to a phone. Returns Mbit/s from start to finish, and
+/// what the sender printed.
+fn measure(
+    profile: LinkProfile,
+    trouble: Trouble,
+    mode: &str,
+    size: u64,
+    source: &Path,
+) -> (f64, String) {
+    let network = Network::new(profile, trouble);
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| -> PathBuf { dir.path().join(name) };
     let mut receiver = network.run(
@@ -178,7 +244,8 @@ fn measure(profile: LinkProfile, mode: &str, size: u64, source: &Path) -> f64 {
     let elapsed = started.elapsed().as_secs_f64();
     receiver.kill().unwrap();
     receiver.wait().unwrap();
-    let result = String::from_utf8_lossy(&output.stdout).into_owned();
+    let said = |bytes| String::from_utf8_lossy(bytes).into_owned();
+    let result = said(&output.stdout) + &said(&output.stderr);
     assert!(output.status.success(), "{result}");
     let arrived = std::fs::read_dir(path("out"))
         .unwrap()
@@ -194,7 +261,7 @@ fn measure(profile: LinkProfile, mode: &str, size: u64, source: &Path) -> f64 {
         megabits / profile.megabits * 100.0
     );
     eprintln!("{}", result.trim());
-    megabits
+    (megabits, result)
 }
 
 /// Share of the link that a file of this many MiB uses.
@@ -207,7 +274,7 @@ fn case_of(profile: LinkProfile, mode: &str, mebibytes: u64) -> f64 {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("video.bin");
     random_file(&source, 21, size).unwrap();
-    measure(profile, mode, size, &source) / profile.megabits
+    measure(profile, Trouble::default(), mode, size, &source).0 / profile.megabits
 }
 
 #[test]
@@ -223,6 +290,71 @@ fn wifi_lan_tcp() {
 #[ignore = "needs root"]
 fn home_lan() {
     assert!(case_of(HOME, "auto", 512) >= 0.85);
+}
+
+/// A phone that sleeps or a firewall that asks first may miss the moment of
+/// connecting. The transfer then starts over QUIC, and must still move to TCP.
+#[test]
+#[ignore = "needs root"]
+fn moves_to_the_lan_once_it_opens() {
+    let size = 512 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 22, size).unwrap();
+    let trouble = Trouble {
+        tcp_blocked: Duration::from_secs(6),
+        ..Trouble::default()
+    };
+    let (_, printed) = measure(HOME, trouble, "auto", size, &source);
+    assert!(printed.contains("over LAN Kernel TCP"), "{printed}");
+}
+
+/// Phones on battery do this. The transfer must neither reconnect nor leave
+/// the direct route, and be at full speed again soon after.
+#[test]
+#[ignore = "needs root"]
+fn stays_on_the_lan_through_a_hiccup() {
+    let size = 512 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 23, size).unwrap();
+    for (when, after) in [("running", 4000), ("connecting", 0)] {
+        let trouble = Trouble {
+            hiccup_after: Some(Duration::from_millis(after)),
+            ..Trouble::default()
+        };
+        let (megabits, printed) = measure(HOME, trouble, "auto", size, &source);
+        assert!(printed.contains("over LAN Kernel TCP"), "{when}: {printed}");
+        assert!(!printed.contains("econnect"), "{when}: {printed}");
+        // Two seconds are gone, and two more are bad. The rest must be quick.
+        let undisturbed = size as f64 * 8.0 / 1e6 / (HOME.megabits * 0.85);
+        let allowed = undisturbed + 6.0;
+        let took = size as f64 * 8.0 / 1e6 / megabits;
+        assert!(
+            took < allowed,
+            "{when}: {took:.1} s, allowed {allowed:.1} s"
+        );
+    }
+}
+
+/// USB tethering gives both devices a second, much faster network. It is used
+/// from the start, or from the moment the cable is plugged in.
+#[test]
+#[ignore = "needs root"]
+fn prefers_a_usb_cable() {
+    let size = 1024 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 24, size).unwrap();
+    for (when, after, at_least) in [("before", 0, 600.0), ("during", 3000, 300.0)] {
+        let trouble = Trouble {
+            cable_after: Some(Duration::from_millis(after)),
+            ..Trouble::default()
+        };
+        let (megabits, printed) = measure(HOME, trouble, "auto", size, &source);
+        assert!(printed.contains("over LAN Kernel TCP"), "{when}: {printed}");
+        assert!(megabits > at_least, "{when}: {megabits:.0} Mbit/s");
+    }
 }
 
 #[test]
