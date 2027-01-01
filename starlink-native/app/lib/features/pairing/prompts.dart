@@ -222,7 +222,12 @@ class SharePrompt extends StatelessWidget {
         Center(child: TicketQr(data: share.ticket)),
         if (code != null) ...[
           const SizedBox(height: 20),
-          Text('On the same Wi-Fi, type this code instead', style: muted),
+          Text(
+            share.codeWorksOnline
+                ? 'Or type this code, from anywhere'
+                : 'On the same Wi-Fi, type this code instead',
+            style: muted,
+          ),
           const SizedBox(height: 4),
           SelectableText(
             '${code.substring(0, 3)} ${code.substring(3)}',

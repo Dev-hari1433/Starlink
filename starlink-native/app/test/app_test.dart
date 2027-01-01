@@ -212,7 +212,10 @@ void main() {
     await app.show([transfer()]);
     expect(find.text('Run Network Doctor'), findsNothing);
     await app.tap(find.text('Diagnostics'));
-    expect(find.text('LAN Kernel TCP (4 lanes)'), findsOneWidget);
+    expect(find.text('LAN Kernel TCP · 4 lanes'), findsOneWidget);
+    expect(find.text('3.20 Gbps'), findsOneWidget);
+    expect(find.text('900 Mbps, flushing 35 ms'), findsOneWidget);
+    expect(find.text('62%'), findsOneWidget);
     expect(find.text('32 of 64 MiB, peak 56 MiB'), findsOneWidget);
     await app.tap(find.text('Run Network Doctor'));
     expect(app.engine.calls, ['doctor']);
@@ -256,6 +259,76 @@ void main() {
     expect(find.textContaining('Direct connection found'), findsOneWidget);
   });
 
+  testWidgets('one tap tests the speed of the link', (tester) async {
+    final app = await Harness.start(tester);
+    await app.tap(find.text('Diagnostics'));
+    const label = 'Link Speed Test (No Disk)';
+    await app.tap(find.text(label));
+    expect(app.engine.calls, isEmpty, reason: 'there is no other device');
+
+    app.engine.emitNearby([const Device(id: 'abc', name: 'Studio PC')]);
+    await app.settle();
+    await app.tap(find.text(label));
+    expect(app.engine.calls, ['speedTest nearby abc']);
+
+    await app.show([transfer(speedTest: true)]);
+    expect(find.text('Link speed test'), findsOneWidget);
+    expect(find.text(label), findsNothing);
+    await app.show([
+      transfer(speedTest: true, sending: false, phase: Phase.completed),
+    ]);
+    expect(statusLine('Tested  1.20 Gbps (150 MB/s)'), findsOneWidget);
+    expect(find.text('Open folder'), findsNothing, reason: 'nothing is saved');
+
+    app.engine.emitNearby([
+      const Device(id: 'abc', name: 'Studio PC'),
+      const Device(id: 'def', name: 'Tablet'),
+    ]);
+    await app.settle();
+    await app.tap(find.text(label));
+    await app.tap(find.widgetWithText(MenuItemButton, 'Tablet'));
+    expect(app.engine.calls.last, 'speedTest nearby def');
+  });
+
+  testWidgets('a blocked LAN and the slowest part are explained', (
+    tester,
+  ) async {
+    final app = await Harness.start(tester);
+    await app.show([transfer(hint: 'The receiving disk is the limit.')]);
+    await app.tap(find.text('Diagnostics'));
+    expect(find.text('The receiving disk is the limit.'), findsOneWidget);
+    expect(find.byIcon(Icons.shield_outlined), findsNothing);
+
+    await app.show([transfer(hint: 'Allow Starlink.', lanBlocked: true)]);
+    expect(find.byIcon(Icons.shield_outlined), findsOneWidget);
+    expect(find.text('Allow Starlink.'), findsNWidgets(2));
+  });
+
+  testWidgets('a relay of your own can be set and removed', (tester) async {
+    final app = await Harness.start(tester);
+    await app.tap(find.byTooltip('Settings'));
+    await app.tap(find.byKey(const Key('relay-choice')));
+    await app.tap(find.text('Custom regional relay').last);
+    final field = find.byKey(const Key('relay-url'));
+    Future<void> enter(String text) async {
+      await tester.enterText(field, text);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await app.settle();
+    }
+
+    await enter('nonsense');
+    expect(find.textContaining('Enter an address'), findsOneWidget);
+    expect(app.model.settings.relayUrl, isNull);
+    await enter('relay.example.com');
+    expect(find.textContaining('Enter an address'), findsNothing);
+    expect(app.model.settings.relayUrl, 'https://relay.example.com');
+
+    await app.tap(find.byKey(const Key('relay-choice')));
+    await app.tap(find.text('Default, public relays').last);
+    expect(app.model.settings.relayUrl, isNull);
+    expect(field, findsNothing);
+  });
+
   // An overflow or overlap reports an exception, which fails the test.
   for (final theme in [ThemeMode.light, ThemeMode.dark]) {
     for (final (size, scale) in [
@@ -293,6 +366,8 @@ void main() {
               preview: ['a_really_long_file_name_${'x' * 80}.mp4'],
               savedPaths: ['/downloads/x'],
               fromClipboard: phase == Phase.completed,
+              lanBlocked: true,
+              hint: 'A firewall blocks the direct connection. ' * 4,
             ),
         ];
         await app.show(all);

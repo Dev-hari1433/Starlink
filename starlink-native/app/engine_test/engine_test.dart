@@ -211,6 +211,30 @@ void main() {
     expect(latencies[latencies.length ~/ 2], lessThan(50));
   });
 
+  test('a speed test measures the link and saves nothing', () async {
+    final ticket = await bob.engine.receiveTicket();
+    await alice.engine.speedTest(
+      target: Target(kind: TargetKind.ticket, value: ticket),
+    );
+    final done = await bob.until((view) => view.phase == Phase.completed);
+    expect(done.speedTest, isTrue);
+    expect(done.totalBytes, 256 * _mib);
+    expect(done.savedPaths, isEmpty);
+    expect(
+      !bob.downloads.existsSync() || bob.downloads.listSync().isEmpty,
+      isTrue,
+    );
+  });
+
+  test('relay addresses are completed or refused', () {
+    expect(defaultRelayUrl(), isNull);
+    expect(
+      checkRelayUrl(text: 'relay.example.com'),
+      'https://relay.example.com',
+    );
+    expect(() => checkRelayUrl(text: 'nonsense'), throwsA(isNotNull));
+  });
+
   test('the doctor answers without internet', () async {
     final view = await alice.engine.doctor();
     expect(view.deviceName, 'alice');

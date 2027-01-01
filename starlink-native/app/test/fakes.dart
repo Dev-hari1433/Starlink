@@ -26,6 +26,9 @@ TransferView transfer({
   List<String> savedPaths = const [],
   int fileCount = 1,
   int bytesPerSec = 154000000,
+  bool speedTest = false,
+  bool lanBlocked = false,
+  String hint = '',
 }) => TransferView(
   id: id,
   sending: sending,
@@ -35,7 +38,7 @@ TransferView transfer({
   peerId: 'peer-1',
   peerName: peerName,
   route: RouteKind.lanTcp,
-  path: 'LAN Kernel TCP (4 lanes)',
+  path: 'LAN Kernel TCP · 4 lanes',
   fromClipboard: fromClipboard,
   fileCount: fileCount,
   preview: preview,
@@ -48,6 +51,16 @@ TransferView transfer({
   rttMs: 0.4,
   lanes: 4,
   verifyMs: 0.03,
+  speedTest: speedTest,
+  diskReadMbps: 3200,
+  wireMbps: 1240,
+  diskWriteMbps: 900,
+  fsyncMs: 35,
+  poolWaitPct: 62,
+  congestionEvents: 3,
+  retransmittedBlocks: 1,
+  lanBlocked: lanBlocked,
+  bottleneckHint: hint,
   sasCode: awaitingSas ? '4821' : null,
   awaitingSas: awaitingSas,
   awaitingAccept: awaitingAccept,
@@ -171,7 +184,14 @@ class FakeEngine implements Engine {
       transferId: 's1',
       ticket: 'starlink1:${'A' * 200}',
       code: 'K7M2QX',
+      codeWorksOnline: false,
     );
+  }
+
+  @override
+  Future<String> speedTest({required Target target}) async {
+    calls.add('speedTest ${target.kind.name} ${target.value}');
+    return 'p1';
   }
 
   @override
@@ -315,6 +335,9 @@ class Harness {
       engine: engine,
       platform: platform,
       settings: settings,
+      checkRelay: (text) => text.contains('.')
+          ? 'https://$text'
+          : throw const FormatException('no relay'),
     );
     addTearDown(model.dispose);
     await tester.pumpWidget(StarlinkApp(model: model));

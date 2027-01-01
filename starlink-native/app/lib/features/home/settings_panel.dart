@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/app_model.dart';
 import '../../core/theme.dart';
 
+enum _Relay { standard, custom }
+
 class SettingsPanel extends StatefulWidget {
   const SettingsPanel({super.key});
 
@@ -14,18 +16,33 @@ class SettingsPanel extends StatefulWidget {
 
 class _SettingsPanelState extends State<SettingsPanel> {
   TextEditingController? _name;
+  TextEditingController? _relay;
+  bool _ownRelay = false;
+  String? _relayError;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _name ??= TextEditingController(
-      text: AppScope.of(context).settings.deviceName,
-    );
+    final settings = AppScope.of(context).settings;
+    _name ??= TextEditingController(text: settings.deviceName);
+    if (_relay == null) {
+      _relay = TextEditingController(text: settings.relayUrl);
+      _ownRelay = settings.relayUrl != null;
+    }
+  }
+
+  Future<void> _saveRelay(AppModel model) async {
+    // An empty field is a choice that is not finished yet.
+    final address = _ownRelay ? _relay!.text.trim() : null;
+    if (address == '') return;
+    final error = await model.setRelay(address);
+    if (mounted) setState(() => _relayError = error);
   }
 
   @override
   void dispose() {
     _name?.dispose();
+    _relay?.dispose();
     super.dispose();
   }
 
@@ -84,6 +101,61 @@ class _SettingsPanelState extends State<SettingsPanel> {
               if (value != null) unawaited(model.setThemeMode(value));
             },
           ),
+          const SizedBox(height: 16),
+          DropdownButtonFormField<_Relay>(
+            key: const Key('relay-choice'),
+            initialValue: _ownRelay ? _Relay.custom : _Relay.standard,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Relay',
+              helperText: 'Helps when two networks allow no direct path.',
+              helperMaxLines: 2,
+            ),
+            items: [
+              DropdownMenuItem(
+                value: _Relay.standard,
+                child: Text(
+                  model.defaultRelay == null
+                      ? 'Default, public relays'
+                      : 'Default, ${Uri.parse(model.defaultRelay!).host}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const DropdownMenuItem(
+                value: _Relay.custom,
+                child: Text('Custom regional relay'),
+              ),
+            ],
+            onChanged: (value) {
+              setState(() => _ownRelay = value == _Relay.custom);
+              unawaited(_saveRelay(model));
+            },
+          ),
+          if (_ownRelay) ...[
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('relay-url'),
+              controller: _relay,
+              autocorrect: false,
+              enableSuggestions: false,
+              keyboardType: TextInputType.url,
+              onSubmitted: (_) => _saveRelay(model),
+              onTapOutside: (_) {
+                FocusManager.instance.primaryFocus?.unfocus();
+                unawaited(_saveRelay(model));
+              },
+              decoration: InputDecoration(
+                labelText: 'Relay address',
+                hintText: 'relay.example.com',
+                errorText: _relayError,
+                errorMaxLines: 2,
+                helperText:
+                    'Use the same one on all devices, and codes work from '
+                    'anywhere.',
+                helperMaxLines: 3,
+              ),
+            ),
+          ],
           if (model.platform.hasExplorerMenu) ...[
             const SizedBox(height: 8),
             SwitchListTile(

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_model.dart';
 import '../../core/format.dart';
+import '../../core/phase.dart';
 import '../../core/theme.dart';
 import '../../src/rust/api/types.dart';
 
@@ -20,7 +21,13 @@ class DiagnosticsPanel extends StatelessWidget {
       shape: const Border(),
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-      children: const [_Measurements(), SizedBox(height: 16), _Doctor()],
+      children: const [
+        _Measurements(),
+        SizedBox(height: 16),
+        _SpeedTest(),
+        SizedBox(height: 12),
+        _Doctor(),
+      ],
     ),
   );
 }
@@ -36,8 +43,22 @@ class _Measurements extends StatelessWidget {
     String mib(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(0);
     final rtt = transfer?.rttMs;
     final measured = transfer != null && transfer.path.isNotEmpty;
+    final hint = transfer?.bottleneckHint ?? '';
+    String mbps(double? value) => value == null || value <= 0
+        ? '–'
+        : formatBits((value * 1e6 / 8).round());
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (hint.isNotEmpty && !transfer!.isEnded)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              hint,
+              key: const Key('bottleneck'),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
         _Fact('Route', measured ? transfer.path : 'No connection yet'),
         _Fact(
           'Speed',
@@ -49,6 +70,23 @@ class _Measurements extends StatelessWidget {
         _Fact(
           'Average speed',
           measured ? formatBits(transfer.averageBytesPerSec) : '–',
+        ),
+        _Fact("Sender's disk, reading", mbps(transfer?.diskReadMbps)),
+        _Fact('Network', mbps(transfer?.wireMbps)),
+        _Fact("Receiver's disk, writing", switch (transfer?.fsyncMs ?? 0) {
+          0 => mbps(transfer?.diskWriteMbps),
+          final ms => '${mbps(transfer?.diskWriteMbps)}, flushing $ms ms',
+        }),
+        _Fact(
+          'Waiting for buffers',
+          measured ? '${transfer.poolWaitPct}%' : '–',
+        ),
+        _Fact(
+          'Losses',
+          measured
+              ? '${transfer.congestionEvents} slowdowns, '
+                    '${transfer.retransmittedBlocks} blocks repeated'
+              : '–',
         ),
         _Fact(
           'Round trip',
@@ -64,6 +102,58 @@ class _Measurements extends StatelessWidget {
           'Transfer memory',
           '${mib(memory.inUseBytes)} of ${mib(memory.capacityBytes)} MiB, '
               'peak ${mib(memory.peakBytes)} MiB',
+        ),
+      ],
+    );
+  }
+}
+
+/// Measures the connection alone, without reading or writing a file.
+class _SpeedTest extends StatelessWidget {
+  const _SpeedTest();
+
+  @override
+  Widget build(BuildContext context) {
+    final model = AppScope.of(context);
+    final targets = {
+      for (final device in model.nearby)
+        device.name: Target(kind: TargetKind.nearby, value: device.id),
+      'Scanned device': ?model.scannedTarget,
+    };
+    final testing = model.transfers.any(
+      (transfer) => transfer.speedTest && !transfer.isEnded,
+    );
+    final ready = targets.isNotEmpty && !testing && !model.preparing;
+    Widget button(VoidCallback? onPressed) => OutlinedButton.icon(
+      onPressed: onPressed,
+      icon: const Icon(Icons.speed, size: 18),
+      label: Text(testing ? 'Testing' : 'Link Speed Test (No Disk)'),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // One tap while there is no choice to make.
+        if (targets.length <= 1)
+          button(ready ? () => model.testSpeed(targets.values.first) : null)
+        else
+          MenuAnchor(
+            menuChildren: [
+              for (final MapEntry(key: name, value: target) in targets.entries)
+                MenuItemButton(
+                  onPressed: () => model.testSpeed(target),
+                  child: Text(name),
+                ),
+            ],
+            builder: (context, menu, _) => button(
+              ready ? () => menu.isOpen ? menu.close() : menu.open() : null,
+            ),
+          ),
+        const SizedBox(height: 4),
+        Text(
+          targets.isEmpty
+              ? 'Open Starlink on another device nearby to test the connection.'
+              : 'Sends 256 MiB from memory to memory. Nothing is saved.',
+          style: Theme.of(context).textTheme.bodySmall,
         ),
       ],
     );

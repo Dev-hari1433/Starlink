@@ -105,6 +105,7 @@ class _TransferCardState extends State<TransferCard> {
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
+          if (moving && transfer.lanBlocked) _Advice(transfer.bottleneckHint),
           if (moving) ...[
             const SizedBox(height: 12),
             SpeedGraph(
@@ -123,7 +124,7 @@ class _TransferCardState extends State<TransferCard> {
                   main: index == 0 && action != TransferAction.cancel,
                   onPressed: () => model.perform(action, transfer),
                 ),
-              if (transfer.fileCount > 1)
+              if (transfer.fileCount > 1 && !transfer.speedTest)
                 TextButton.icon(
                   onPressed: () => setState(() => _showFiles = !_showFiles),
                   icon: Icon(
@@ -142,8 +143,12 @@ class _TransferCardState extends State<TransferCard> {
   static String _subtitle(TransferView transfer) => [
     if (transfer.peerName case final peer?)
       transfer.sending ? 'To $peer' : 'From $peer',
-    if (transfer.fileCount > 0) formatFiles(transfer.fileCount),
-    if (transfer.fileCount > 0) formatBytes(transfer.totalBytes),
+    if (transfer.speedTest)
+      '${formatBytes(transfer.totalBytes)}, no disk'
+    else if (transfer.fileCount > 0) ...[
+      formatFiles(transfer.fileCount),
+      formatBytes(transfer.totalBytes),
+    ],
   ].join(' · ');
 
   static String? _detail(TransferView transfer) => switch (transfer.phase) {
@@ -158,12 +163,48 @@ class _TransferCardState extends State<TransferCard> {
     Phase.reconnecting =>
       'Continues at ${formatBytes(transfer.verifiedBytes)} of '
           '${formatBytes(transfer.totalBytes)}',
+    Phase.completed when transfer.speedTest =>
+      '${formatBits(transfer.averageBytesPerSec)} '
+          '(${formatRate(transfer.averageBytesPerSec)})',
     Phase.completed when transfer.averageBytesPerSec > 0 =>
       '${formatBits(transfer.averageBytesPerSec)} on average · every block verified',
     Phase.completed => 'Every block verified',
     Phase.failed => transfer.error,
     _ => null,
   };
+}
+
+/// Something a person can change to get more speed.
+class _Advice extends StatelessWidget {
+  const _Advice(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Tones.of(context).warning;
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        margin: const EdgeInsets.only(top: 12),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.shield_outlined, size: 20, color: color),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(text, style: Theme.of(context).textTheme.bodyMedium),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _ProgressRing extends StatelessWidget {

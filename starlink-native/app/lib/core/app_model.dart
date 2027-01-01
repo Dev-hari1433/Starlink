@@ -10,8 +10,8 @@ import 'platform.dart';
 import 'settings.dart';
 import 'ticket.dart';
 
-/// Speed samples kept per transfer, one every 200 ms.
-const speedSamples = 150;
+/// Speed samples kept per transfer, one every 250 ms.
+const speedSamples = 120;
 
 /// The app's state. Everything about a transfer is a copy of what the engine
 /// reported last; nothing here guesses ahead of it.
@@ -20,6 +20,8 @@ class AppModel extends ChangeNotifier {
     required this.engine,
     required this.platform,
     required this.settings,
+    required this.checkRelay,
+    this.defaultRelay,
   }) : deviceId = engine.deviceId() {
     _subscriptions = [
       engine.watchTransfers().listen(_onTransfers),
@@ -36,6 +38,12 @@ class AppModel extends ChangeNotifier {
   final Engine engine;
   final PlatformServices platform;
   final AppSettings settings;
+
+  /// Completes the address of a relay, or throws when it is none.
+  final String Function(String text) checkRelay;
+
+  /// The relay this build uses by itself. Without one, the public relays.
+  final String? defaultRelay;
   final String deviceId;
 
   late final List<StreamSubscription<Object?>> _subscriptions;
@@ -105,6 +113,7 @@ class AppModel extends ChangeNotifier {
   }
 
   void _announce(TransferView? before, TransferView now) {
+    if (now.speedTest && !now.needsAnswer) return;
     final peer = now.peerName ?? 'Another device';
     void notice(String title, [String? body]) => unawaited(
       platform.notify(
@@ -247,6 +256,11 @@ class AppModel extends ChangeNotifier {
     clearStaged();
   });
 
+  /// Measures the connection with data that never touches a disk.
+  Future<void> testSpeed(Target target) => _prepare(() async {
+    await engine.speedTest(target: target);
+  });
+
   /// Offers the chosen items to whoever enters the code or ticket.
   Future<void> shareStaged() => _prepare(() async {
     final payloads = [for (final item in staged) item.toPayload()];
@@ -362,6 +376,22 @@ class AppModel extends ChangeNotifier {
     await settings.setDeviceName(name.trim());
     notifyListeners();
     say('Other devices see the new name after a restart.');
+  }
+
+  /// Uses a relay of your own, or the default again with `null`. Returns what
+  /// is wrong with the address, if anything.
+  Future<String?> setRelay(String? address) async {
+    final String? url;
+    try {
+      url = address == null ? null : checkRelay(address);
+    } on Object {
+      return 'Enter an address such as relay.example.com.';
+    }
+    if (url == settings.relayUrl) return null;
+    await settings.setRelayUrl(url);
+    notifyListeners();
+    say('The relay changes after a restart.');
+    return null;
   }
 
   Future<void> chooseSaveFolder() => _guard(() async {

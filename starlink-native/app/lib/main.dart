@@ -74,6 +74,7 @@ Future<AppModel?> _start(List<String> arguments) async {
       downloadDir: settings.downloadDir,
       mode: settings.mode,
       internet: true,
+      relayUrl: settings.relayUrl,
       discovery: true,
     ),
   );
@@ -81,6 +82,8 @@ Future<AppModel?> _start(List<String> arguments) async {
     engine: engine,
     platform: platform,
     settings: settings,
+    defaultRelay: defaultRelayUrl(),
+    checkRelay: (text) => checkRelayUrl(text: text),
   );
 
   if (desktop != null) {
