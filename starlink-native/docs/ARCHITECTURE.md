@@ -237,26 +237,41 @@ state except `Completed` can move to `Cancelled` or (unless already cancelled)
 
 ## Measured performance
 
-`starlink bench --size-mb 1024 --transport all --disk`, release build, 4 lanes,
-sender and receiver in one process over loopback, on a shared cloud container
-(4 vCPUs, Intel Xeon 2.1 GHz, 15 GB RAM). Both ends share those 4 vCPUs.
+### Real-world conditions
 
-| Case | Gbps | MB/s | Gbps incl. sync | Verification ms | Peak slab pool MiB |
-|---|---|---|---|---|---|
-| LAN TCP + TLS 1.3, disk to disk | 13.17 | 1647 | 12.93 | 0.007 | 64 |
-| iroh QUIC, disk to disk | 4.24 | 529 | 4.23 | 0.013 | 64 |
-| LAN TCP + TLS 1.3, 1,000 files | 11.22 | 1403 | 5.41 | 0.006 | 56 |
-| iroh QUIC, 1,000 files | 3.84 | 481 | 2.76 | 0.005 | 64 |
-| LAN TCP + TLS 1.3, RAM to RAM | 17.54 | 2192 | 17.54 | 0.011 | 56 |
-| iroh QUIC, RAM to RAM | 4.22 | 528 | 4.22 | 0.014 | 64 |
+Two processes on a simulated link (`tests/real_network.rs`) or disk
+(`tests/slow_storage.rs`), a phone receiving from a computer. "Before" is the
+version with protocol 1.
 
+| Case | Limit | Before | Now |
+|---|---|---|---|
+| Wi-Fi, same network | 500 Mbit/s, 10 ms, 0.3 % loss | 90 Mbit/s | 439 to 443 Mbit/s |
+| Wi-Fi, QUIC | the same | 20 Mbit/s | 452 to 454 Mbit/s |
+| 5G over the internet | 300 Mbit/s, 45 ms, 1 % loss | 3.3 Mbit/s | 254 to 258 Mbit/s |
+| Slow phone disk | 100 MB/s, flushes up to 80 ms | 59 MB/s | 94 MB/s |
+
+### Top speed
+
+`starlink bench --size-mb 1024 --transport all --disk`, release build, sender and
+receiver in one process over loopback, on a shared cloud container (4 vCPUs, Intel
+Xeon 2.1 GHz, 15 GB RAM). Both ends share those 4 vCPUs. Medians of 11 runs of each
+version, taking turns.
+
+| Case | Before, Gbps | Now, Gbps | Now incl. sync |
+|---|---|---|---|
+| LAN TCP + TLS 1.3, disk to disk | 21.21 | 22.35 | 22.29 |
+| iroh QUIC, disk to disk | 5.47 | 5.30 | 5.29 |
+| LAN TCP + TLS 1.3, 1,000 files | 16.56 | 16.80 | 7.44 |
+| iroh QUIC, 1,000 files | 5.45 | 5.25 | 3.73 |
+| LAN TCP + TLS 1.3, RAM to RAM | 27.24 | 27.29 | 27.29 |
+| iroh QUIC, RAM to RAM | 5.30 | 5.21 | 5.21 |
+
+* Verification takes 0.003 to 0.014 ms, and the buffers never exceed 64 MiB.
+* Single runs differ by 10 to 15 %. QUIC needs the same processor time per byte as
+  before; its medians are 2 to 4 % lower.
 * Speed is counted from the first payload byte to the last verified, written block.
   "Incl. sync" also waits for the device flush and the renames.
 * Source files are read through the operating system's cache.
-* A plain single-threaded write and sync of 1 GiB reached 10.25 Gbps on the same
-  machine. Results vary by around 40 % between runs because the host is shared.
-* Peak memory of the separate CLI processes: 109 MiB sending and 117 MiB receiving
-  100 MB; 111 MiB and 140 MiB for 8 GB.
 
 Loopback has no cable, Wi-Fi, packet loss or distance. A real network is limited by
 its slowest link: about 0.94 Gbps on gigabit Ethernet, usually less on Wi-Fi.

@@ -194,10 +194,6 @@ fn measure(profile: LinkProfile, mode: &str, size: u64, source: &Path) -> f64 {
     megabits
 }
 
-fn case(profile: LinkProfile, mode: &str) -> f64 {
-    case_of(profile, mode, 256)
-}
-
 /// Share of the link that a file of this many MiB uses.
 fn case_of(profile: LinkProfile, mode: &str, mebibytes: u64) -> f64 {
     let size: u64 = std::env::var("STARLINK_NET_MIB")
@@ -223,17 +219,17 @@ fn wifi_lan_tcp() {
 #[test]
 #[ignore = "needs root"]
 fn wifi_tcp_only() {
-    case(WIFI, "lan");
+    case_of(WIFI, "lan", 256);
 }
 
 #[test]
 #[ignore = "needs root"]
 fn wifi_quic() {
-    assert!(case(WIFI, "quic") >= 0.85);
+    assert!(case_of(WIFI, "quic", 1024) >= 0.85);
 }
 
 #[test]
 #[ignore = "needs root"]
 fn mobile_wan_quic() {
-    assert!(case(MOBILE_WAN, "quic") >= 0.80);
+    assert!(case_of(MOBILE_WAN, "quic", 512) >= 0.80);
 }
