@@ -27,6 +27,16 @@ pub const WIFI: LinkProfile = LinkProfile {
     queue: Duration::from_millis(20),
 };
 
+/// A laptop and a phone in one room: nothing is lost but what overflows the
+/// small queue of the router.
+pub const HOME: LinkProfile = LinkProfile {
+    name: "Home Wi-Fi, 4 ms, small queue, 250 Mbit/s",
+    rtt: Duration::from_millis(4),
+    loss: 0.0,
+    megabits: 250.0,
+    queue: Duration::from_millis(6),
+};
+
 pub const MOBILE_WAN: LinkProfile = LinkProfile {
     name: "5G, 45 ms, 1% loss, 300 Mbit/s",
     rtt: Duration::from_millis(45),

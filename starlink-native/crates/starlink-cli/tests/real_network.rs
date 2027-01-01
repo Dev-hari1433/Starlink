@@ -26,7 +26,7 @@ use std::{
     time::Instant,
 };
 
-use link::{Link, LinkProfile, MOBILE_WAN, WIFI};
+use link::{HOME, Link, LinkProfile, MOBILE_WAN, WIFI};
 use starlink_cli::bench::random_file;
 
 const MIB: u64 = 1024 * 1024;
@@ -216,6 +216,25 @@ fn wifi_lan_tcp() {
     // What the app uses: kernel TCP, and QUIC lanes next to it where TCP alone
     // cannot fill a lossy Wi-Fi. Finding that out takes the first second.
     assert!(case_of(WIFI, "auto", 1024) >= 0.85);
+}
+
+/// What overflows a queue is no sign of a bad network: TCP must stay in use.
+#[test]
+#[ignore = "needs root"]
+fn home_lan() {
+    assert!(case_of(HOME, "auto", 512) >= 0.85);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn home_tcp_only() {
+    case_of(HOME, "lan", 256);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn home_quic() {
+    case_of(HOME, "quic", 256);
 }
 
 /// TCP alone, for comparison; the kernel's CUBIC has its limits.
