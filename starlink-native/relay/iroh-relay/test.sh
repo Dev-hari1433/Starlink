@@ -13,12 +13,24 @@ sed '/cert_issuer acme {/,/}/c\	local_certs\n	skip_install_trust' Caddyfile > "$
 
 finish() {
     status=$?
-    [ "$status" -eq 0 ] || docker compose logs --tail 40 || true
+    if [ "$status" -ne 0 ]; then
+        docker compose logs --tail 40 || true
+        ss -tanp '( sport = :80 or sport = :443 or sport = :8443 )' || true
+    fi
     docker compose down --volumes --timeout 5 || true
     rm -rf "$work"
     exit "$status"
 }
 trap finish EXIT
+
+# All of these belong to the server alone. Say who has one, instead of waiting.
+for port in 80 443 8081 8443; do
+    if [ -n "$(ss -Hltn "sport = :$port")" ]; then
+        echo "FAILED: port $port is in use on this machine:" >&2
+        ss -ltnp "sport = :$port" >&2
+        exit 1
+    fi
+done
 docker compose up --build --detach
 
 ask() { # status or body of a request to the server
