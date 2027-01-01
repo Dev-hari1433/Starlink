@@ -120,4 +120,7 @@ abstract class PlatformServices {
   Future<void> notify({required int id, required String title, String? body});
   Future<void> updateActivity(ActivitySummary summary);
   Future<void> setExplorerMenu(bool enabled);
+
+  /// The Wi-Fi this device is on. `null` without one, or when unknown.
+  Future<WifiView?> wifiLink();
 }

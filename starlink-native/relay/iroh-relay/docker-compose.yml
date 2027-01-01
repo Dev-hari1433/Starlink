@@ -11,6 +11,11 @@ services:
     network_mode: host
     environment:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+      # Real servers keep these: devices expect 443 and 7842. The test moves them.
+      HTTP_PORT: ${HTTP_PORT:-80}
+      CODES_PORT: ${CODES_PORT:-8443}
+      RELAY_HTTP_PORT: ${RELAY_HTTP_PORT:-3340}
+      RENDEZVOUS_PORT: ${RENDEZVOUS_PORT:-8081}
     volumes:
       - ${CADDYFILE:-./Caddyfile}:/etc/caddy/Caddyfile:ro
       - caddy:/data
@@ -23,6 +28,10 @@ services:
     environment:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
       RELAY_CLIENT_MBPS: ${RELAY_CLIENT_MBPS:-0}
+      RELAY_PORT: ${RELAY_PORT:-443}
+      DISCOVERY_PORT: ${DISCOVERY_PORT:-7842}
+      RELAY_HTTP_PORT: ${RELAY_HTTP_PORT:-3340}
+      METRICS_PORT: ${METRICS_PORT:-9090}
       CERTIFICATE_DIR: /caddy/caddy/certificates/${CERTIFICATE_ISSUER:-acme-v02.api.letsencrypt.org-directory}
     volumes:
       - caddy:/caddy:ro
@@ -37,7 +46,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      RENDEZVOUS_LISTEN: 127.0.0.1:8081
+      RENDEZVOUS_LISTEN: 127.0.0.1:${RENDEZVOUS_PORT:-8081}
       RENDEZVOUS_BEHIND_PROXY: "true"
 
 volumes:

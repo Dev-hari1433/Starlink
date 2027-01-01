@@ -2,26 +2,27 @@
 # itself answers on port 443, without a proxy in between that costs speed.
 {
 	admin off
-	https_port 8443
+	http_port {$HTTP_PORT:80}
+	https_port {$CODES_PORT:8443}
 	# Port 443 belongs to the relay, so ownership is proven over port 80.
 	cert_issuer acme {
 		disable_tlsalpn_challenge
 	}
 }
 
-http://{$RELAY_DOMAIN} {
+http://{$RELAY_DOMAIN}:{$HTTP_PORT:80} {
 	# How devices notice that a Wi-Fi wants them to sign in first.
 	handle /generate_204 {
-		reverse_proxy 127.0.0.1:3340
+		reverse_proxy 127.0.0.1:{$RELAY_HTTP_PORT:3340}
 	}
 	handle {
 		respond 404
 	}
 }
 
-https://{$RELAY_DOMAIN}:8443 {
+https://{$RELAY_DOMAIN}:{$CODES_PORT:8443} {
 	handle /v1/* {
-		reverse_proxy 127.0.0.1:8081
+		reverse_proxy 127.0.0.1:{$RENDEZVOUS_PORT:8081}
 	}
 	handle {
 		respond 404

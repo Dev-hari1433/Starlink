@@ -65,6 +65,9 @@ pub struct TelemetryEvent {
     pub slab_pool_wait_pct: u8,
     /// Times that QUIC slowed down because of losses.
     pub congestion_events: u64,
+    /// Share of the data that the network lost, in percent. Only the sender of
+    /// a transfer over TCP knows it.
+    pub loss_pct: Option<f64>,
     /// Blocks sent again because they arrived damaged.
     pub retransmitted_blocks: u32,
     /// The devices share a network, but a firewall keeps them from using it.
@@ -309,6 +312,11 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 congestion_events: transfer
                     .losses()
                     .map_or(0, |losses| losses.congestion_events),
+                loss_pct: (sending
+                    && profile.settled
+                    && snapshot.transport == Some(TransportKind::LanTcp)
+                    && transfer.active_lanes() > 0)
+                    .then_some(profile.tcp_loss_pct),
                 retransmitted_blocks: snapshot.resent_blocks,
                 lan_blocked,
                 bottleneck_hint,

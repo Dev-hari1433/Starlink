@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../src/rust/api/types.dart';
 import 'platform.dart';
 import 'shared_platform.dart';
 
@@ -95,4 +96,17 @@ class MobilePlatform extends SharedPlatform {
 
   @override
   Future<void> setExplorerMenu(bool enabled) async {}
+
+  @override
+  Future<WifiView?> wifiLink() async {
+    if (!Platform.isAndroid) return null;
+    final link = await _channel.invokeMapMethod<String, int>('wifiLink');
+    final megabits = link?['megabits'] ?? 0;
+    return link == null
+        ? null
+        : WifiView(
+            frequencyMhz: link['frequency'],
+            megabits: megabits > 0 ? megabits : null,
+          );
+  }
 }

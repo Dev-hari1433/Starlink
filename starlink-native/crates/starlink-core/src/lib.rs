@@ -31,7 +31,7 @@ pub use fsm::TransferState;
 pub use node::{SPEED_TEST_BYTES, StarlinkNode};
 pub use profile::RuntimeProfile;
 pub use profiler::LAN_BLOCKED_HINT;
-pub use starlink_discovery::nic::AdapterKind;
+pub use starlink_discovery::{WifiLink, nic::AdapterKind, wifi_link};
 pub use starlink_protocol::ContentKind;
 pub use starlink_storage::{PayloadSource, SlabPoolStats, TrustedPeer};
 pub use starlink_transport::{NatMapping, RelayPolicy, TransportKind, TransportMode};

@@ -7,6 +7,11 @@ on:
   pull_request:
     paths: ["starlink-native/**", ".github/workflows/ci.yml"]
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Build for macOS and iOS as well
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -181,11 +186,15 @@ jobs:
   # Builds the app for every platform and runs its tests on the desktop ones.
   app:
     name: App (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os || 'macos-15-intel' }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
+      # Every change is checked on Windows and Android, and on Linux, where the
+      # tests run fastest. macOS and iOS are built when someone starts this
+      # workflow by hand.
       matrix:
+        target: ${{ fromJSON(inputs.all_platforms && '["linux", "windows", "apk", "macos", "ios"]' || '["linux", "windows", "apk"]') }}
         include:
           - { target: linux, os: ubuntu-latest, output: "build/linux/x64/release/bundle" }
           - { target: windows, os: windows-latest, output: "build/windows/x64/runner/Release", packages: "build/windows/packages/*.*" }

@@ -16,6 +16,9 @@ import 'types.dart';
 String? defaultRelayUrl() =>
     RustLib.instance.api.crateApiEngineDefaultRelayUrl();
 
+/// This computer's Wi-Fi. Phones ask their own system instead.
+Future<WifiView?> wifiLink() => RustLib.instance.api.crateApiEngineWifiLink();
+
 /// Completes and checks the address of a relay as typed by a person.
 String checkRelayUrl({required String text}) =>
     RustLib.instance.api.crateApiEngineCheckRelayUrl(text: text);

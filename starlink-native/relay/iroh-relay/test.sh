@@ -6,6 +6,22 @@ cd "$(dirname "$0")"
 
 export RELAY_DOMAIN=relay.starlink.test CERTIFICATE_ISSUER=local
 export COMPOSE_PROJECT_NAME=starlink-relay-test
+# Ports that nobody uses right now, so that other programs on this machine are
+# never in the way.
+free_port() {
+    while :; do
+        port=$(shuf -i 20000-32000 -n 1)
+        case " $taken " in *" $port "*) continue ;; esac
+        [ -n "$(ss -Hlntu "sport = :$port")" ] || break
+    done
+}
+taken=
+for name in HTTP_PORT RELAY_PORT CODES_PORT DISCOVERY_PORT RELAY_HTTP_PORT \
+    RENDEZVOUS_PORT METRICS_PORT; do
+    free_port
+    taken="$taken $port"
+    export "$name=$port"
+done
 work=$(mktemp -d)
 export CADDYFILE="$work/Caddyfile"
 # No public name here, so Caddy signs the certificate itself.
@@ -15,7 +31,7 @@ finish() {
     status=$?
     if [ "$status" -ne 0 ]; then
         docker compose logs --tail 40 || true
-        ss -tanp '( sport = :80 or sport = :443 or sport = :8443 )' || true
+        ss -ltnp || true
     fi
     docker compose down --volumes --timeout 5 || true
     rm -rf "$work"
@@ -23,20 +39,12 @@ finish() {
 }
 trap finish EXIT
 
-# All of these belong to the server alone. Say who has one, instead of waiting.
-for port in 80 443 8081 8443; do
-    if [ -n "$(ss -Hltn "sport = :$port")" ]; then
-        echo "FAILED: port $port is in use on this machine:" >&2
-        ss -ltnp "sport = :$port" >&2
-        exit 1
-    fi
-done
 docker compose up --build --detach
 
 ask() { # status or body of a request to the server
     curl --silent --max-time 5 --noproxy "$RELAY_DOMAIN" \
-        --resolve "$RELAY_DOMAIN:80:127.0.0.1" --resolve "$RELAY_DOMAIN:443:127.0.0.1" \
-        --resolve "$RELAY_DOMAIN:8443:127.0.0.1" --cacert "$work/ca.crt" "$@"
+        --resolve "$RELAY_DOMAIN:$HTTP_PORT:127.0.0.1" --resolve "$RELAY_DOMAIN:$RELAY_PORT:127.0.0.1" \
+        --resolve "$RELAY_DOMAIN:$CODES_PORT:127.0.0.1" --cacert "$work/ca.crt" "$@"
 }
 status() { ask --output /dev/null --write-out '%{http_code}' "$@" || true; }
 expect() { # what, expected, actual
@@ -47,22 +55,22 @@ expect() { # what, expected, actual
 root=/data/caddy/pki/authorities/local/root.crt
 tries=0
 until docker compose cp "certificates:$root" "$work/ca.crt" > /dev/null 2>&1 &&
-    [ "$(status "https://$RELAY_DOMAIN/")" = 200 ]; do
+    [ "$(status "https://$RELAY_DOMAIN:$RELAY_PORT/")" = 200 ]; do
     tries=$((tries + 1))
     [ "$tries" -lt 60 ] || { echo "FAILED: the relay never answered" >&2; exit 1; }
     sleep 1
 done
-echo "ok: the relay answers on 443 with the certificate"
+echo "ok: the relay answers with the certificate"
 
-expect "sign-in page check on port 80" 204 "$(status "http://$RELAY_DOMAIN/generate_204")"
-expect "nothing else on port 80" 404 "$(status "http://$RELAY_DOMAIN/")"
-expect "relay protocol on 443" 101 "$(status --http1.1 \
+expect "sign-in page check" 204 "$(status "http://$RELAY_DOMAIN:$HTTP_PORT/generate_204")"
+expect "nothing else without encryption" 404 "$(status "http://$RELAY_DOMAIN:$HTTP_PORT/")"
+expect "relay protocol" 101 "$(status --http1.1 \
     -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
     -H 'Sec-WebSocket-Key: c3RhcmxpbmstcmVsYXktdA==' -H 'Sec-WebSocket-Protocol: iroh-relay-v2' \
-    --max-time 2 "https://$RELAY_DOMAIN/relay")"
-expect "address discovery on UDP 7842" 1 "$(ss -Hlun 'sport = :7842' | wc -l | tr -d ' ')"
+    --max-time 2 "https://$RELAY_DOMAIN:$RELAY_PORT/relay")"
+expect "address discovery over UDP" 1 "$(ss -Hlun "sport = :$DISCOVERY_PORT" | wc -l | tr -d ' ')"
 
-codes="https://$RELAY_DOMAIN:8443/v1/codes/00112233445566778899aabbccddeeff"
+codes="https://$RELAY_DOMAIN:$CODES_PORT/v1/codes/00112233445566778899aabbccddeeff"
 owner='x-starlink-owner: 0123456789abcdef0123456789abcdef'
 expect "publish a code" 204 "$(status -X PUT -H "$owner" --data sealed "$codes")"
 expect "find the code" sealed "$(ask "$codes")"

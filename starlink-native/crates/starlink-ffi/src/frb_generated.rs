@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1185404487;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -994060469;
 
 // Section: executor
 
@@ -1544,6 +1544,41 @@ fn wire__crate__api__engine__default_relay_url_impl(
         },
     )
 }
+fn wire__crate__api__engine__wifi_link_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "wifi_link",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let output_ok = Ok::<_, ()>(crate::api::engine::wifi_link().await)?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 
 // Section: related_funcs
 
@@ -1962,6 +1997,28 @@ impl SseDecode for Option<u16> {
     }
 }
 
+impl SseDecode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::WifiView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::WifiView>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for crate::api::types::Payload {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2097,6 +2154,7 @@ impl SseDecode for crate::api::types::TransferView {
         let mut var_fsyncMs = <u32>::sse_decode(deserializer);
         let mut var_poolWaitPct = <u32>::sse_decode(deserializer);
         let mut var_congestionEvents = <i64>::sse_decode(deserializer);
+        let mut var_lossPct = <Option<f64>>::sse_decode(deserializer);
         let mut var_retransmittedBlocks = <u32>::sse_decode(deserializer);
         let mut var_lanBlocked = <bool>::sse_decode(deserializer);
         let mut var_bottleneckHint = <String>::sse_decode(deserializer);
@@ -2132,6 +2190,7 @@ impl SseDecode for crate::api::types::TransferView {
             fsync_ms: var_fsyncMs,
             pool_wait_pct: var_poolWaitPct,
             congestion_events: var_congestionEvents,
+            loss_pct: var_lossPct,
             retransmitted_blocks: var_retransmittedBlocks,
             lan_blocked: var_lanBlocked,
             bottleneck_hint: var_bottleneckHint,
@@ -2175,6 +2234,18 @@ impl SseDecode for usize {
     }
 }
 
+impl SseDecode for crate::api::types::WifiView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_frequencyMhz = <Option<u32>>::sse_decode(deserializer);
+        let mut var_megabits = <Option<u32>>::sse_decode(deserializer);
+        return crate::api::types::WifiView {
+            frequency_mhz: var_frequencyMhz,
+            megabits: var_megabits,
+        };
+    }
+}
+
 fn pde_ffi_dispatcher_primary_impl(
     func_id: i32,
     port: flutter_rust_bridge::for_generated::MessagePort,
@@ -2204,6 +2275,7 @@ fn pde_ffi_dispatcher_primary_impl(
         27 => {
             wire__crate__api__engine__Engine_watch_transfers_impl(port, ptr, rust_vec_len, data_len)
         }
+        30 => wire__crate__api__engine__wifi_link_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2620,6 +2692,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::TransferView {
             self.fsync_ms.into_into_dart().into_dart(),
             self.pool_wait_pct.into_into_dart().into_dart(),
             self.congestion_events.into_into_dart().into_dart(),
+            self.loss_pct.into_into_dart().into_dart(),
             self.retransmitted_blocks.into_into_dart().into_dart(),
             self.lan_blocked.into_into_dart().into_dart(),
             self.bottleneck_hint.into_into_dart().into_dart(),
@@ -2638,6 +2711,24 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::TransferView>
     for crate::api::types::TransferView
 {
     fn into_into_dart(self) -> crate::api::types::TransferView {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::WifiView {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.frequency_mhz.into_into_dart().into_dart(),
+            self.megabits.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::types::WifiView {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::WifiView>
+    for crate::api::types::WifiView
+{
+    fn into_into_dart(self) -> crate::api::types::WifiView {
         self
     }
 }
@@ -2988,6 +3079,26 @@ impl SseEncode for Option<u16> {
     }
 }
 
+impl SseEncode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::WifiView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::WifiView>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for crate::api::types::Payload {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3115,6 +3226,7 @@ impl SseEncode for crate::api::types::TransferView {
         <u32>::sse_encode(self.fsync_ms, serializer);
         <u32>::sse_encode(self.pool_wait_pct, serializer);
         <i64>::sse_encode(self.congestion_events, serializer);
+        <Option<f64>>::sse_encode(self.loss_pct, serializer);
         <u32>::sse_encode(self.retransmitted_blocks, serializer);
         <bool>::sse_encode(self.lan_blocked, serializer);
         <String>::sse_encode(self.bottleneck_hint, serializer);
@@ -3157,6 +3269,14 @@ impl SseEncode for usize {
             .cursor
             .write_u64::<NativeEndian>(self as _)
             .unwrap();
+    }
+}
+
+impl SseEncode for crate::api::types::WifiView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<u32>>::sse_encode(self.frequency_mhz, serializer);
+        <Option<u32>>::sse_encode(self.megabits, serializer);
     }
 }
 

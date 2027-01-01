@@ -213,8 +213,14 @@ void main() {
     expect(find.text('Run Network Doctor'), findsNothing);
     await app.tap(find.text('Diagnostics'));
     expect(find.text('LAN Kernel TCP · 4 lanes'), findsOneWidget);
-    expect(find.text('3.20 Gbps'), findsOneWidget);
     expect(find.text('900 Mbps, flushing 35 ms'), findsOneWidget);
+    expect(find.text('5 GHz, 433 Mbps link'), findsOneWidget);
+    expect(
+      find.text('0.25% lost, 3 slowdowns, 1 blocks repeated'),
+      findsOneWidget,
+    );
+    await app.tap(find.text('More details'));
+    expect(find.text('3.20 Gbps'), findsOneWidget);
     expect(find.text('62%'), findsOneWidget);
     expect(find.text('32 of 64 MiB, peak 56 MiB'), findsOneWidget);
     await app.tap(find.text('Run Network Doctor'));
@@ -288,6 +294,22 @@ void main() {
     await app.tap(find.text(label));
     await app.tap(find.widgetWithText(MenuItemButton, 'Tablet'));
     expect(app.engine.calls.last, 'speedTest nearby def');
+  });
+
+  testWidgets('a phone on the slow band is told what to do', (tester) async {
+    final app = await Harness.start(tester);
+    app.platform.wifi = const WifiView(frequencyMhz: 2437, megabits: 72);
+    await app.tap(find.text('Diagnostics'));
+    expect(find.text('2.4 GHz, 72 Mbps link'), findsOneWidget);
+    expect(find.textContaining('on 2.4 GHz Wi-Fi (~80 Mbps'), findsOneWidget);
+    await app.tap(find.text('Run Network Doctor'));
+    expect(find.text('No problems found.'), findsNothing);
+    expect(find.textContaining('USB Tethering'), findsNWidgets(2));
+
+    app.platform.wifi = const WifiView(frequencyMhz: 5180, megabits: 866);
+    await tester.pump(const Duration(seconds: 4));
+    await app.settle();
+    expect(find.textContaining('USB Tethering'), findsNothing);
   });
 
   testWidgets('a blocked LAN and the slowest part are explained', (

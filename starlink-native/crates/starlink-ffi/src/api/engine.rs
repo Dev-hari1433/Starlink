@@ -15,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 
 use super::types::{
     Device, DoctorView, EngineConfig, FileView, MemoryView, Mode, Payload, RouteChange, ShareOffer,
-    Target, TransferView,
+    Target, TransferView, WifiView,
 };
 use crate::frb_generated::StreamSink;
 
@@ -42,6 +42,18 @@ pub fn default_relay_url() -> Option<String> {
         RelayPolicy::Custom(urls) => urls.into_iter().next(),
         _ => None,
     }
+}
+
+/// This computer's Wi-Fi. Phones ask their own system instead.
+pub async fn wifi_link() -> Option<WifiView> {
+    let asked = runtime()
+        .ok()?
+        .spawn_blocking(starlink_core::wifi_link)
+        .await;
+    asked.ok().flatten().map(|link| WifiView {
+        frequency_mhz: link.frequency_mhz,
+        megabits: link.megabits,
+    })
 }
 
 /// Completes and checks the address of a relay as typed by a person.

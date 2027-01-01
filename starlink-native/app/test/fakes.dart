@@ -58,6 +58,7 @@ TransferView transfer({
   fsyncMs: 35,
   poolWaitPct: 62,
   congestionEvents: 3,
+  lossPct: 0.25,
   retransmittedBlocks: 1,
   lanBlocked: lanBlocked,
   bottleneckHint: hint,
@@ -297,6 +298,10 @@ class FakePlatform implements PlatformServices {
   @override
   Future<void> setExplorerMenu(bool enabled) async =>
       calls.add('setExplorerMenu $enabled');
+
+  WifiView? wifi = const WifiView(frequencyMhz: 5180, megabits: 433);
+  @override
+  Future<WifiView?> wifiLink() async => wifi;
 }
 
 const phone = Size(360, 640);

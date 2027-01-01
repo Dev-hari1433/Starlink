@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_model.dart';
@@ -6,7 +8,8 @@ import '../../core/phase.dart';
 import '../../core/theme.dart';
 import '../../src/rust/api/types.dart';
 
-/// How the current connection works. Closed until someone asks.
+/// How the current connection works. Closed until someone asks. What decides the
+/// speed fits on one screenshot; everything else is under "More details".
 class DiagnosticsPanel extends StatelessWidget {
   const DiagnosticsPanel({super.key});
 
@@ -22,18 +25,179 @@ class DiagnosticsPanel extends StatelessWidget {
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
       children: const [
-        _Measurements(),
-        SizedBox(height: 16),
         _SpeedTest(),
+        SizedBox(height: 12),
+        WifiWatch(builder: _measurements),
+        _Details(),
         SizedBox(height: 12),
         _Doctor(),
       ],
     ),
   );
+
+  static Widget _measurements(BuildContext context, WifiView? wifi) =>
+      _Measurements(wifi: wifi);
 }
 
+/// Says what to do when a radio is on the slow band. `null` when all is well.
+String? wifiTip(WifiView? wifi, {required bool isDesktop}) {
+  final frequency = wifi?.frequencyMhz ?? 0;
+  if (frequency < 2400 || frequency >= 3000) return null;
+  return isDesktop
+      ? 'This computer is on 2.4 GHz Wi-Fi (~80 Mbps max) — switch to 5 GHz, '
+            'Phone Hotspot, or USB Tethering for 3×–10× faster speeds.'
+      : 'Phone is on 2.4 GHz Wi-Fi (~80 Mbps max) — switch to 5 GHz, '
+            'Phone Hotspot, or USB Tethering for 3×–10× faster speeds.';
+}
+
+/// For example `5 GHz, 433 Mbps link`.
+String describeWifi(WifiView? wifi) {
+  if (wifi == null) return 'Not on Wi-Fi';
+  final band = switch (wifi.frequencyMhz) {
+    null => null,
+    < 3000 => '2.4 GHz',
+    < 5925 => '5 GHz',
+    _ => '6 GHz',
+  };
+  final rate = wifi.megabits;
+  final parts = [?band, if (rate != null) '$rate Mbps link'];
+  return parts.isEmpty ? 'Connected' : parts.join(', ');
+}
+
+/// Asks for the Wi-Fi now and then while it is on the screen: a phone changes
+/// its band and its link rate all the time.
+class WifiWatch extends StatefulWidget {
+  const WifiWatch({required this.builder, super.key});
+
+  final Widget Function(BuildContext context, WifiView? wifi) builder;
+
+  @override
+  State<WifiWatch> createState() => _WifiWatchState();
+}
+
+class _WifiWatchState extends State<WifiWatch> {
+  Timer? _timer;
+  WifiView? _wifi;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_timer != null) return;
+    _timer = Timer.periodic(const Duration(seconds: 3), (_) => _ask());
+    unawaited(_ask());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _ask() async {
+    final wifi = await AppScope.of(context).platform.wifiLink();
+    if (mounted && wifi != _wifi) setState(() => _wifi = wifi);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _wifi);
+}
+
+String _mbps(double? value) =>
+    value == null || value <= 0 ? '–' : formatBits((value * 1e6 / 8).round());
+
 class _Measurements extends StatelessWidget {
-  const _Measurements();
+  const _Measurements({required this.wifi});
+
+  final WifiView? wifi;
+
+  @override
+  Widget build(BuildContext context) {
+    final model = AppScope.of(context);
+    final transfer = model.focused;
+    final rtt = transfer?.rttMs;
+    final measured = transfer != null && transfer.path.isNotEmpty;
+    final hint = transfer?.bottleneckHint ?? '';
+    final tip = wifiTip(wifi, isDesktop: model.platform.isDesktop);
+    final loss = transfer?.lossPct;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (hint.isNotEmpty && !transfer!.isEnded)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              hint,
+              key: const Key('bottleneck'),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+        if (tip != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              tip,
+              key: const Key('wifi-tip'),
+              style: TextStyle(
+                color: Tones.of(context).warning,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        _Fact('Route', measured ? transfer.path : 'No connection yet'),
+        _Fact('Wi-Fi band and link speed', describeWifi(wifi)),
+        _Fact(
+          'Round trip',
+          rtt == null ? '–' : '${rtt.toStringAsFixed(rtt < 10 ? 2 : 0)} ms',
+        ),
+        _Fact(
+          'Packet loss and retries',
+          measured
+              ? [
+                  if (loss != null) '${loss.toStringAsFixed(2)}% lost',
+                  '${transfer.congestionEvents} slowdowns',
+                  '${transfer.retransmittedBlocks} blocks repeated',
+                ].join(', ')
+              : '–',
+        ),
+        _Fact(
+          'Network speed',
+          measured
+              ? '${formatBits(transfer.bytesPerSec)} '
+                    '(${formatRate(transfer.bytesPerSec)})'
+              : '–',
+        ),
+        _Fact('Average speed', switch (transfer) {
+          final it? when measured =>
+            '${formatBits(it.averageBytesPerSec)} '
+                '(${formatRate(it.averageBytesPerSec)})',
+          _ => '–',
+        }),
+        _Fact("Receiver's disk, writing", switch (transfer?.fsyncMs ?? 0) {
+          0 => _mbps(transfer?.diskWriteMbps),
+          final ms => '${_mbps(transfer?.diskWriteMbps)}, flushing $ms ms',
+        }),
+      ],
+    );
+  }
+}
+
+/// What only matters once the lines above do not explain the speed.
+class _Details extends StatelessWidget {
+  const _Details();
+
+  @override
+  Widget build(BuildContext context) => ExpansionTile(
+    title: Text('More details', style: Theme.of(context).textTheme.bodyMedium),
+    shape: const Border(),
+    dense: true,
+    tilePadding: EdgeInsets.zero,
+    expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+    children: const [_DetailFacts()],
+  );
+}
+
+class _DetailFacts extends StatelessWidget {
+  const _DetailFacts();
 
   @override
   Widget build(BuildContext context) {
@@ -41,56 +205,15 @@ class _Measurements extends StatelessWidget {
     final transfer = model.focused;
     final memory = model.engine.memory();
     String mib(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(0);
-    final rtt = transfer?.rttMs;
     final measured = transfer != null && transfer.path.isNotEmpty;
-    final hint = transfer?.bottleneckHint ?? '';
-    String mbps(double? value) => value == null || value <= 0
-        ? '–'
-        : formatBits((value * 1e6 / 8).round());
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (hint.isNotEmpty && !transfer!.isEnded)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text(
-              hint,
-              key: const Key('bottleneck'),
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-        _Fact('Route', measured ? transfer.path : 'No connection yet'),
-        _Fact(
-          'Speed',
-          measured
-              ? '${formatBits(transfer.bytesPerSec)} '
-                    '(${formatRate(transfer.bytesPerSec)})'
-              : '–',
-        ),
-        _Fact(
-          'Average speed',
-          measured ? formatBits(transfer.averageBytesPerSec) : '–',
-        ),
-        _Fact("Sender's disk, reading", mbps(transfer?.diskReadMbps)),
-        _Fact('Network', mbps(transfer?.wireMbps)),
-        _Fact("Receiver's disk, writing", switch (transfer?.fsyncMs ?? 0) {
-          0 => mbps(transfer?.diskWriteMbps),
-          final ms => '${mbps(transfer?.diskWriteMbps)}, flushing $ms ms',
-        }),
+        _Fact("Sender's disk, reading", _mbps(transfer?.diskReadMbps)),
+        _Fact('Data on the wire', _mbps(transfer?.wireMbps)),
         _Fact(
           'Waiting for buffers',
           measured ? '${transfer.poolWaitPct}%' : '–',
-        ),
-        _Fact(
-          'Losses',
-          measured
-              ? '${transfer.congestionEvents} slowdowns, '
-                    '${transfer.retransmittedBlocks} blocks repeated'
-              : '–',
-        ),
-        _Fact(
-          'Round trip',
-          rtt == null ? '–' : '${rtt.toStringAsFixed(rtt < 10 ? 2 : 0)} ms',
         ),
         _Fact(
           'Final check',
@@ -124,7 +247,7 @@ class _SpeedTest extends StatelessWidget {
       (transfer) => transfer.speedTest && !transfer.isEnded,
     );
     final ready = targets.isNotEmpty && !testing && !model.preparing;
-    Widget button(VoidCallback? onPressed) => OutlinedButton.icon(
+    Widget button(VoidCallback? onPressed) => FilledButton.tonalIcon(
       onPressed: onPressed,
       icon: const Icon(Icons.speed, size: 18),
       label: Text(testing ? 'Testing' : 'Link Speed Test (No Disk)'),
@@ -187,7 +310,9 @@ class _Doctor extends StatelessWidget {
         ),
         if (report != null) ...[
           const SizedBox(height: 12),
-          _DoctorResult(report: report),
+          WifiWatch(
+            builder: (_, wifi) => _DoctorResult(report: report, wifi: wifi),
+          ),
         ],
       ],
     );
@@ -195,23 +320,26 @@ class _Doctor extends StatelessWidget {
 }
 
 class _DoctorResult extends StatelessWidget {
-  const _DoctorResult({required this.report});
+  const _DoctorResult({required this.report, required this.wifi});
 
   final DoctorView report;
+  final WifiView? wifi;
 
   @override
   Widget build(BuildContext context) {
     final tones = Tones.of(context);
     final rtt = report.relayRttMs;
+    final isDesktop = AppScope.of(context).platform.isDesktop;
+    final problems = [?wifiTip(wifi, isDesktop: isDesktop), ...report.problems];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (report.problems.isEmpty)
+        if (problems.isEmpty)
           Text(
             'No problems found.',
             style: TextStyle(color: tones.success, fontWeight: FontWeight.w600),
           ),
-        for (final problem in report.problems)
+        for (final problem in problems)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
             child: Text(
@@ -223,6 +351,7 @@ class _DoctorResult extends StatelessWidget {
             ),
           ),
         const SizedBox(height: 8),
+        _Fact('Wi-Fi', describeWifi(wifi)),
         _Fact('Relay', switch (report) {
           DoctorView(relayConnected: true) =>
             '${report.relayRegion ?? 'Connected'}'

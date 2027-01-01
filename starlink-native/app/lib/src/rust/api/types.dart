@@ -8,7 +8,7 @@ import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `signed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum AdapterClass { physical, loopback, linkLocal, virtual, vpn, cellular }
 
@@ -424,6 +424,9 @@ class TransferView {
   /// Share of time that incoming data waited for a free buffer.
   final int poolWaitPct;
   final PlatformInt64 congestionEvents;
+
+  /// Share of the data that the network lost, where it is known.
+  final double? lossPct;
   final int retransmittedBlocks;
 
   /// Both devices share a network, but a firewall blocks the direct way.
@@ -464,6 +467,7 @@ class TransferView {
     required this.fsyncMs,
     required this.poolWaitPct,
     required this.congestionEvents,
+    this.lossPct,
     required this.retransmittedBlocks,
     required this.lanBlocked,
     required this.bottleneckHint,
@@ -502,6 +506,7 @@ class TransferView {
       fsyncMs.hashCode ^
       poolWaitPct.hashCode ^
       congestionEvents.hashCode ^
+      lossPct.hashCode ^
       retransmittedBlocks.hashCode ^
       lanBlocked.hashCode ^
       bottleneckHint.hashCode ^
@@ -542,10 +547,30 @@ class TransferView {
           fsyncMs == other.fsyncMs &&
           poolWaitPct == other.poolWaitPct &&
           congestionEvents == other.congestionEvents &&
+          lossPct == other.lossPct &&
           retransmittedBlocks == other.retransmittedBlocks &&
           lanBlocked == other.lanBlocked &&
           bottleneckHint == other.bottleneckHint &&
           sasCode == other.sasCode &&
           awaitingSas == other.awaitingSas &&
           awaitingAccept == other.awaitingAccept;
+}
+
+/// What a Wi-Fi radio agreed on with the router.
+class WifiView {
+  final int? frequencyMhz;
+  final int? megabits;
+
+  const WifiView({this.frequencyMhz, this.megabits});
+
+  @override
+  int get hashCode => frequencyMhz.hashCode ^ megabits.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WifiView &&
+          runtimeType == other.runtimeType &&
+          frequencyMhz == other.frequencyMhz &&
+          megabits == other.megabits;
 }

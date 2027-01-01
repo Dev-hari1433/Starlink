@@ -107,6 +107,13 @@ pub struct Device {
     pub name: String,
 }
 
+/// What a Wi-Fi radio agreed on with the router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WifiView {
+    pub frequency_mhz: Option<u32>,
+    pub megabits: Option<u32>,
+}
+
 /// One transfer with its latest measurements.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferView {
@@ -146,6 +153,8 @@ pub struct TransferView {
     /// Share of time that incoming data waited for a free buffer.
     pub pool_wait_pct: u32,
     pub congestion_events: i64,
+    /// Share of the data that the network lost, where it is known.
+    pub loss_pct: Option<f64>,
     pub retransmitted_blocks: u32,
     /// Both devices share a network, but a firewall blocks the direct way.
     pub lan_blocked: bool,
@@ -326,6 +335,7 @@ impl TransferView {
             fsync_ms: live.map_or(0, |live| live.fsync_ms),
             pool_wait_pct: live.map_or(0, |live| live.slab_pool_wait_pct.into()),
             congestion_events: live.map_or(0, |live| signed(live.congestion_events)),
+            loss_pct: current.and_then(|live| live.loss_pct),
             retransmitted_blocks: live.map_or(0, |live| live.retransmitted_blocks),
             lan_blocked: live.is_some_and(|live| live.lan_blocked),
             bottleneck_hint: live

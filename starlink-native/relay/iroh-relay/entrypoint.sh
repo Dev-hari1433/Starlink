@@ -10,15 +10,15 @@ if [ -e /proc/net/if_inet6 ]; then any="[::]"; else any="0.0.0.0"; fi
 
 cat > /tmp/relay.toml <<EOF
 enable_relay = true
-http_bind_addr = "127.0.0.1:3340"
+http_bind_addr = "127.0.0.1:${RELAY_HTTP_PORT:-3340}"
 enable_quic_addr_discovery = true
 enable_metrics = true
-metrics_bind_addr = "127.0.0.1:9090"
+metrics_bind_addr = "127.0.0.1:${METRICS_PORT:-9090}"
 relay_urls = ["https://$RELAY_DOMAIN/"]
 
 [tls]
-https_bind_addr = "$any:443"
-quic_bind_addr = "$any:7842"
+https_bind_addr = "$any:${RELAY_PORT:-443}"
+quic_bind_addr = "$any:${DISCOVERY_PORT:-7842}"
 cert_mode = "Reloading"
 manual_cert_path = "$certificates/$RELAY_DOMAIN.crt"
 manual_key_path = "$certificates/$RELAY_DOMAIN.key"

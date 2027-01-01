@@ -67,7 +67,14 @@ source file ─ read_exact_at ─▶ slab ─ BLAKE3 ─▶ ready queue ─▶ l
   connections and adds more only while the whole transfer becomes clearly faster.
 * **Lossy Wi-Fi**: the kernel's TCP takes every lost packet for a full queue and slows
   down. When the loss rate shows that, QUIC lanes to the same device join the TCP
-  lanes (`Assist`), and carry the transfer if they are at least twice as fast.
+  lanes (`Assist`), and carry the transfer if they are at least twice as fast. What
+  is lost in the first moment does not count: TCP finds the speed of a network by
+  overflowing its queues.
+* **Faster routes while a transfer runs**: the side that dialed keeps looking. From
+  QUIC, direct or relayed, the transfer moves to LAN TCP once that connects; from
+  Wi-Fi it moves to Ethernet or USB tethering once a cable is plugged in. Blocks that
+  arrived stay. Among several addresses a cable comes before Wi-Fi, and Wi-Fi before
+  Bluetooth (`nic::Medium`).
 * **QUIC** uses BBR with two corrections, explained in
   `starlink-transport/src/congestion.rs`, and CUBIC where the round trip shows a path
   inside one machine.
@@ -248,6 +255,8 @@ version with protocol 1.
 | Wi-Fi, same network | 500 Mbit/s, 10 ms, 0.3 % loss | 90 Mbit/s | 439 to 443 Mbit/s |
 | Wi-Fi, QUIC | the same | 20 Mbit/s | 452 to 454 Mbit/s |
 | 5G over the internet | 300 Mbit/s, 45 ms, 1 % loss | 3.3 Mbit/s | 254 to 258 Mbit/s |
+| Home Wi-Fi | 250 Mbit/s, 4 ms, small router queue | not measured | 230 to 237 Mbit/s |
+| The same, then a USB cable | 900 Mbit/s, 1 ms | stayed on Wi-Fi | up to the cable's limit from the start, moves within seconds |
 | Slow phone disk | 100 MB/s, flushes up to 80 ms | 59 MB/s | 94 MB/s |
 
 ### Top speed
@@ -287,13 +296,17 @@ no direct path. The bit-flip test uses the
 
 * `tests/real_network.rs` joins two processes through a simulated link and requires
   85 % of Wi-Fi (10 ms, 0.3 % loss, 500 Mbit/s) and 80 % of 5G (45 ms, 1 % loss,
-  300 Mbit/s). TCP runs with CUBIC there, as on most devices. It needs root.
+  300 Mbit/s). TCP runs with CUBIC there, as on most devices. It needs root. Further
+  cases: a Wi-Fi that is silent for 2 s and then loses 15 % for 2 s, which must neither
+  reconnect nor leave LAN TCP; a LAN that opens late; and a USB cable.
 * `tests/slow_storage.rs` slows the disk to 100 MB/s with 80 ms per sync, requires 90 %
   of that, and kills and resumes a receiver on it.
 * `relay/iroh-relay/test.sh` starts the whole server kit and checks every part.
 
 `.github/workflows/ci.yml` runs all of it on Linux and Windows, sends a file from a
 Windows machine to a Linux machine over the internet, and builds and tests the app
-on every platform. It also installs, updates and removes the Windows packages. Android runs in an emulator; iOS is only compiled.
+for Windows, Android and Linux. It also installs, updates and removes the Windows
+packages, and runs the Android app in an emulator. Started by hand, it builds for macOS
+and iOS as well.
 
 Not covered: phones and computers on real Wi-Fi, mobile networks, and a real iPhone.

@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1185404487;
+  int get rustContentHash => -994060469;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -192,6 +192,8 @@ abstract class RustLibApi extends BaseApi {
   String crateApiEngineCheckRelayUrl({required String text});
 
   String? crateApiEngineDefaultRelayUrl();
+
+  Future<WifiView?> crateApiEngineWifiLink();
 
   RustArcIncrementStrongCountFnType get rust_arc_increment_strong_count_Engine;
 
@@ -1170,6 +1172,33 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiEngineDefaultRelayUrlConstMeta =>
       const TaskConstMeta(debugName: "default_relay_url", argNames: []);
 
+  @override
+  Future<WifiView?> crateApiEngineWifiLink() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 30,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_box_autoadd_wifi_view,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiEngineWifiLinkConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiEngineWifiLinkConstMeta =>
+      const TaskConstMeta(debugName: "wifi_link", argNames: []);
+
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_Engine => wire
       .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerEngine;
@@ -1306,6 +1335,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   int dco_decode_box_autoadd_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
+  }
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
+  WifiView dco_decode_box_autoadd_wifi_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_wifi_view(raw);
   }
 
   @protected
@@ -1499,6 +1540,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
+  }
+
+  @protected
+  WifiView? dco_decode_opt_box_autoadd_wifi_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_wifi_view(raw);
+  }
+
+  @protected
   Payload dco_decode_payload(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1572,8 +1625,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TransferView dco_decode_transfer_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 34)
-      throw Exception('unexpected arr length: expect 34 but see ${arr.length}');
+    if (arr.length != 35)
+      throw Exception('unexpected arr length: expect 35 but see ${arr.length}');
     return TransferView(
       id: dco_decode_String(arr[0]),
       sending: dco_decode_bool(arr[1]),
@@ -1603,12 +1656,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       fsyncMs: dco_decode_u_32(arr[25]),
       poolWaitPct: dco_decode_u_32(arr[26]),
       congestionEvents: dco_decode_i_64(arr[27]),
-      retransmittedBlocks: dco_decode_u_32(arr[28]),
-      lanBlocked: dco_decode_bool(arr[29]),
-      bottleneckHint: dco_decode_String(arr[30]),
-      sasCode: dco_decode_opt_String(arr[31]),
-      awaitingSas: dco_decode_bool(arr[32]),
-      awaitingAccept: dco_decode_bool(arr[33]),
+      lossPct: dco_decode_opt_box_autoadd_f_64(arr[28]),
+      retransmittedBlocks: dco_decode_u_32(arr[29]),
+      lanBlocked: dco_decode_bool(arr[30]),
+      bottleneckHint: dco_decode_String(arr[31]),
+      sasCode: dco_decode_opt_String(arr[32]),
+      awaitingSas: dco_decode_bool(arr[33]),
+      awaitingAccept: dco_decode_bool(arr[34]),
     );
   }
 
@@ -1640,6 +1694,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BigInt dco_decode_usize(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dcoDecodeU64(raw);
+  }
+
+  @protected
+  WifiView dco_decode_wifi_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return WifiView(
+      frequencyMhz: dco_decode_opt_box_autoadd_u_32(arr[0]),
+      megabits: dco_decode_opt_box_autoadd_u_32(arr[1]),
+    );
   }
 
   @protected
@@ -1785,6 +1851,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_16(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_32(deserializer));
+  }
+
+  @protected
+  WifiView sse_decode_box_autoadd_wifi_view(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_wifi_view(deserializer));
   }
 
   @protected
@@ -2062,6 +2140,28 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_32(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  WifiView? sse_decode_opt_box_autoadd_wifi_view(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_wifi_view(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   Payload sse_decode_payload(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_path = sse_decode_opt_String(deserializer);
@@ -2158,6 +2258,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_fsyncMs = sse_decode_u_32(deserializer);
     var var_poolWaitPct = sse_decode_u_32(deserializer);
     var var_congestionEvents = sse_decode_i_64(deserializer);
+    var var_lossPct = sse_decode_opt_box_autoadd_f_64(deserializer);
     var var_retransmittedBlocks = sse_decode_u_32(deserializer);
     var var_lanBlocked = sse_decode_bool(deserializer);
     var var_bottleneckHint = sse_decode_String(deserializer);
@@ -2193,6 +2294,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       fsyncMs: var_fsyncMs,
       poolWaitPct: var_poolWaitPct,
       congestionEvents: var_congestionEvents,
+      lossPct: var_lossPct,
       retransmittedBlocks: var_retransmittedBlocks,
       lanBlocked: var_lanBlocked,
       bottleneckHint: var_bottleneckHint,
@@ -2229,6 +2331,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BigInt sse_decode_usize(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getBigUint64();
+  }
+
+  @protected
+  WifiView sse_decode_wifi_view(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_frequencyMhz = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_megabits = sse_decode_opt_box_autoadd_u_32(deserializer);
+    return WifiView(frequencyMhz: var_frequencyMhz, megabits: var_megabits);
   }
 
   @protected
@@ -2406,6 +2516,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_16(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_wifi_view(
+    WifiView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_wifi_view(self, serializer);
   }
 
   @protected
@@ -2635,6 +2760,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_32(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_wifi_view(
+    WifiView? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_wifi_view(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_payload(Payload self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_opt_String(self.path, serializer);
@@ -2715,6 +2863,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.fsyncMs, serializer);
     sse_encode_u_32(self.poolWaitPct, serializer);
     sse_encode_i_64(self.congestionEvents, serializer);
+    sse_encode_opt_box_autoadd_f_64(self.lossPct, serializer);
     sse_encode_u_32(self.retransmittedBlocks, serializer);
     sse_encode_bool(self.lanBlocked, serializer);
     sse_encode_String(self.bottleneckHint, serializer);
@@ -2750,6 +2899,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_usize(BigInt self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putBigUint64(self);
+  }
+
+  @protected
+  void sse_encode_wifi_view(WifiView self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_box_autoadd_u_32(self.frequencyMhz, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.megabits, serializer);
   }
 }
 

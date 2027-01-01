@@ -67,9 +67,12 @@ struct Trouble {
     cable_after: Option<Duration>,
 }
 
+/// One link per direction of every network.
+type Cables = Vec<Arc<Link<Vec<u8>>>>;
+
 struct Network {
     tag: u32,
-    links: Arc<Mutex<Vec<Arc<Link<Vec<u8>>>>>>,
+    links: Arc<Mutex<Cables>>,
 }
 
 impl Network {
@@ -145,7 +148,7 @@ fn join(
     subnet: u8,
     profile: LinkProfile,
     trouble: Trouble,
-    links: &Mutex<Vec<Arc<Link<Vec<u8>>>>>,
+    links: &Mutex<Cables>,
 ) {
     let opening = Instant::now() + trouble.tcp_blocked;
     let hiccup = trouble
