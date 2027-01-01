@@ -1,0 +1,46 @@
+# Everything a regional Starlink server needs: see README.md.
+#
+# All services use the host's network. Docker's own port forwarding would cost
+# relay speed, and it would hide the address that a device asks the relay for.
+name: starlink-relay
+
+services:
+  certificates:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+  relay:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [certificates]
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+      RELAY_CLIENT_MBPS: ${RELAY_CLIENT_MBPS:-0}
+      CERTIFICATE_DIR: /caddy/caddy/certificates/${CERTIFICATE_ISSUER:-acme-v02.api.letsencrypt.org-directory}
+    volumes:
+      - caddy:/caddy:ro
+    ulimits:
+      nofile: 1048576
+
+  rendezvous:
+    build:
+      context: ../..
+      dockerfile: relay/rendezvous/Dockerfile
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      RENDEZVOUS_LISTEN: 127.0.0.1:8081
+      RENDEZVOUS_BEHIND_PROXY: "true"
+
+volumes:
+  caddy:

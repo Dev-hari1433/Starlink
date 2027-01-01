@@ -1,6 +1,9 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicI32, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,14 +21,20 @@ use starlink_protocol::{ALPN, DeviceIdentity, Digest, HandshakeRole, ProtocolErr
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    AuthenticatedSession, ControlRx, ControlTx, LaneRx, LaneTx, MAX_LANES, PathInfo, PeerAddr,
-    RelayPolicy, TransportError, TransportKind, TransportSession,
+    AuthenticatedSession, ControlRx, ControlTx, LaneRx, LaneTx, Losses, MAX_LANES, MAX_QUIC_LANES,
+    PathInfo, PeerAddr, RelayPolicy, TransportError, TransportKind, TransportSession,
+    congestion::AdaptiveConfig,
     session::{EXPORTER_LABEL, HANDSHAKE_TIMEOUT, authenticate},
 };
 
 const IDLE_TIMEOUT_MS: u32 = 15_000;
-/// Finds jumbo frames where the path supports them; discovery falls back by itself.
-const MAX_MTU: u16 = 8_952;
+/// The largest UDP payload of an ordinary Ethernet or Wi-Fi network over IPv4.
+/// Path discovery starts low and only goes as far as packets really arrive.
+const ETHERNET_MTU: u16 = 1_472;
+/// The same where an adapter is set up for jumbo frames.
+const JUMBO_MTU: u16 = 8_952;
+/// IPv4 and UDP headers, which an adapter's MTU includes.
+const IP_UDP_HEADERS: u32 = 28;
 const MAX_PENDING: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a new ticket waits for a relay assignment.
@@ -50,10 +59,10 @@ impl QuicWindows {
         stream: 32 * 1024 * 1024,
         connection: 64 * 1024 * 1024,
     };
-    /// For phones, where memory is the tighter limit.
+    /// For phones: no more than their slabs can take in.
     pub const SMALL: Self = Self {
-        stream: 6 * 1024 * 1024,
-        connection: 12 * 1024 * 1024,
+        stream: 16 * 1024 * 1024,
+        connection: 32 * 1024 * 1024,
     };
 }
 
@@ -94,6 +103,8 @@ pub struct QuicDiagnosis {
 #[derive(Debug)]
 pub struct QuicSession {
     connection: Connection,
+    /// Lanes opened for sending.
+    opened: AtomicI32,
     /// Reported while the connection moves between two paths.
     last_path: Mutex<PathInfo>,
 }
@@ -137,20 +148,30 @@ impl TransportSession for QuicSession {
         }
     }
 
-    async fn open_send_lanes(&self, lanes: usize) -> Result<Vec<LaneTx>, TransportError> {
-        let mut opened = Vec::with_capacity(lanes);
-        for lane in 0..lanes.clamp(1, MAX_LANES) as i32 {
-            let stream = self
-                .connection
-                .open_uni()
-                .await
-                .map_err(TransportError::quic)?;
-            // On a slow connection, one block after the other gets through
-            // instead of all of them at the same time.
-            stream.set_priority(-lane).map_err(TransportError::quic)?;
-            opened.push(LaneTx::Quic(stream));
+    async fn next_send_lane(&self) -> Result<Option<LaneTx>, TransportError> {
+        let lane = self.opened.fetch_add(1, Ordering::Relaxed);
+        if lane >= MAX_QUIC_LANES as i32 {
+            return Ok(None);
         }
-        Ok(opened)
+        let stream = self
+            .connection
+            .open_uni()
+            .await
+            .map_err(TransportError::quic)?;
+        // On a slow connection, one block after the other gets through
+        // instead of all of them at the same time.
+        stream.set_priority(-lane).map_err(TransportError::quic)?;
+        Ok(Some(LaneTx::Quic(stream)))
+    }
+
+    fn losses(&self) -> Option<Losses> {
+        let mut total = Losses::default();
+        for path in self.connection.paths().iter() {
+            let stats = path.stats();
+            total.congestion_events += stats.congestion_events;
+            total.lost_packets += stats.lost_packets;
+        }
+        Some(total)
     }
 
     async fn next_recv_lane(&self) -> Result<Option<LaneRx>, TransportError> {
@@ -175,10 +196,23 @@ pub struct IrohQuicTransport {
     relays_enabled: bool,
 }
 
-fn transport_config(windows: QuicWindows) -> Result<QuicTransportConfig, TransportError> {
+/// Largest payload worth probing for. Looking for jumbo frames that no adapter
+/// can send would only delay finding the real limit.
+fn mtu_limit(adapter_mtu: Option<u32>) -> u16 {
+    let payload = adapter_mtu
+        .unwrap_or_default()
+        .saturating_sub(IP_UDP_HEADERS);
+    payload.clamp(ETHERNET_MTU.into(), JUMBO_MTU.into()) as u16
+}
+
+fn transport_config(
+    windows: QuicWindows,
+    loopback: bool,
+) -> Result<QuicTransportConfig, TransportError> {
     let mut mtu = MtuDiscoveryConfig::default();
-    mtu.upper_bound(MAX_MTU);
+    mtu.upper_bound(mtu_limit(nic::largest_mtu(loopback)));
     Ok(QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(AdaptiveConfig::default()))
         .stream_receive_window(VarInt::from_u32(windows.stream))
         .receive_window(VarInt::from_u32(windows.connection))
         .send_window(u64::from(windows.connection))
@@ -196,6 +230,7 @@ impl IrohQuicTransport {
         device_name: String,
         relays: &RelayPolicy,
         windows: QuicWindows,
+        loopback: bool,
         ready: mpsc::Sender<AuthenticatedSession>,
     ) -> Result<Self, TransportError> {
         let builder = match relays {
@@ -220,7 +255,7 @@ impl IrohQuicTransport {
         let endpoint = builder
             .secret_key(SecretKey::from_bytes(identity.seed()))
             .alpns(vec![ALPN.to_vec()])
-            .transport_config(transport_config(windows)?)
+            .transport_config(transport_config(windows, loopback)?)
             .bind()
             .await
             .map_err(TransportError::quic)?;
@@ -390,6 +425,7 @@ async fn establish(
     Ok(AuthenticatedSession {
         session: Arc::new(QuicSession {
             connection,
+            opened: AtomicI32::new(0),
             last_path: Mutex::new(PathInfo {
                 kind: TransportKind::QuicRelay,
                 remote: "connecting".to_owned(),
@@ -446,5 +482,19 @@ async fn accept_loop(
                 Err(_) => tracing::debug!("QUIC handshake timed out"),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jumbo_packets_are_probed_only_where_an_adapter_can_send_them() {
+        assert_eq!(mtu_limit(None), 1_472);
+        assert_eq!(mtu_limit(Some(1_500)), 1_472);
+        assert_eq!(mtu_limit(Some(1_280)), 1_472);
+        assert_eq!(mtu_limit(Some(9_000)), 8_952);
+        assert_eq!(mtu_limit(Some(65_536)), 8_952);
     }
 }

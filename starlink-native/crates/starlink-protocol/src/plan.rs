@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use crate::{
-    BLOCK_SIZE, BUNDLE_THRESHOLD, DIGEST_LEN, Digest, Manifest, ProtocolError, hash_block,
-};
+use crate::{DIGEST_LEN, Digest, Manifest, ProtocolError, hash_block, is_block_size};
 
 /// Bytes of the entry-count prefix in a bundle slab.
 const BUNDLE_PREFIX: usize = 4;
@@ -24,7 +22,7 @@ pub enum BlockLayout {
     },
 }
 
-/// One schedulable unit: at most 4 MiB on the wire.
+/// One schedulable unit: at most one block size on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockDesc {
     pub index: u32,
@@ -38,27 +36,34 @@ enum Region {
     Bundle { file_ids: Arc<[u32]>, payload: u32 },
 }
 
-/// Deterministic block layout that both peers derive from the same manifest.
+/// Deterministic block layout that both peers derive from the same manifest and
+/// the block size they agreed on. Files smaller than half a block are packed
+/// together into bundles.
 ///
 /// Memory use is proportional to the number of files, not the number of blocks,
 /// so a multi-terabyte file costs the same as a small one.
 #[derive(Debug, Clone)]
 pub struct TransferPlan {
     regions: Vec<(u32, Region)>,
+    block_size: u32,
     total_blocks: u32,
     total_bytes: u64,
 }
 
 impl TransferPlan {
-    pub fn new(manifest: &Manifest) -> Result<Self, ProtocolError> {
+    pub fn new(manifest: &Manifest, block_size: u32) -> Result<Self, ProtocolError> {
+        if !is_block_size(block_size) {
+            return Err(ProtocolError::BadBlockSize(block_size));
+        }
         manifest.validate()?;
+        let (block, threshold) = (u64::from(block_size), u64::from(block_size / 2));
         let mut builder = PlanBuilder::default();
         let mut pending: Vec<u32> = Vec::new();
         let mut pending_len = BUNDLE_PREFIX;
         for (position, file) in manifest.files.iter().enumerate() {
             let file_id = u32::try_from(position).map_err(|_| ProtocolError::TransferTooLarge)?;
-            if file.size >= BUNDLE_THRESHOLD {
-                let blocks = u32::try_from(file.size.div_ceil(BLOCK_SIZE as u64))
+            if file.size >= threshold {
+                let blocks = u32::try_from(file.size.div_ceil(block))
                     .map_err(|_| ProtocolError::TransferTooLarge)?;
                 builder.push(
                     Region::File {
@@ -70,7 +75,7 @@ impl TransferPlan {
                 continue;
             }
             let needed = BUNDLE_ENTRY + file.size as usize;
-            if pending_len + needed > BLOCK_SIZE || pending.len() == MAX_BUNDLE_FILES {
+            if pending_len + needed > block_size as usize || pending.len() == MAX_BUNDLE_FILES {
                 builder.push_bundle(&mut pending, &mut pending_len)?;
             }
             pending.push(file_id);
@@ -81,9 +86,14 @@ impl TransferPlan {
         }
         Ok(Self {
             regions: builder.regions,
+            block_size,
             total_blocks: builder.next_block,
             total_bytes: manifest.total_bytes(),
         })
+    }
+
+    pub fn block_size(&self) -> u32 {
+        self.block_size
     }
 
     pub fn total_blocks(&self) -> u32 {
@@ -110,8 +120,8 @@ impl TransferPlan {
         };
         Ok(match region {
             Region::File { file_id, size } => {
-                let offset = u64::from(index - first) * BLOCK_SIZE as u64;
-                let payload_len = (size - offset).min(BLOCK_SIZE as u64) as u32;
+                let offset = u64::from(index - first) * u64::from(self.block_size);
+                let payload_len = (size - offset).min(u64::from(self.block_size)) as u32;
                 BlockDesc {
                     index,
                     payload_len,
@@ -279,7 +289,10 @@ pub fn decode_bundle<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FileEntry;
+    use crate::{BLOCK_SIZE, FileEntry, MIN_BLOCK_SIZE};
+
+    const LARGE: u32 = BLOCK_SIZE as u32;
+    const SMALL: u32 = MIN_BLOCK_SIZE as u32;
 
     fn manifest(sizes: &[u64]) -> Manifest {
         Manifest {
@@ -299,21 +312,31 @@ mod tests {
 
     #[test]
     fn plan_covers_every_byte_once() -> Result<(), ProtocolError> {
-        let block = BLOCK_SIZE as u64;
+        for size in [SMALL, 2 * SMALL, LARGE] {
+            covers_every_byte_once(size)?;
+        }
+        for size in [0, SMALL / 2, SMALL + 1, 2 * LARGE] {
+            assert!(TransferPlan::new(&manifest(&[1]), size).is_err());
+        }
+        Ok(())
+    }
+
+    fn covers_every_byte_once(block_size: u32) -> Result<(), ProtocolError> {
+        let block = u64::from(block_size);
         let manifest = manifest(&[
             0,
             10,
-            BUNDLE_THRESHOLD,
+            block / 2,
             3 * block + 1,
-            BUNDLE_THRESHOLD - 1,
-            BUNDLE_THRESHOLD - 1,
+            block / 2 - 1,
+            block / 2 - 1,
             block,
         ]);
-        let plan = TransferPlan::new(&manifest)?;
+        let plan = TransferPlan::new(&manifest, block_size)?;
         let mut seen = vec![0u64; manifest.files.len()];
         for index in 0..plan.total_blocks() {
             let desc = plan.block(index)?;
-            assert!(desc.payload_len as usize <= BLOCK_SIZE);
+            assert!(desc.payload_len <= block_size);
             match desc.layout {
                 BlockLayout::File { file_id, offset } => {
                     assert_eq!(offset, seen[file_id as usize]);
@@ -338,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_thousand_small_files_fit_in_a_few_slabs() -> Result<(), ProtocolError> {
-        let plan = TransferPlan::new(&manifest(&vec![256 * 1024; 1000]))?;
+        let plan = TransferPlan::new(&manifest(&vec![256 * 1024; 1000]), LARGE)?;
         assert_eq!(plan.total_blocks(), 1000u32.div_ceil(15));
         Ok(())
     }
@@ -346,7 +369,7 @@ mod tests {
     #[test]
     fn terabyte_offsets_do_not_overflow() -> Result<(), ProtocolError> {
         let size = 8 * 1024u64.pow(4) + 5;
-        let plan = TransferPlan::new(&manifest(&[size]))?;
+        let plan = TransferPlan::new(&manifest(&[size]), LARGE)?;
         let last = plan.block(plan.total_blocks() - 1)?;
         assert_eq!(last.payload_len, 5);
         assert_eq!(
@@ -362,7 +385,7 @@ mod tests {
     #[test]
     fn bundle_round_trip_and_tamper() -> Result<(), ProtocolError> {
         let manifest = manifest(&[3, 0, 5]);
-        let plan = TransferPlan::new(&manifest)?;
+        let plan = TransferPlan::new(&manifest, SMALL)?;
         let block = plan.block(0)?;
         let mut slab = vec![0u8; block.payload_len as usize];
         encode_bundle::<()>(&manifest, &[0, 1, 2], &mut slab, |id, out| {

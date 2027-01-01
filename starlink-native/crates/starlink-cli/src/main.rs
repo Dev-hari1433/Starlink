@@ -37,6 +37,7 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Discover => commands::discover(&cli.device).await,
         Command::Doctor => commands::doctor(&cli.device).await,
         Command::Bench(args) => bench::run(&args).await,
+        Command::BenchLive(args) => commands::bench_live(&cli.device, args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -78,6 +78,8 @@ pub enum CoreError {
     NotApplicable(&'static str),
     #[error("no nearby device matches {0}")]
     PeerNotFound(String),
+    #[error("not the address of a relay: {0}")]
+    InvalidRelay(String),
     #[error("nearby discovery is turned off")]
     DiscoveryDisabled,
     #[error(transparent)]

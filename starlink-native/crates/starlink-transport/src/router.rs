@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use starlink_discovery::nic;
-use starlink_protocol::DeviceIdentity;
+use starlink_protocol::{DeviceId, DeviceIdentity};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -10,8 +10,11 @@ use crate::{
     tcp::LanTcpTransport,
 };
 
-/// If QUIC wins the race, LAN TCP still gets this long to take over.
-const LAN_GRACE: Duration = Duration::from_millis(750);
+/// If QUIC wins the race, LAN TCP still gets this long to take over when both
+/// devices are on the same network.
+const LAN_PRIORITY: Duration = Duration::from_millis(1500);
+/// The same when only a routed local network could connect them.
+const LAN_GRACE: Duration = Duration::from_millis(500);
 /// Sessions authenticated but not yet picked up by the application.
 const READY_BACKLOG: usize = 16;
 
@@ -27,6 +30,14 @@ pub struct RouterConfig {
     pub quic_windows: QuicWindows,
     /// Also advertise loopback addresses, for peers on the same machine.
     pub advertise_loopback: bool,
+}
+
+/// Result of dialing a peer.
+#[derive(Debug)]
+pub struct Dialed {
+    pub session: AuthenticatedSession,
+    /// The peer is on this same network, but its LAN port did not answer.
+    pub lan_blocked: bool,
 }
 
 /// Owns both engines and chooses one per connection.
@@ -65,6 +76,7 @@ impl TransportRouter {
                 config.device_name.clone(),
                 &config.relays,
                 config.quic_windows,
+                config.advertise_loopback,
                 ready_tx,
             );
             Some(transport.await?)
@@ -129,10 +141,14 @@ impl TransportRouter {
         peer: &PeerAddr,
         mode: TransportMode,
         lanes: usize,
-    ) -> Result<AuthenticatedSession, TransportError> {
+    ) -> Result<Dialed, TransportError> {
+        let unblocked = |session| Dialed {
+            session,
+            lan_blocked: false,
+        };
         match mode {
-            TransportMode::LanTcpOnly => self.connect_lan(peer, lanes).await,
-            TransportMode::QuicOnly => self.connect_quic(peer).await,
+            TransportMode::LanTcpOnly => self.connect_lan(peer, lanes).await.map(unblocked),
+            TransportMode::QuicOnly => self.connect_quic(peer).await.map(unblocked),
             TransportMode::Auto => self.race(peer, lanes).await,
         }
     }
@@ -142,10 +158,20 @@ impl TransportRouter {
         peer: &PeerAddr,
         lanes: usize,
     ) -> Result<AuthenticatedSession, TransportError> {
-        match &self.tcp {
-            Some(tcp) => tcp.connect(&peer.lan_addrs, peer.device_id, lanes).await,
-            None => Err(TransportError::Disabled("LAN TCP")),
-        }
+        let Some(tcp) = &self.tcp else {
+            return Err(TransportError::Disabled("LAN TCP"));
+        };
+        let adapters = nic::adapters();
+        // A public IPv6 address counts only if it is on this very network.
+        let addrs: Vec<SocketAddr> = peer
+            .lan_addrs
+            .iter()
+            .filter(|addr| {
+                nic::is_private_address(&addr.ip()) || nic::is_neighbor(&adapters, addr.ip())
+            })
+            .copied()
+            .collect();
+        tcp.connect(&addrs, peer.device_id, lanes).await
     }
 
     async fn connect_quic(&self, peer: &PeerAddr) -> Result<AuthenticatedSession, TransportError> {
@@ -155,38 +181,90 @@ impl TransportRouter {
         }
     }
 
-    /// Runs both engines at once. LAN TCP wins whenever it connects within the
-    /// grace period; otherwise the first engine to succeed is used.
-    async fn race(
+    /// Dials a peer that could not reach us, at the addresses it sent. Only
+    /// devices on this same network are tried.
+    pub async fn connect_back(
         &self,
-        peer: &PeerAddr,
+        device_id: DeviceId,
+        addrs: &[SocketAddr],
         lanes: usize,
     ) -> Result<AuthenticatedSession, TransportError> {
+        let Some(tcp) = &self.tcp else {
+            return Err(TransportError::Disabled("LAN TCP"));
+        };
+        let addrs = self.neighbors(addrs);
+        let connecting = tcp.connect(&addrs, Some(device_id), lanes);
+        tokio::time::timeout(LAN_PRIORITY, connecting)
+            .await
+            .map_err(|_| TransportError::Timeout("connecting back over the LAN"))?
+    }
+
+    /// A QUIC connection that stays on the local network, next to TCP.
+    pub async fn connect_nearby_quic(
+        &self,
+        peer: &PeerAddr,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        let nearby = PeerAddr {
+            quic_addrs: self.neighbors(&peer.quic_addrs),
+            relay_url: None,
+            ..peer.clone()
+        };
+        if nearby.quic_addrs.is_empty() {
+            return Err(TransportError::Unreachable("no nearby address".into()));
+        }
+        self.connect_quic(&nearby).await
+    }
+
+    /// The addresses that are on a network of this device.
+    fn neighbors(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let adapters = nic::adapters();
+        addrs
+            .iter()
+            .filter(|addr| {
+                nic::is_neighbor(&adapters, addr.ip())
+                    || (self.config.advertise_loopback && addr.ip().is_loopback())
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Runs both engines at once. LAN TCP wins whenever it connects within its
+    /// priority window; otherwise the first engine to succeed is used.
+    async fn race(&self, peer: &PeerAddr, lanes: usize) -> Result<Dialed, TransportError> {
+        let same_network = !self.neighbors(&peer.lan_addrs).is_empty();
         let lan = self.connect_lan(peer, lanes);
         let quic = self.connect_quic(peer);
         tokio::pin!(lan, quic);
-        tokio::select! {
+        let (session, lan_blocked) = tokio::select! {
             biased;
             result = &mut lan => match result {
-                Ok(session) => Ok(session),
+                Ok(session) => (session, false),
                 Err(lan_error) => {
                     tracing::debug!(%lan_error, "LAN TCP unavailable, falling back to QUIC");
-                    quic.await.map_err(|quic_error| {
+                    let session = quic.await.map_err(|quic_error| {
                         TransportError::Unreachable(format!("LAN: {lan_error}; QUIC: {quic_error}"))
-                    })
+                    })?;
+                    (session, same_network)
                 }
             },
             result = &mut quic => match result {
-                Err(_) => lan.await,
-                Ok(quic_session) => match tokio::time::timeout(LAN_GRACE, lan).await {
-                    Ok(Ok(lan_session)) => {
-                        quic_session.session.close();
-                        Ok(lan_session)
+                Err(_) => (lan.await?, false),
+                Ok(quic_session) => {
+                    let window = if same_network { LAN_PRIORITY } else { LAN_GRACE };
+                    match tokio::time::timeout(window, lan).await {
+                        Ok(Ok(lan_session)) => {
+                            quic_session.session.close();
+                            (lan_session, false)
+                        }
+                        _ => (quic_session, same_network),
                     }
-                    _ => Ok(quic_session),
-                },
+                }
             },
-        }
+        };
+        Ok(Dialed {
+            session,
+            lan_blocked,
+        })
     }
 
     pub async fn shutdown(&self) {
@@ -204,7 +282,7 @@ mod tests {
     use super::*;
     use crate::TransportKind;
     use bytes::Bytes;
-    use starlink_protocol::{BlockDesc, BlockLayout, DataHeader, DeviceId, hash_block};
+    use starlink_protocol::{BlockDesc, BlockLayout, DataHeader, hash_block};
 
     async fn node(
         mode: TransportMode,
@@ -248,7 +326,7 @@ mod tests {
         let (client, _keep, client_id) = node(TransportMode::Auto).await?;
         let mut peer = addr_of(&server, id).await;
         mangle(&mut peer);
-        let dialed = client.connect(&peer, mode, 2).await?;
+        let dialed = client.connect(&peer, mode, 2).await?.session;
         let kind = dialed.session.path().kind;
         let accepted = loop {
             let session = ready.recv().await.ok_or(TransportError::Closed)?;
@@ -275,7 +353,12 @@ mod tests {
             },
             false,
         );
-        let mut lanes = accepted.session.open_send_lanes(2).await?;
+        let mut lanes = Vec::new();
+        while lanes.len() < 2
+            && let Some(lane) = accepted.session.next_send_lane().await?
+        {
+            lanes.push(lane);
+        }
         assert_eq!(lanes.len(), 2);
         lanes[0]
             .send_block(&header, payload.clone(), &hash_block(&payload))

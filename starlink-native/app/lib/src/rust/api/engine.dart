@@ -11,6 +11,15 @@ import 'types.dart';
 
 // These functions are ignored because they are not marked as `pub`: `on_runtime`, `runtime`, `with`
 
+/// The relay that this build uses unless told otherwise. `None` stands for the
+/// public relays.
+String? defaultRelayUrl() =>
+    RustLib.instance.api.crateApiEngineDefaultRelayUrl();
+
+/// Completes and checks the address of a relay as typed by a person.
+String checkRelayUrl({required String text}) =>
+    RustLib.instance.api.crateApiEngineCheckRelayUrl(text: text);
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Engine>>
 abstract class Engine implements RustOpaqueInterface {
   void accept({required String transferId});
@@ -60,6 +69,10 @@ abstract class Engine implements RustOpaqueInterface {
   /// Saves checkpoints and closes all connections.
   Future<void> shutdown();
 
+  /// Sends 256 MiB from memory to memory, to measure the connection without
+  /// either disk. Returns the id of the new transfer.
+  Future<String> speedTest({required Target target});
+
   static Future<Engine> start({required EngineConfig config}) =>
       RustLib.instance.api.crateApiEngineEngineStart(config: config);
 
@@ -81,7 +94,7 @@ abstract class Engine implements RustOpaqueInterface {
   /// Tells the moment a connection moves, for example from a relay to direct.
   Stream<RouteChange> watchRoutes();
 
-  /// Sends all transfers whenever one changes state, and every 200 ms while
+  /// Sends all transfers whenever one changes state, and every 250 ms while
   /// data moves. Never once per packet.
   Stream<List<TransferView>> watchTransfers();
 }

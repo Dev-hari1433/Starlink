@@ -17,9 +17,11 @@ pub enum ProtocolError {
     MalformedBundle(&'static str),
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
+    #[error("unsupported block size {0}")]
+    BadBlockSize(u32),
     #[error("transfer is too large to be addressed")]
     TransferTooLarge,
-    #[error("unsupported protocol version {0}")]
+    #[error("the other device runs a different version of Starlink (protocol {0}); update both")]
     UnsupportedVersion(u16),
     #[error("peer authentication failed: {0}")]
     AuthFailed(&'static str),

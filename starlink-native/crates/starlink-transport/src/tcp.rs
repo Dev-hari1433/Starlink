@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -13,24 +13,31 @@ use starlink_protocol::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
     task::JoinSet,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AuthenticatedSession, ControlRx, ControlTx, LaneRx, LaneTx, MAX_LANES, PathInfo,
+    AuthenticatedSession, ControlRx, ControlTx, LaneRx, LaneTx, Losses, MAX_LANES, PathInfo,
     TransportError, TransportKind, TransportSession,
     session::{EXPORTER_LABEL, HANDSHAKE_TIMEOUT, authenticate},
     tls,
 };
 
-/// Requested kernel buffer size per socket.
+/// Requested kernel buffer size per socket, except on Windows.
 const SOCKET_BUFFER: usize = 8 * 1024 * 1024;
 /// Below this kernel limit, Linux auto-tuning beats a fixed (clamped) buffer.
 const MIN_USEFUL_CAP: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Notices a vanished peer, and keeps idle lanes open in routers and firewalls.
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
+/// Plaintext that rustls takes in one go: many full 16 KiB records.
+const TLS_BUFFER: usize = 256 * 1024;
+/// How long a running session waits for lanes that were announced.
+const LANES_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections allowed to be mid-handshake at once.
 const MAX_PENDING: usize = 64;
 
@@ -39,6 +46,10 @@ const PREFACE_LEN: usize = 22;
 
 type Lane = TlsStream<TcpStream>;
 type SessionId = [u8; 16];
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// First bytes on every connection: which session, and which lane of it.
 /// Lane 0 is the control stream.
@@ -81,6 +92,17 @@ impl Preface {
 fn tune(socket: &socket2::SockRef<'_>) {
     if let Err(error) = socket.set_tcp_nodelay(true) {
         tracing::debug!(%error, "TCP_NODELAY unavailable");
+    }
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_AFTER)
+        .with_interval(KEEPALIVE_EVERY);
+    if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
+        tracing::debug!(%error, "TCP keep-alive unavailable");
+    }
+    // Windows sizes its windows by itself, up to what the link can carry. Any
+    // explicit size, however large, turns that off.
+    if cfg!(windows) {
+        return;
     }
     if kernel_cap("/proc/sys/net/core/wmem_max") {
         let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
@@ -136,16 +158,29 @@ fn peer_certificate(stream: &Lane) -> Option<CertificateDer<'static>> {
         .map(|cert| cert.clone().into_owned())
 }
 
-/// Session over `1 + N` TLS connections.
+/// Session over `1 + N` TLS connections. It starts with the control stream;
+/// lanes join while it runs.
 #[derive(Debug)]
 pub struct TcpSession {
     remote: SocketAddr,
-    lanes: Mutex<Vec<Lane>>,
+    lanes: AsyncMutex<mpsc::Receiver<Lane>>,
+    /// Ends the tasks that still open or accept lanes.
+    closed: CancellationToken,
 }
 
 impl TcpSession {
-    fn take_lanes(&self) -> Vec<Lane> {
-        std::mem::take(&mut *self.lanes.lock().unwrap_or_else(PoisonError::into_inner))
+    async fn next_lane(&self) -> Option<Box<Lane>> {
+        let next = async { self.lanes.lock().await.recv().await };
+        let mut lane = tokio::select! {
+            biased;
+            () = self.closed.cancelled() => None,
+            lane = next => lane,
+        }?;
+        match &mut lane {
+            TlsStream::Client(tls) => tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER)),
+            TlsStream::Server(tls) => tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER)),
+        }
+        Some(Box::new(lane))
     }
 }
 
@@ -159,28 +194,27 @@ impl TransportSession for TcpSession {
         }
     }
 
-    async fn open_send_lanes(&self, _lanes: usize) -> Result<Vec<LaneTx>, TransportError> {
-        let lanes = self.take_lanes();
-        if lanes.is_empty() {
-            return Err(TransportError::Closed);
-        }
-        Ok(lanes
-            .into_iter()
-            .map(|lane| LaneTx::Tcp(Box::new(lane)))
-            .collect())
+    async fn next_send_lane(&self) -> Result<Option<LaneTx>, TransportError> {
+        Ok(self.next_lane().await.map(LaneTx::Tcp))
     }
 
     async fn next_recv_lane(&self) -> Result<Option<LaneRx>, TransportError> {
-        let lane = self
-            .lanes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
-        Ok(lane.map(|lane| LaneRx::Tcp(Box::new(lane))))
+        Ok(self.next_lane().await.map(LaneRx::Tcp))
+    }
+
+    fn losses(&self) -> Option<Losses> {
+        // Known per lane, see `LaneTx::tcp_health`.
+        None
     }
 
     fn close(&self) {
-        drop(self.take_lanes());
+        self.closed.cancel();
+    }
+}
+
+impl Drop for TcpSession {
+    fn drop(&mut self) {
+        self.closed.cancel();
     }
 }
 
@@ -193,9 +227,12 @@ pub struct LanTcpTransport {
     shutdown: CancellationToken,
 }
 
+#[derive(Clone)]
 struct PendingSession {
     certificate: CertificateDer<'static>,
     lanes: mpsc::Sender<Lane>,
+    /// Gains a permit for every lane that joined.
+    joined: Arc<Semaphore>,
 }
 
 struct Acceptor {
@@ -354,7 +391,11 @@ async fn accept_loop(listener: TcpListener, acceptor: Arc<Acceptor>, shutdown: C
 }
 
 impl Acceptor {
-    async fn admit(&self, stream: TcpStream, remote: SocketAddr) -> Result<(), TransportError> {
+    async fn admit(
+        self: Arc<Self>,
+        stream: TcpStream,
+        remote: SocketAddr,
+    ) -> Result<(), TransportError> {
         tune(&socket2::SockRef::from(&stream));
         let opening = async {
             let mut stream = TlsStream::Server(self.tls.accept(stream).await?);
@@ -380,29 +421,33 @@ impl Acceptor {
         preface: Preface,
         certificate: &CertificateDer<'static>,
     ) -> Result<(), TransportError> {
-        let lanes = {
-            let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            pending
-                .get(&preface.session)
-                .filter(|session| session.certificate == *certificate)
-                .map(|session| session.lanes.clone())
-        };
         // Same certificate as the authenticated control stream, or no entry.
-        let lanes = lanes.ok_or(ProtocolError::AuthFailed("data lane without a session"))?;
-        lanes.send(stream).await.map_err(|_| TransportError::Closed)
+        let session = lock(&self.pending)
+            .get(&preface.session)
+            .filter(|session| session.certificate == *certificate)
+            .cloned()
+            .ok_or(ProtocolError::AuthFailed("data lane without a session"))?;
+        // Room for every announced lane; anything beyond that is refused.
+        session
+            .lanes
+            .try_send(stream)
+            .map_err(|_| TransportError::Closed)?;
+        session.joined.add_permits(1);
+        Ok(())
     }
 
     async fn admit_control(
-        &self,
+        self: Arc<Self>,
         stream: Lane,
         preface: Preface,
         certificate: CertificateDer<'static>,
         remote: SocketAddr,
     ) -> Result<(), TransportError> {
         let expected = usize::from(preface.lanes);
-        let (lane_tx, mut lane_rx) = mpsc::channel(expected);
+        let (lane_tx, lane_rx) = mpsc::channel(expected);
+        let all_joined = Arc::new(Semaphore::new(0));
         {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut pending = lock(&self.pending);
             if pending.contains_key(&preface.session) {
                 return Err(ProtocolError::AuthFailed("duplicate session").into());
             }
@@ -411,6 +456,7 @@ impl Acceptor {
                 PendingSession {
                     certificate,
                     lanes: lane_tx,
+                    joined: all_joined.clone(),
                 },
             );
         }
@@ -428,31 +474,47 @@ impl Acceptor {
                 &mut rx,
             )
             .await?;
-            let mut lanes = Vec::with_capacity(expected);
-            while lanes.len() < expected {
-                let lane = tokio::time::timeout(HANDSHAKE_TIMEOUT, lane_rx.recv())
-                    .await
-                    .map_err(|_| TransportError::Timeout("waiting for data lanes"))?;
-                lanes.push(lane.ok_or(TransportError::Closed)?);
+            Ok::<_, TransportError>((peer, tx, rx))
+        }
+        .await;
+        let forget = {
+            let (acceptor, session) = (self.clone(), preface.session);
+            move || {
+                lock(&acceptor.pending).remove(&session);
             }
-            Ok::<_, TransportError>(AuthenticatedSession {
+        };
+        let (peer, control_tx, control_rx) = match assembled {
+            Ok(parts) => parts,
+            Err(error) => {
+                forget();
+                return Err(error);
+            }
+        };
+        let closed = CancellationToken::new();
+        // Lanes may join until all have arrived, or nobody waits any more.
+        tokio::spawn({
+            let closed = closed.clone();
+            async move {
+                tokio::select! {
+                    () = closed.cancelled() => {}
+                    _ = all_joined.acquire_many(expected as u32) => {}
+                    () = tokio::time::sleep(LANES_TIMEOUT) => {}
+                }
+                forget();
+            }
+        });
+        self.ready
+            .send(AuthenticatedSession {
                 session: Arc::new(TcpSession {
                     remote,
-                    lanes: Mutex::new(lanes),
+                    lanes: AsyncMutex::new(lane_rx),
+                    closed,
                 }),
-                control_tx: tx,
-                control_rx: rx,
+                control_tx,
+                control_rx,
                 peer,
                 role: HandshakeRole::Listener,
             })
-        }
-        .await;
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&preface.session);
-        self.ready
-            .send(assembled?)
             .await
             .map_err(|_| TransportError::Closed)
     }
@@ -506,24 +568,32 @@ async fn dial(
         &mut rx,
     )
     .await?;
-    let mut opening = JoinSet::new();
+    let closed = CancellationToken::new();
+    let (lane_tx, lane_rx) = mpsc::channel(usize::from(count));
+    // The transfer starts with the first lane; the others follow while it runs.
     for lane in 1..=count {
-        let connector = connector.clone();
-        let preface = preface(lane);
-        opening.spawn(async move { open_tls(addr, &connector, preface).await });
-    }
-    let mut lanes = Vec::with_capacity(usize::from(count));
-    while let Some(lane) = opening.join_next().await {
-        let lane = lane.map_err(|_| TransportError::Closed)??;
-        if peer_certificate(&lane) != certificate {
-            return Err(ProtocolError::AuthFailed("data lane reached another peer").into());
-        }
-        lanes.push(lane);
+        let (connector, preface) = (connector.clone(), preface(lane));
+        let (lane_tx, certificate) = (lane_tx.clone(), certificate.clone());
+        let closed = closed.clone();
+        tokio::spawn(async move {
+            let opened = tokio::select! {
+                () = closed.cancelled() => return,
+                opened = open_tls(addr, &connector, preface) => opened,
+            };
+            match opened {
+                Ok(lane) if peer_certificate(&lane) == certificate => {
+                    let _ = lane_tx.send(lane).await;
+                }
+                Ok(_) => tracing::warn!("data lane reached another peer"),
+                Err(error) => tracing::debug!(%error, "cannot open another lane"),
+            }
+        });
     }
     Ok(AuthenticatedSession {
         session: Arc::new(TcpSession {
             remote: addr,
-            lanes: Mutex::new(lanes),
+            lanes: AsyncMutex::new(lane_rx),
+            closed,
         }),
         control_tx: tx,
         control_rx: rx,

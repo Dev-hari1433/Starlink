@@ -3,7 +3,7 @@ use crate::BlockBitSet;
 /// Length-32 BLAKE3 output.
 pub type Digest = [u8; 32];
 
-/// Hashes one block (up to 4 MiB) with the widest SIMD kernel the CPU offers.
+/// Hashes one block with the widest SIMD kernel the CPU offers.
 ///
 /// Blocks are already hashed in parallel with one another, so a single block is
 /// hashed on one core: splitting it further only adds scheduling overhead.

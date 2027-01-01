@@ -1,15 +1,18 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    io::IoSlice,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use bytes::Bytes;
 use iroh::endpoint::{ReadExactError, RecvStream, SendStream};
-use starlink_protocol::{DATA_HEADER_LEN, DIGEST_LEN, DataHeader, Digest};
+use starlink_protocol::{DATA_HEADER_LEN, DIGEST_LEN, DataHeader, Digest, ProtocolError};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 use tokio_rustls::TlsStream;
 
-use crate::TransportError;
+use crate::{TcpHealth, TransportError, tcp_info};
 
 /// How often a block that is being read counts as progress.
 const PROGRESS_STEP: usize = 64 * 1024;
@@ -40,9 +43,22 @@ impl LaneTx {
     ) -> Result<(), TransportError> {
         match self {
             Self::Tcp(stream) => {
-                stream.write_all(&header.encode()).await?;
-                stream.write_all(&payload).await?;
-                stream.write_all(digest).await?;
+                // One gathered write, so that every TLS record but the last is
+                // full instead of header and digest travelling on their own.
+                let header = header.encode();
+                let mut parts = [
+                    IoSlice::new(&header),
+                    IoSlice::new(&payload),
+                    IoSlice::new(digest),
+                ];
+                let mut left = &mut parts[..];
+                while !left.is_empty() {
+                    let written = stream.write_vectored(left).await?;
+                    if written == 0 {
+                        return Err(TransportError::Closed);
+                    }
+                    IoSlice::advance_slices(&mut left, written);
+                }
                 stream.flush().await?;
             }
             Self::Quic(stream) => {
@@ -58,6 +74,15 @@ impl LaneTx {
             }
         }
         Ok(())
+    }
+
+    /// What the system knows about this lane. QUIC lanes share one connection,
+    /// see [`crate::TransportSession::losses`].
+    pub fn tcp_health(&self) -> Option<TcpHealth> {
+        match self {
+            Self::Tcp(stream) => tcp_info::read(stream.get_ref().0),
+            Self::Quic(_) => None,
+        }
     }
 
     /// Ends the lane after its last block.
@@ -88,6 +113,21 @@ impl LaneRx {
             },
         }
         Ok(Some(DataHeader::decode(&raw)?))
+    }
+
+    /// Reads how long a compressed payload is, which must be at most `limit`.
+    pub async fn recv_compressed_len(&mut self, limit: u32) -> Result<u32, TransportError> {
+        let mut raw = [0; 4];
+        self.read_exact(&mut raw).await?;
+        let size = u32::from_le_bytes(raw);
+        if size > limit {
+            return Err(ProtocolError::FrameTooLarge {
+                size: size as usize,
+                limit: limit as usize,
+            }
+            .into());
+        }
+        Ok(size)
     }
 
     /// Reads the payload into `out`, then the digest trailer. Adds to `arrived`

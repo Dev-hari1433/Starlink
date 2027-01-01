@@ -8,7 +8,7 @@ use anyhow::Result;
 use flutter_rust_bridge::frb;
 use starlink_core::{
     AcceptPolicy, NodeConfig, NodeEvent, PeerTarget, RelayPolicy, RuntimeProfile, StarlinkNode,
-    TelemetryEvent, TransportMode,
+    TelemetryEvent, TransportMode, default_relays, parse_relay_url,
 };
 use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
 use tracing_subscriber::EnvFilter;
@@ -32,6 +32,22 @@ async fn on_runtime<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     runtime()?.spawn(work).await?
+}
+
+/// The relay that this build uses unless told otherwise. `None` stands for the
+/// public relays.
+#[frb(sync)]
+pub fn default_relay_url() -> Option<String> {
+    match default_relays() {
+        RelayPolicy::Custom(urls) => urls.into_iter().next(),
+        _ => None,
+    }
+}
+
+/// Completes and checks the address of a relay as typed by a person.
+#[frb(sync)]
+pub fn check_relay_url(text: String) -> Result<String> {
+    Ok(parse_relay_url(&text)?)
 }
 
 /// One running device.
@@ -60,6 +76,8 @@ impl Engine {
         node.accept = AcceptPolicy::AcceptTrusted;
         if !config.internet {
             node.relays = RelayPolicy::Disabled;
+        } else if let Some(url) = config.relay_url {
+            node.relays = RelayPolicy::Custom(vec![parse_relay_url(&url)?]);
         }
         let node = on_runtime(async move { Ok(StarlinkNode::start(node).await?) }).await?;
         node.set_mode(config.mode.into());
@@ -93,7 +111,7 @@ impl Engine {
         self.node.set_download_dir(dir);
     }
 
-    /// Sends all transfers whenever one changes state, and every 200 ms while
+    /// Sends all transfers whenever one changes state, and every 250 ms while
     /// data moves. Never once per packet.
     pub fn watch_transfers(&self, sink: StreamSink<Vec<TransferView>>) -> Result<()> {
         let node = self.node.clone();
@@ -215,6 +233,7 @@ impl Engine {
                 transfer_id: share.transfer_id,
                 ticket: share.ticket,
                 code: share.code,
+                code_works_online: share.code_works_online,
             })
         })
         .await
@@ -227,6 +246,13 @@ impl Engine {
             Ok(node.send(sources, PeerTarget::from(target)).await?)
         })
         .await
+    }
+
+    /// Sends 256 MiB from memory to memory, to measure the connection without
+    /// either disk. Returns the id of the new transfer.
+    pub async fn speed_test(&self, target: Target) -> Result<String> {
+        self.with(|node| async move { Ok(node.speed_test(target.into()).await?) })
+            .await
     }
 
     /// Fetches what another device shares. Returns the id of the new transfer.

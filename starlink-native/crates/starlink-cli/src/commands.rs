@@ -8,7 +8,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     CliError,
-    args::{DeviceArgs, ReceiveArgs, SendArgs},
+    args::{BenchLiveArgs, DeviceArgs, ReceiveArgs, SendArgs},
     ui,
 };
 
@@ -45,7 +45,10 @@ fn node_config(device: &DeviceArgs, download_dir: PathBuf) -> Result<NodeConfig,
     };
     let name = device.name.clone().unwrap_or_else(default_name);
     let mut config = NodeConfig::new(name, state_dir, download_dir);
-    config.relays = device.relay.clone();
+    if let Some(relay) = &device.relay {
+        config.relays = relay.clone();
+    }
+    config.rendezvous = device.rendezvous.clone();
     config.profile = device.profile.into();
     config.advertise_loopback = device.loopback;
     Ok(config)
@@ -84,12 +87,36 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
                 let share = node.share(sources).await?;
                 println!("Ticket: {}", share.ticket);
                 if let Some(code) = &share.code {
-                    println!("Code:   {code} (same network)");
+                    let reach = if share.code_works_online {
+                        "from anywhere with the same --relay"
+                    } else {
+                        "same network"
+                    };
+                    println!("Code:   {code} ({reach})");
                 }
                 println!("On the other device: starlink receive --ticket <TICKET or CODE>");
                 share.transfer_id
             }
         };
+        follow(&node, Some(&id)).await
+    }
+    .await;
+    node.shutdown().await;
+    outcome
+}
+
+/// `starlink bench-live`
+pub async fn bench_live(device: &DeviceArgs, args: BenchLiveArgs) -> Result<(), CliError> {
+    let target = peer_target(&args.to);
+    if matches!(target, PeerTarget::Code(_)) {
+        return Err(CliError::Usage("--to needs a ticket or a device id"));
+    }
+    let mut config = node_config(device, PathBuf::from("."))?;
+    config.mode = args.mode.into();
+    config.lanes = config.profile.default_lanes();
+    let node = StarlinkNode::start(config).await?;
+    let outcome = async {
+        let id = node.speed_test(target).await?;
         follow(&node, Some(&id)).await
     }
     .await;
@@ -177,6 +204,7 @@ async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError>
             return report(node, id, &state);
         }
     }
+    let mut hint = String::new();
     let concerns = |id: &str| only.is_none_or(|only| only == id);
     loop {
         tokio::select! {
@@ -189,11 +217,18 @@ async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError>
                 && matches!(event.state, TransferState::Transferring | TransferState::Paused)
             {
                 ui::status_line(&ui::progress(&event));
+                if event.bytes_per_sec > 0 && !event.bottleneck_hint.is_empty() {
+                    hint = event.bottleneck_hint;
+                }
             },
             event = events.recv() => match event {
                 Ok(NodeEvent::StateChanged { transfer_id, state, .. }) if concerns(&transfer_id) => {
                     if state.is_terminal() {
                         let result = report(node, &transfer_id, &state);
+                        let hint = std::mem::take(&mut hint);
+                        if !hint.is_empty() && result.is_ok() {
+                            println!("  {hint}");
+                        }
                         match (only, result) {
                             (Some(_), result) => return result,
                             (None, Err(error)) => eprintln!("{error}"),
@@ -259,6 +294,16 @@ fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), Cl
                 Direction::Send => "Sent",
                 Direction::Receive => "Received",
             };
+            if done.speed_test {
+                println!(
+                    "Link speed test: {:.0} Mbit/s ({:.1} MB/s) without disks{}",
+                    done.average_gbps() * 1e3,
+                    done.average_gbps() * 125.0,
+                    done.transport
+                        .map_or_else(String::new, |kind| format!(" · over {kind}")),
+                );
+                return Ok(());
+            }
             println!(
                 "{verb} {} file(s), {} · {:.2} Gbps · verified in {:.2} ms{}",
                 done.file_count,

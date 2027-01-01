@@ -35,6 +35,8 @@ pub(crate) struct Link {
     pub peer: PeerAuth,
     /// The peer proved possession of a ticket secret, or we dialed by ticket.
     pub verified: bool,
+    /// Both devices are on one network, but its LAN port is out of reach.
+    pub lan_blocked: bool,
     pub rtt_us: Arc<AtomicU64>,
     /// File data received so far, in bytes. On a congested connection it keeps
     /// coming while heartbeats are held up.
@@ -73,6 +75,7 @@ impl Link {
             session,
             peer,
             verified: false,
+            lan_blocked: false,
             rtt_us,
             arrived,
             outgoing: out_tx,

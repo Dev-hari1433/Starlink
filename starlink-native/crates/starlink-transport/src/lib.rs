@@ -5,6 +5,7 @@
 //!
 //! [`TransportRouter`] picks between them.
 
+mod congestion;
 pub mod control_io;
 pub mod error;
 pub mod lane;
@@ -12,20 +13,26 @@ pub mod quic;
 pub mod router;
 pub mod session;
 pub mod tcp;
+pub mod tcp_info;
+pub mod timer;
 pub mod tls;
 
 pub use control_io::{ControlRx, ControlTx};
 pub use error::TransportError;
 pub use lane::{LaneRx, LaneTx};
 pub use quic::{NatMapping, QuicDiagnosis, QuicWindows};
-pub use router::{RouterConfig, TransportRouter};
+pub use router::{Dialed, RouterConfig, TransportRouter};
 pub use session::{
-    AuthenticatedSession, PathInfo, PeerAddr, RelayPolicy, TransportKind, TransportMode,
-    TransportSession,
+    AuthenticatedSession, Losses, PathInfo, PeerAddr, RelayPolicy, TransportKind, TransportMode,
+    TransportSession, is_relay_url,
 };
+pub use tcp_info::TcpHealth;
+pub use timer::PreciseTimers;
 
 /// Lanes a session may use.
 pub const MAX_LANES: usize = 8;
+/// More parallel QUIC streams than this only add overhead.
+pub const MAX_QUIC_LANES: usize = 4;
 
 /// Installs the process-wide `aws-lc-rs` TLS provider. Safe to call repeatedly.
 pub fn install_crypto_provider() {

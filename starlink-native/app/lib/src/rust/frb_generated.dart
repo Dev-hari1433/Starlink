@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1762878446;
+  int get rustContentHash => 1185404487;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -154,6 +154,11 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiEngineEngineShutdown({required Engine that});
 
+  Future<String> crateApiEngineEngineSpeedTest({
+    required Engine that,
+    required Target target,
+  });
+
   Future<Engine> crateApiEngineEngineStart({required EngineConfig config});
 
   List<FileView> crateApiEngineEngineTransferFiles({
@@ -183,6 +188,10 @@ abstract class RustLibApi extends BaseApi {
   Stream<List<TransferView>> crateApiEngineEngineWatchTransfers({
     required Engine that,
   });
+
+  String crateApiEngineCheckRelayUrl({required String text});
+
+  String? crateApiEngineDefaultRelayUrl();
 
   RustArcIncrementStrongCountFnType get rust_arc_increment_strong_count_Engine;
 
@@ -784,6 +793,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "Engine_shutdown", argNames: ["that"]);
 
   @override
+  Future<String> crateApiEngineEngineSpeedTest({
+    required Engine that,
+    required Target target,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerEngine(
+            that,
+            serializer,
+          );
+          sse_encode_box_autoadd_target(target, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 19,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiEngineEngineSpeedTestConstMeta,
+        argValues: [that, target],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiEngineEngineSpeedTestConstMeta =>
+      const TaskConstMeta(
+        debugName: "Engine_speed_test",
+        argNames: ["that", "target"],
+      );
+
+  @override
   Future<Engine> crateApiEngineEngineStart({required EngineConfig config}) {
     return handler.executeNormal(
       NormalTask(
@@ -793,7 +840,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 20,
             port: port_,
           );
         },
@@ -828,7 +875,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_String(transferId, serializer);
           sse_encode_u_32(limit, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_file_view,
@@ -864,7 +911,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 22,
             port: port_,
           );
         },
@@ -900,7 +947,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 23,
             port: port_,
           );
         },
@@ -938,7 +985,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 24,
             port: port_,
           );
         },
@@ -975,7 +1022,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 24,
+              funcId: 25,
               port: port_,
             );
           },
@@ -1014,7 +1061,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 25,
+              funcId: 26,
               port: port_,
             );
           },
@@ -1055,7 +1102,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 26,
+              funcId: 27,
               port: port_,
             );
           },
@@ -1077,6 +1124,51 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         debugName: "Engine_watch_transfers",
         argNames: ["that", "sink"],
       );
+
+  @override
+  String crateApiEngineCheckRelayUrl({required String text}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(text, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiEngineCheckRelayUrlConstMeta,
+        argValues: [text],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiEngineCheckRelayUrlConstMeta =>
+      const TaskConstMeta(debugName: "check_relay_url", argNames: ["text"]);
+
+  @override
+  String? crateApiEngineDefaultRelayUrl() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiEngineDefaultRelayUrlConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiEngineDefaultRelayUrlConstMeta =>
+      const TaskConstMeta(debugName: "default_relay_url", argNames: []);
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_Engine => wire
@@ -1260,15 +1352,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   EngineConfig dco_decode_engine_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return EngineConfig(
       deviceName: dco_decode_String(arr[0]),
       stateDir: dco_decode_String(arr[1]),
       downloadDir: dco_decode_String(arr[2]),
       mode: dco_decode_mode(arr[3]),
       internet: dco_decode_bool(arr[4]),
-      discovery: dco_decode_bool(arr[5]),
+      relayUrl: dco_decode_opt_String(arr[5]),
+      discovery: dco_decode_bool(arr[6]),
     );
   }
 
@@ -1447,12 +1540,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ShareOffer dco_decode_share_offer(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return ShareOffer(
       transferId: dco_decode_String(arr[0]),
       ticket: dco_decode_String(arr[1]),
       code: dco_decode_opt_String(arr[2]),
+      codeWorksOnline: dco_decode_bool(arr[3]),
     );
   }
 
@@ -1478,8 +1572,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TransferView dco_decode_transfer_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 24)
-      throw Exception('unexpected arr length: expect 24 but see ${arr.length}');
+    if (arr.length != 34)
+      throw Exception('unexpected arr length: expect 34 but see ${arr.length}');
     return TransferView(
       id: dco_decode_String(arr[0]),
       sending: dco_decode_bool(arr[1]),
@@ -1502,9 +1596,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       rttMs: dco_decode_opt_box_autoadd_f_64(arr[18]),
       lanes: dco_decode_u_32(arr[19]),
       verifyMs: dco_decode_f_64(arr[20]),
-      sasCode: dco_decode_opt_String(arr[21]),
-      awaitingSas: dco_decode_bool(arr[22]),
-      awaitingAccept: dco_decode_bool(arr[23]),
+      speedTest: dco_decode_bool(arr[21]),
+      diskReadMbps: dco_decode_f_64(arr[22]),
+      wireMbps: dco_decode_f_64(arr[23]),
+      diskWriteMbps: dco_decode_f_64(arr[24]),
+      fsyncMs: dco_decode_u_32(arr[25]),
+      poolWaitPct: dco_decode_u_32(arr[26]),
+      congestionEvents: dco_decode_i_64(arr[27]),
+      retransmittedBlocks: dco_decode_u_32(arr[28]),
+      lanBlocked: dco_decode_bool(arr[29]),
+      bottleneckHint: dco_decode_String(arr[30]),
+      sasCode: dco_decode_opt_String(arr[31]),
+      awaitingSas: dco_decode_bool(arr[32]),
+      awaitingAccept: dco_decode_bool(arr[33]),
     );
   }
 
@@ -1742,6 +1846,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_downloadDir = sse_decode_String(deserializer);
     var var_mode = sse_decode_mode(deserializer);
     var var_internet = sse_decode_bool(deserializer);
+    var var_relayUrl = sse_decode_opt_String(deserializer);
     var var_discovery = sse_decode_bool(deserializer);
     return EngineConfig(
       deviceName: var_deviceName,
@@ -1749,6 +1854,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       downloadDir: var_downloadDir,
       mode: var_mode,
       internet: var_internet,
+      relayUrl: var_relayUrl,
       discovery: var_discovery,
     );
   }
@@ -1997,10 +2103,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_transferId = sse_decode_String(deserializer);
     var var_ticket = sse_decode_String(deserializer);
     var var_code = sse_decode_opt_String(deserializer);
+    var var_codeWorksOnline = sse_decode_bool(deserializer);
     return ShareOffer(
       transferId: var_transferId,
       ticket: var_ticket,
       code: var_code,
+      codeWorksOnline: var_codeWorksOnline,
     );
   }
 
@@ -2043,6 +2151,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_rttMs = sse_decode_opt_box_autoadd_f_64(deserializer);
     var var_lanes = sse_decode_u_32(deserializer);
     var var_verifyMs = sse_decode_f_64(deserializer);
+    var var_speedTest = sse_decode_bool(deserializer);
+    var var_diskReadMbps = sse_decode_f_64(deserializer);
+    var var_wireMbps = sse_decode_f_64(deserializer);
+    var var_diskWriteMbps = sse_decode_f_64(deserializer);
+    var var_fsyncMs = sse_decode_u_32(deserializer);
+    var var_poolWaitPct = sse_decode_u_32(deserializer);
+    var var_congestionEvents = sse_decode_i_64(deserializer);
+    var var_retransmittedBlocks = sse_decode_u_32(deserializer);
+    var var_lanBlocked = sse_decode_bool(deserializer);
+    var var_bottleneckHint = sse_decode_String(deserializer);
     var var_sasCode = sse_decode_opt_String(deserializer);
     var var_awaitingSas = sse_decode_bool(deserializer);
     var var_awaitingAccept = sse_decode_bool(deserializer);
@@ -2068,6 +2186,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       rttMs: var_rttMs,
       lanes: var_lanes,
       verifyMs: var_verifyMs,
+      speedTest: var_speedTest,
+      diskReadMbps: var_diskReadMbps,
+      wireMbps: var_wireMbps,
+      diskWriteMbps: var_diskWriteMbps,
+      fsyncMs: var_fsyncMs,
+      poolWaitPct: var_poolWaitPct,
+      congestionEvents: var_congestionEvents,
+      retransmittedBlocks: var_retransmittedBlocks,
+      lanBlocked: var_lanBlocked,
+      bottleneckHint: var_bottleneckHint,
       sasCode: var_sasCode,
       awaitingSas: var_awaitingSas,
       awaitingAccept: var_awaitingAccept,
@@ -2318,6 +2446,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.downloadDir, serializer);
     sse_encode_mode(self.mode, serializer);
     sse_encode_bool(self.internet, serializer);
+    sse_encode_opt_String(self.relayUrl, serializer);
     sse_encode_bool(self.discovery, serializer);
   }
 
@@ -2539,6 +2668,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.transferId, serializer);
     sse_encode_String(self.ticket, serializer);
     sse_encode_opt_String(self.code, serializer);
+    sse_encode_bool(self.codeWorksOnline, serializer);
   }
 
   @protected
@@ -2578,6 +2708,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_f_64(self.rttMs, serializer);
     sse_encode_u_32(self.lanes, serializer);
     sse_encode_f_64(self.verifyMs, serializer);
+    sse_encode_bool(self.speedTest, serializer);
+    sse_encode_f_64(self.diskReadMbps, serializer);
+    sse_encode_f_64(self.wireMbps, serializer);
+    sse_encode_f_64(self.diskWriteMbps, serializer);
+    sse_encode_u_32(self.fsyncMs, serializer);
+    sse_encode_u_32(self.poolWaitPct, serializer);
+    sse_encode_i_64(self.congestionEvents, serializer);
+    sse_encode_u_32(self.retransmittedBlocks, serializer);
+    sse_encode_bool(self.lanBlocked, serializer);
+    sse_encode_String(self.bottleneckHint, serializer);
     sse_encode_opt_String(self.sasCode, serializer);
     sse_encode_bool(self.awaitingSas, serializer);
     sse_encode_bool(self.awaitingAccept, serializer);
@@ -2706,6 +2846,11 @@ class EngineImpl extends RustOpaque implements Engine {
   Future<void> shutdown() =>
       RustLib.instance.api.crateApiEngineEngineShutdown(that: this);
 
+  /// Sends 256 MiB from memory to memory, to measure the connection without
+  /// either disk. Returns the id of the new transfer.
+  Future<String> speedTest({required Target target}) => RustLib.instance.api
+      .crateApiEngineEngineSpeedTest(that: this, target: target);
+
   List<FileView> transferFiles({
     required String transferId,
     required int limit,
@@ -2733,7 +2878,7 @@ class EngineImpl extends RustOpaque implements Engine {
   Stream<RouteChange> watchRoutes() =>
       RustLib.instance.api.crateApiEngineEngineWatchRoutes(that: this);
 
-  /// Sends all transfers whenever one changes state, and every 200 ms while
+  /// Sends all transfers whenever one changes state, and every 250 ms while
   /// data moves. Never once per packet.
   Stream<List<TransferView>> watchTransfers() =>
       RustLib.instance.api.crateApiEngineEngineWatchTransfers(that: this);

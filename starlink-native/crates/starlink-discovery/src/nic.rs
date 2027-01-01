@@ -22,12 +22,25 @@ pub enum AdapterKind {
 pub struct NetworkAdapter {
     pub name: String,
     pub address: IpAddr,
+    /// Leading bits of `address` that all devices on this network share.
+    pub prefix_len: u8,
     pub kind: AdapterKind,
 }
 
 impl NetworkAdapter {
     pub fn is_usable(&self) -> bool {
         self.kind == AdapterKind::Physical
+    }
+
+    /// Whether `ip` is on the network of this adapter, without a router between.
+    pub fn is_neighbor(&self, ip: IpAddr) -> bool {
+        let differ = |a: u128, b: u128, width: u32| (a ^ b).leading_zeros() + width - 128;
+        let shared = match (self.address, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => differ(a.to_bits().into(), b.to_bits().into(), 32),
+            (IpAddr::V6(a), IpAddr::V6(b)) => differ(a.to_bits(), b.to_bits(), 128),
+            _ => return false,
+        };
+        self.prefix_len > 0 && shared >= u32::from(self.prefix_len)
     }
 }
 
@@ -136,6 +149,10 @@ pub fn adapters() -> Vec<NetworkAdapter> {
         .into_iter()
         .map(|interface| {
             let address = interface.ip();
+            let prefix_len = match &interface.addr {
+                if_addrs::IfAddr::V4(v4) => v4.prefixlen,
+                if_addrs::IfAddr::V6(v6) => v6.prefixlen,
+            };
             let mac = interface.mac_addr.map(|mac| mac.octets());
             NetworkAdapter {
                 kind: classify(
@@ -147,6 +164,7 @@ pub fn adapters() -> Vec<NetworkAdapter> {
                 ),
                 name: interface.name,
                 address,
+                prefix_len,
             }
         })
         .collect();
@@ -163,8 +181,9 @@ pub fn is_private_address(ip: &IpAddr) -> bool {
     }
 }
 
-/// Private addresses worth putting into a ticket. Loopback only on request, for
-/// peers on this same machine.
+/// Addresses worth putting into a ticket: private ones, and IPv6 ones that
+/// devices on the same network reach without a router. Loopback only on
+/// request, for peers on this same machine.
 pub fn lan_ips(include_loopback: bool) -> Vec<IpAddr> {
     adapters()
         .into_iter()
@@ -172,8 +191,28 @@ pub fn lan_ips(include_loopback: bool) -> Vec<IpAddr> {
             adapter.is_usable() || (include_loopback && adapter.kind == AdapterKind::Loopback)
         })
         .map(|adapter| adapter.address)
-        .filter(is_private_address)
+        .filter(|ip| ip.is_ipv6() || is_private_address(ip))
         .collect()
+}
+
+/// Largest packet, in bytes, that an adapter worth using can send.
+pub fn largest_mtu(include_loopback: bool) -> Option<u32> {
+    let usable = adapters().into_iter().filter(|adapter| {
+        adapter.is_usable() || (include_loopback && adapter.kind == AdapterKind::Loopback)
+    });
+    let addresses: Vec<IpAddr> = usable.map(|adapter| adapter.address).collect();
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| interface.ip_addrs().iter().any(|ip| addresses.contains(ip)))
+        .filter_map(|interface| interface.mtu)
+        .max()
+}
+
+/// Whether any network that this device is on also contains `ip`.
+pub fn is_neighbor(adapters: &[NetworkAdapter], ip: IpAddr) -> bool {
+    adapters
+        .iter()
+        .any(|adapter| adapter.is_usable() && adapter.is_neighbor(ip))
 }
 
 /// Whether `ip` belongs to an adapter of this device that nobody else can reach.
@@ -194,6 +233,27 @@ mod tests {
     fn kind(name: &str, ip: &str) -> AdapterKind {
         let ip = ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         classify(name, ip, None, false, false)
+    }
+
+    #[test]
+    fn neighbors_share_the_network_prefix() {
+        let near = |own: &str, prefix_len, other: &str| {
+            let parse = |text: &str| text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            let adapter = NetworkAdapter {
+                name: "Wi-Fi".into(),
+                address: parse(own),
+                prefix_len,
+                kind: AdapterKind::Physical,
+            };
+            is_neighbor(&[adapter], parse(other))
+        };
+        assert!(near("192.168.1.20", 24, "192.168.1.7"));
+        assert!(!near("192.168.1.20", 24, "192.168.2.7"));
+        assert!(near("10.0.4.1", 22, "10.0.7.9"));
+        assert!(near("2401:4900:1::5", 64, "2401:4900:1::abcd"));
+        assert!(!near("2401:4900:1::5", 64, "2401:4900:2::5"));
+        assert!(!near("192.168.1.20", 24, "2401:4900:1::5"));
+        assert!(!near("192.168.1.20", 0, "8.8.8.8"));
     }
 
     #[test]

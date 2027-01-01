@@ -2,30 +2,36 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use starlink_discovery::{
-    Advertisement, Discovery, DiscoveryEvent, NearbyPeer, PairingCode, Ticket,
+    Advertisement, Discovery, DiscoveryError, DiscoveryEvent, NearbyPeer, PairingCode, Publication,
+    Rendezvous, Ticket,
 };
 use starlink_protocol::{
     BlockBitSet, ControlFrame, DeviceId, DeviceIdentity, Digest, Intent, TransferId,
-    control::PullToken, derive_sas,
+    control::{MAX_DIAL_ADDRS, PullToken},
+    derive_sas,
 };
 use starlink_storage::{
     CheckpointStore, IoPool, PayloadSource, SlabPool, SlabPoolStats, SourceSet, StorageError,
     TrustedPeer,
 };
 use starlink_transport::{
-    AuthenticatedSession, MAX_LANES, PeerAddr, RouterConfig, TransportMode, TransportRouter,
+    AuthenticatedSession, MAX_LANES, PeerAddr, PreciseTimers, RelayPolicy, RouterConfig,
+    TransportError, TransportMode, TransportRouter,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     CoreError, Direction, DoctorReport, NearbyDevice, NodeConfig, NodeEvent, PeerTarget, ShareInfo,
-    TelemetryEvent, TransferError, TransferFile, TransferSnapshot, TransferState, doctor,
+    TelemetryEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
+    compress::Compressor,
+    doctor,
     link::Link,
     receive,
     send::{self, SendState},
@@ -33,11 +39,17 @@ use crate::{
     transfer::{Question, Route, SessionEnd, Transfer, Work, lock},
 };
 
+/// Size of [`StarlinkNode::speed_test`].
+pub const SPEED_TEST_BYTES: u64 = 256 * 1024 * 1024;
 const EVENT_BACKLOG: usize = 1024;
 /// How long a new connection may take to say what it wants.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the other device may take to connect back to us.
+const REVERSE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// How long to wait for a nearby device to show up in mDNS.
 const NEARBY_WAIT: Duration = Duration::from_secs(5);
+/// A billion codes exist, so even the second attempt is hardly ever needed.
+const CODE_ATTEMPTS: u32 = 3;
 const FIRST_CONNECT_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -51,12 +63,14 @@ pub(crate) struct Inner {
     pub store: Arc<CheckpointStore>,
     pub pool: SlabPool,
     pub io: IoPool,
+    pub compressor: Compressor,
     pub shutdown: CancellationToken,
     pub telemetry: broadcast::Sender<TelemetryEvent>,
     pub identity: Arc<DeviceIdentity>,
     pub router: TransportRouter,
     settings: Mutex<Settings>,
     discovery: Option<Discovery>,
+    rendezvous: Option<Rendezvous>,
     events: broadcast::Sender<NodeEvent>,
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
     shares: Mutex<Shares>,
@@ -79,6 +93,8 @@ struct Shares {
     codes: HashMap<PairingCode, String>,
     /// Tickets that allow others to send to us.
     push_tokens: HashSet<[u8; 16]>,
+    /// Connections that we asked a device to open towards us.
+    reverse: HashMap<[u8; 16], (DeviceId, oneshot::Sender<Link>)>,
 }
 
 /// One Starlink device. Dropping it stops everything; unfinished transfers can
@@ -138,6 +154,7 @@ impl StarlinkNode {
             pool: SlabPool::new(config.profile.memory()),
             store: Arc::new(store),
             io,
+            compressor: Compressor::default(),
             shutdown: CancellationToken::new(),
             settings: Mutex::new(Settings {
                 mode: config.mode,
@@ -146,6 +163,7 @@ impl StarlinkNode {
             telemetry: broadcast::Sender::new(EVENT_BACKLOG),
             identity,
             router,
+            rendezvous: rendezvous(&config),
             discovery,
             events: broadcast::Sender::new(EVENT_BACKLOG),
             transfers: Mutex::default(),
@@ -180,7 +198,7 @@ impl StarlinkNode {
         self.inner.events.subscribe()
     }
 
-    /// One event per active transfer every 200 ms.
+    /// One event per active transfer every 250 ms.
     pub fn subscribe_telemetry(&self) -> broadcast::Receiver<TelemetryEvent> {
         self.inner.telemetry.subscribe()
     }
@@ -233,10 +251,8 @@ impl StarlinkNode {
     pub async fn share(&self, sources: Vec<PayloadSource>) -> Result<ShareInfo, CoreError> {
         let work = self.inner.scan(sources).await?;
         let token = Ticket::new_token()?;
-        let code = match &self.inner.discovery {
-            Some(_) => Some(PairingCode::random()?),
-            None => None,
-        };
+        let ticket = self.inner.ticket(token).await;
+        let (code, publication) = self.inner.pairing_code(&ticket).await?;
         let transfer = self.inner.register(
             TransferId::random()?.to_string(),
             Direction::Send,
@@ -253,12 +269,17 @@ impl StarlinkNode {
             }
         }
         self.inner.advertise(code.clone());
-        let ticket = self.inner.ticket(token).await.to_string();
+        let code_works_online = publication.is_some();
+        if let Some(publication) = publication {
+            let keeper = keep_published(self.inner.clone(), transfer.clone(), publication);
+            self.inner.tasks.spawn(keeper);
+        }
         self.inner.spawn_drive(transfer.clone(), None);
         Ok(ShareInfo {
             transfer_id: transfer.id.clone(),
-            ticket,
+            ticket: ticket.to_string(),
             code: code.map(|code| code.to_string()),
+            code_works_online,
         })
     }
 
@@ -300,6 +321,14 @@ impl StarlinkNode {
         transfer.advance(TransferState::Connecting)?;
         self.inner.spawn_drive(transfer.clone(), None);
         Ok(transfer.id.clone())
+    }
+
+    /// Sends 256 MiB that exist in memory only, to find out how fast the
+    /// connection is without either disk. Returns the transfer id.
+    pub async fn speed_test(&self, target: PeerTarget) -> Result<String, CoreError> {
+        let bytes = SPEED_TEST_BYTES;
+        self.send(vec![PayloadSource::SpeedTest { bytes }], target)
+            .await
     }
 
     /// Connects to a sharing device and receives its files. Returns the
@@ -476,6 +505,57 @@ enum Credential {
     None,
 }
 
+fn ticket_addr(ticket: Ticket) -> PeerAddr {
+    PeerAddr {
+        device_id: Some(ticket.endpoint_id),
+        lan_addrs: ticket.lan_addrs,
+        quic_addrs: ticket.quic_addrs,
+        relay_url: ticket.relay_url,
+    }
+}
+
+fn rendezvous(config: &NodeConfig) -> Option<Rendezvous> {
+    let base = match (&config.rendezvous, &config.relays) {
+        (Some(base), _) => base.clone(),
+        (None, RelayPolicy::Custom(urls) | RelayPolicy::Only(urls)) => {
+            Rendezvous::beside_relay(urls.first()?)?
+        }
+        (None, RelayPolicy::Public | RelayPolicy::Disabled) => return None,
+    };
+    Rendezvous::new(&base)
+        .inspect_err(|error| tracing::warn!(%error, "codes work on the local network only"))
+        .ok()
+}
+
+/// Lets a code be found until somebody has used it.
+async fn keep_published(node: Arc<Inner>, transfer: Arc<Transfer>, publication: Publication) {
+    let Some(rendezvous) = &node.rendezvous else {
+        return;
+    };
+    let mut renewal = tokio::time::interval(Rendezvous::RENEW_EVERY);
+    renewal.tick().await;
+    let mut events = node.events.subscribe();
+    while transfer.state() == TransferState::Pairing {
+        tokio::select! {
+            () = node.shutdown.cancelled() => break,
+            event = events.recv() => {
+                if matches!(event, Err(broadcast::error::RecvError::Closed)) {
+                    break;
+                }
+            }
+            _ = renewal.tick() => {
+                let ticket = node.ticket([0; 16]).await;
+                if let Err(error) = rendezvous.renew(&publication, &ticket).await {
+                    tracing::warn!(%error, "cannot renew the code");
+                }
+            }
+        }
+    }
+    if let Err(error) = rendezvous.withdraw(&publication).await {
+        tracing::debug!(%error, "the code stays until it expires");
+    }
+}
+
 fn peer_addr(peer: &NearbyPeer) -> PeerAddr {
     PeerAddr {
         device_id: Some(peer.device_id),
@@ -549,8 +629,8 @@ impl Inner {
         };
         let sizes = match &work {
             Work::Send(state) => Some((
-                state.source.plan().total_bytes(),
-                state.source.plan().total_blocks(),
+                state.plan.total_bytes(),
+                state.plan.total_blocks(),
                 state.source.manifest().files.len() as u32,
             )),
             Work::Receive(_) => None,
@@ -576,12 +656,13 @@ impl Inner {
     }
 
     async fn scan(&self, sources: Vec<PayloadSource>) -> Result<Work, CoreError> {
+        let block_size = self.config.profile.memory().block_size();
         let state = self
             .io
             .run(move || {
                 let source = SourceSet::scan(&sources)?;
                 let fingerprint = source.fingerprint()?;
-                Ok::<_, StorageError>(SendState::new(source, fingerprint))
+                Ok::<_, StorageError>(SendState::new(source, fingerprint, block_size)?)
             })
             .await?;
         Ok(Work::Send(state))
@@ -618,20 +699,12 @@ impl Inner {
         match target {
             PeerTarget::Ticket(text) => {
                 let ticket: Ticket = text.parse()?;
-                let peer = PeerAddr {
-                    device_id: Some(ticket.endpoint_id),
-                    lan_addrs: ticket.lan_addrs,
-                    quic_addrs: ticket.quic_addrs,
-                    relay_url: ticket.relay_url,
-                };
-                Ok((peer, Credential::Ticket(ticket.session_token)))
+                let token = ticket.session_token;
+                Ok((ticket_addr(ticket), Credential::Ticket(token)))
             }
             PeerTarget::Code(text) => {
                 let code: PairingCode = text.parse()?;
-                let peer = self
-                    .find_nearby(text, |discovery| discovery.find_by_code(&code))
-                    .await?;
-                Ok((peer_addr(&peer), Credential::Code(code)))
+                Ok((self.find_by_code(&code).await?, Credential::Code(code)))
             }
             PeerTarget::Nearby(text) => {
                 let id: DeviceId = text.parse()?;
@@ -645,6 +718,61 @@ impl Inner {
                     .await?;
                 Ok((peer_addr(&peer), Credential::None))
             }
+        }
+    }
+
+    /// A code for a new share, and its publication if it works online.
+    async fn pairing_code(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<(Option<PairingCode>, Option<Publication>), CoreError> {
+        let Some(rendezvous) = &self.rendezvous else {
+            let code = self.discovery.as_ref().map(|_| PairingCode::random());
+            return Ok((code.transpose()?, None));
+        };
+        let mut attempts = 0..CODE_ATTEMPTS;
+        loop {
+            let code = PairingCode::random()?;
+            match rendezvous.publish(&code, ticket).await {
+                Ok(publication) => return Ok((Some(code), Some(publication))),
+                Err(DiscoveryError::CodeTaken) if attempts.next().is_some() => {}
+                Err(error) => {
+                    tracing::warn!(%error, "the code works on the local network only");
+                    return Ok((self.discovery.is_some().then_some(code), None));
+                }
+            }
+        }
+    }
+
+    /// Asks the local network and the rendezvous service at the same time.
+    async fn find_by_code(&self, code: &PairingCode) -> Result<PeerAddr, CoreError> {
+        let nearby = async {
+            self.find_nearby(code.as_str(), |discovery| discovery.find_by_code(code))
+                .await
+                .map(|peer| peer_addr(&peer))
+        };
+        let Some(rendezvous) = &self.rendezvous else {
+            return nearby.await;
+        };
+        let online = async {
+            match rendezvous.find(code).await {
+                Ok(ticket) => ticket.map(ticket_addr),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot look up the code");
+                    None
+                }
+            }
+        };
+        tokio::pin!(nearby, online);
+        tokio::select! {
+            found = &mut nearby => match found {
+                Ok(peer) => Ok(peer),
+                Err(error) => online.await.ok_or(error),
+            },
+            found = &mut online => match found {
+                Some(peer) => Ok(peer),
+                None => nearby.await,
+            },
         }
     }
 
@@ -897,8 +1025,11 @@ impl Inner {
             attempt += 1;
             let addr = self.refresh(peer);
             let error = match self.router.connect(&addr, *mode, *lanes).await {
-                Ok(authenticated) => {
-                    let mut link = Link::new(authenticated);
+                Ok(dialed) => {
+                    let mut link = Link::new(dialed.session);
+                    if dialed.lan_blocked {
+                        link = self.ask_to_dial(link).await;
+                    }
                     link.verified = *verified;
                     match link.send(ControlFrame::Open(intent.clone())).await {
                         Ok(()) => return Ok(link),
@@ -923,6 +1054,67 @@ impl Inner {
             }
             delay = (delay * 2).min(MAX_RETRY_DELAY);
         }
+    }
+
+    /// The peer's LAN port is blocked, typically by a firewall. Ours may not
+    /// be, so the peer gets a chance to connect to us instead. Returns the
+    /// better of both links.
+    async fn ask_to_dial(&self, mut link: Link) -> Link {
+        let mut addrs = self.router.lan_addrs();
+        addrs.truncate(MAX_DIAL_ADDRS);
+        let nonce = Ticket::new_token();
+        if let (false, Ok(nonce)) = (addrs.is_empty(), nonce) {
+            let (answer_tx, answer) = oneshot::channel();
+            let expected = (link.peer.device_id, answer_tx);
+            lock(&self.shares).reverse.insert(nonce, expected);
+            let exchange = async {
+                link.send(ControlFrame::DialMe { addrs, nonce })
+                    .await
+                    .ok()?;
+                tokio::select! {
+                    reversed = answer => reversed.ok(),
+                    // `DialFailed`, or the end of the connection.
+                    _ = link.recv() => None,
+                }
+            };
+            let reversed = tokio::time::timeout(REVERSE_TIMEOUT, exchange).await;
+            lock(&self.shares).reverse.remove(&nonce);
+            if let Ok(Some(reversed)) = reversed {
+                tracing::info!("the other device connected to us instead");
+                return reversed;
+            }
+        }
+        link.lan_blocked = true;
+        link
+    }
+
+    /// Opens a QUIC connection next to the TCP one, within the local network.
+    /// Both sides get it through the transfer's `assists`.
+    pub fn dial_assist(self: &Arc<Self>, transfer: &Arc<Transfer>) {
+        let Route::Dial { peer, .. } = &transfer.route else {
+            return;
+        };
+        let Some(transfer_id) = *lock(&transfer.wire_id) else {
+            return;
+        };
+        let (node, transfer, addr) = (self.clone(), transfer.clone(), self.refresh(peer));
+        self.tasks.spawn(async move {
+            let dial = async {
+                let session = node.router.connect_nearby_quic(&addr).await?;
+                let link = Link::new(session);
+                let open = ControlFrame::Open(Intent::Assist { transfer_id });
+                let _ = link.send(open).await;
+                let _ = transfer.assists.0.try_send(link);
+                Ok::<_, TransportError>(())
+            };
+            tokio::select! {
+                () = node.shutdown.cancelled() => {}
+                () = transfer.cancel.cancelled() => {}
+                result = dial => if let Err(error) = result {
+                    tracing::debug!(%error, "no QUIC connection on this network");
+                }
+            }
+        });
     }
 
     /// Adds addresses the peer announced since the ticket was made.
@@ -954,6 +1146,7 @@ fn outgoing_key(fingerprint: Digest, peer: DeviceId) -> Digest {
 
 /// Runs a transfer across as many connections as it takes.
 async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
+    let _precise = PreciseTimers::request();
     let window = Duration::from_millis(node.config.reconnect_window_ms);
     let end = {
         let mut inbound = transfer.inbound_rx.lock().await;
@@ -1062,14 +1255,42 @@ async fn accept_loop(node: Arc<Inner>, mut incoming: mpsc::Receiver<Authenticate
         };
         let handler = node.clone();
         node.tasks.spawn(async move {
-            let mut link = Link::new(session);
-            // The losing half of a transport race closes without a word.
-            if let Ok(Ok(ControlFrame::Open(intent))) =
-                tokio::time::timeout(OPEN_TIMEOUT, link.recv()).await
-            {
-                admit(&handler, link, intent).await;
-            }
+            greet(&handler, Link::new(session)).await;
         });
+    }
+}
+
+/// [`greet`] as a task of its own; boxed because `greet` starts it itself.
+fn greet_boxed(node: Arc<Inner>, link: Link) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move { greet(&node, link).await })
+}
+
+/// Waits until a new connection says what it is for.
+async fn greet(node: &Arc<Inner>, mut link: Link) {
+    // The losing half of a transport race closes without a word.
+    while let Ok(Ok(frame)) = tokio::time::timeout(OPEN_TIMEOUT, link.recv()).await {
+        match frame {
+            ControlFrame::Open(intent) => return admit(node, link, intent).await,
+            ControlFrame::DialMe { addrs, nonce } if !link.lan_blocked => {
+                let peer = link.peer.device_id;
+                match node.router.connect_back(peer, &addrs, node.lanes()).await {
+                    Ok(session) => {
+                        let reversed = Link::new(session);
+                        let hello = ControlFrame::Open(Intent::Reverse { nonce });
+                        if reversed.send(hello).await.is_ok() {
+                            // From here on like any connection the peer opened.
+                            node.tasks.spawn(greet_boxed(node.clone(), reversed));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "cannot connect back either");
+                        link.lan_blocked = true;
+                        let _ = link.send(ControlFrame::DialFailed).await;
+                    }
+                }
+            }
+            _ => return,
+        }
     }
 }
 
@@ -1123,6 +1344,26 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
                 None => return refuse(link, "nothing is shared under this ticket or code").await,
             }
         }
+        Intent::Reverse { nonce } => {
+            let waiting = lock(&node.shares).reverse.remove(&nonce);
+            if let Some((expected, answer)) = waiting
+                && expected == peer
+            {
+                let _ = answer.send(link);
+            }
+            return;
+        }
+        Intent::Assist { transfer_id } => {
+            let running = node.all_transfers().into_iter().find(|transfer| {
+                *lock(&transfer.wire_id) == Some(transfer_id)
+                    && transfer.peer_id() == Some(peer)
+                    && transfer.state() == TransferState::Transferring
+            });
+            if let Some(transfer) = running {
+                let _ = transfer.assists.0.try_send(link);
+            }
+            return;
+        }
     };
     if transfer.peer_id().is_some_and(|bound| bound != peer) {
         return refuse(link, "already in use by another device").await;
@@ -1168,8 +1409,11 @@ async fn confirm_completed(transfer: &Transfer, mut link: Link) {
         for index in 0..received.len() {
             received.insert(index);
         }
-        link.send(ControlFrame::TransferAccept { transfer_id })
-            .await?;
+        link.send(ControlFrame::TransferAccept {
+            transfer_id,
+            block_size: transfer.stats.block_size.load(Ordering::Relaxed),
+        })
+        .await?;
         link.send(ControlFrame::BitSetSync { received }).await?;
         while !matches!(link.recv().await?, ControlFrame::Complete { .. }) {}
         link.send(ControlFrame::Complete { root }).await

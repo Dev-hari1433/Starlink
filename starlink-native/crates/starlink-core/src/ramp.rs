@@ -1,0 +1,305 @@
+//! Finds out how many lanes a local network really benefits from.
+//!
+//! Every transfer starts with two TCP lanes. More are added one step at a time
+//! and kept only if the whole transfer became clearly faster, because on Wi-Fi
+//! additional lanes soon compete with each other for the same air time.
+
+use std::time::{Duration, Instant};
+
+pub(crate) const FIRST_LANES: usize = 2;
+const STEP: usize = 2;
+/// A step must bring more than this.
+const GAIN: f64 = 1.15;
+/// Lanes are added only while the network answers this fast: a longer round
+/// trip means that its queues are full already.
+const QUICK: Duration = Duration::from_millis(10);
+/// A speed is measured over at least this time...
+const MIN_WINDOW: Duration = Duration::from_millis(100);
+/// ...and this much data, or this long.
+const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const WINDOW: Duration = Duration::from_secs(1);
+/// Pause after a step that did not help. Doubles every time.
+const REST: Duration = Duration::from_secs(10);
+/// Above this share of lost data, ordinary TCP cannot fill a Wi-Fi link,
+/// however many lanes it has.
+const LOSSY: f64 = 0.0005;
+/// QUIC lanes that multiply the speed by this carry the data alone.
+const TAKEOVER: f64 = 2.0;
+/// QUIC needs less time than that to show what it can do.
+const ASSIST_WINDOW: Duration = Duration::from_millis(500);
+/// The loss rate is known after this time.
+const LOSS_WINDOW: Duration = Duration::from_millis(200);
+/// How long a requested QUIC connection may take.
+const ASSIST_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// What the sender should do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Let this many TCP lanes work. None, once QUIC took over.
+    Lanes(usize),
+    /// Open a QUIC connection next to TCP, then call [`Ramp::assisted`].
+    RequestAssist,
+    /// Let the QUIC lanes rest; they did not help.
+    DropAssist,
+}
+
+/// The network as seen during one observation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct View {
+    /// Payload bytes sent so far, over all lanes.
+    pub bytes: u64,
+    pub rtt: Option<Duration>,
+    /// Lost share of the data that TCP sent, 0 to 1.
+    pub loss: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    /// Measuring the current setup.
+    Steady,
+    /// Two more lanes on trial, against this speed.
+    MoreLanes(f64),
+    /// Waiting for the QUIC connection since this moment.
+    Requested(Instant, f64),
+    /// QUIC lanes on trial, against this speed.
+    Assist(f64),
+    /// QUIC turned out so much faster that TCP would only hold it up: its
+    /// lanes would still be busy with their last blocks when all else is done.
+    QuicOnly,
+}
+
+#[derive(Debug)]
+pub(crate) struct Ramp {
+    lanes: usize,
+    max_lanes: usize,
+    may_assist: bool,
+    phase: Phase,
+    window: (Instant, u64),
+    /// More lanes did not help last time.
+    enough_lanes: bool,
+    rest: Duration,
+    resting_until: Option<Instant>,
+}
+
+impl Ramp {
+    pub fn new(now: Instant, max_lanes: usize, may_assist: bool) -> Self {
+        Self {
+            lanes: FIRST_LANES.min(max_lanes),
+            max_lanes,
+            may_assist,
+            phase: Phase::Steady,
+            window: (now, 0),
+            enough_lanes: false,
+            rest: REST,
+            resting_until: None,
+        }
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    /// Starts measuring afresh, for example after a pause.
+    pub fn restart(&mut self, now: Instant, bytes: u64) {
+        self.window = (now, bytes);
+    }
+
+    /// The QUIC lanes work from now on.
+    pub fn assisted(&mut self, now: Instant, bytes: u64) {
+        if let Phase::Requested(_, before) = self.phase {
+            self.phase = Phase::Assist(before);
+            self.restart(now, bytes);
+        }
+    }
+
+    /// Called often; answers when something should change.
+    pub fn observe(&mut self, now: Instant, view: View) -> Option<Step> {
+        let (since, from) = self.window;
+        let elapsed = now.saturating_duration_since(since);
+        let moved = view.bytes.saturating_sub(from);
+        if self.phase == Phase::QuicOnly {
+            return None;
+        }
+        if let Phase::Requested(asked, _) = self.phase {
+            if now.saturating_duration_since(asked) > ASSIST_TIMEOUT {
+                self.may_assist = false;
+                self.phase = Phase::Steady;
+                self.restart(now, view.bytes);
+            }
+            return None;
+        }
+        let lossy = view.loss > LOSSY;
+        if lossy && self.may_assist && self.phase == Phase::Steady && elapsed >= LOSS_WINDOW {
+            self.restart(now, view.bytes);
+            self.phase = Phase::Requested(now, moved as f64 / elapsed.as_secs_f64());
+            return Some(Step::RequestAssist);
+        }
+        let enough = match self.phase {
+            Phase::Assist(_) => ASSIST_WINDOW,
+            _ => WINDOW,
+        };
+        if elapsed < MIN_WINDOW || (moved < WINDOW_BYTES && elapsed < enough) {
+            return None;
+        }
+        self.restart(now, view.bytes);
+        let speed = moved as f64 / elapsed.as_secs_f64();
+        match self.phase {
+            Phase::MoreLanes(before) if speed > before * GAIN => {
+                self.phase = Phase::Steady;
+                self.next(now, speed, view)
+            }
+            Phase::MoreLanes(_) => {
+                self.phase = Phase::Steady;
+                self.enough_lanes = true;
+                self.lanes -= STEP.min(self.lanes - 1);
+                Some(Step::Lanes(self.lanes))
+            }
+            Phase::Assist(before) => {
+                self.phase = Phase::Steady;
+                // One connection is enough; it is not asked for again.
+                self.may_assist = false;
+                if speed > before * TAKEOVER {
+                    self.phase = Phase::QuicOnly;
+                    self.lanes = 0;
+                    return Some(Step::Lanes(0));
+                }
+                (speed <= before * GAIN).then_some(Step::DropAssist)
+            }
+            Phase::Steady | Phase::Requested(..) | Phase::QuicOnly => self.next(now, speed, view),
+        }
+    }
+
+    fn next(&mut self, now: Instant, speed: f64, view: View) -> Option<Step> {
+        if moved_nothing(speed) || self.resting_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        if self.resting_until.take().is_some() {
+            self.enough_lanes = false;
+        }
+        // Lanes that recover from losses leave room for others.
+        let quick = view.loss > LOSSY || view.rtt.is_none_or(|rtt| rtt < QUICK);
+        if self.lanes < self.max_lanes && quick && !self.enough_lanes {
+            self.lanes = (self.lanes + STEP).min(self.max_lanes);
+            self.phase = Phase::MoreLanes(speed);
+            return Some(Step::Lanes(self.lanes));
+        }
+        self.resting_until = Some(now + self.rest);
+        self.rest *= 2;
+        None
+    }
+}
+
+fn moved_nothing(speed: f64) -> bool {
+    speed < 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `ramp` for `seconds` on a network whose speed in MB/s depends on
+    /// the lanes, and returns every step.
+    struct Simulation {
+        now: Instant,
+        bytes: u64,
+        ramp: Ramp,
+        rtt: Duration,
+        loss: f64,
+        quic: bool,
+    }
+
+    impl Simulation {
+        fn new(max_lanes: usize, rtt_ms: u64, loss: f64) -> Self {
+            let now = Instant::now();
+            Self {
+                now,
+                bytes: 0,
+                ramp: Ramp::new(now, max_lanes, true),
+                rtt: Duration::from_millis(rtt_ms),
+                loss,
+                quic: false,
+            }
+        }
+
+        fn run(&mut self, seconds: u64, speed: impl Fn(usize, bool) -> u64) -> Vec<Step> {
+            let mut steps = Vec::new();
+            for _ in 0..seconds * 20 {
+                self.now += Duration::from_millis(50);
+                self.bytes += speed(self.ramp.lanes(), self.quic) * 50_000;
+                let view = View {
+                    bytes: self.bytes,
+                    rtt: Some(self.rtt),
+                    loss: self.loss,
+                };
+                if let Some(step) = self.ramp.observe(self.now, view) {
+                    match step {
+                        Step::RequestAssist => {
+                            self.quic = true;
+                            self.ramp.assisted(self.now, self.bytes);
+                        }
+                        Step::DropAssist => self.quic = false,
+                        Step::Lanes(_) => {}
+                    }
+                    steps.push(step);
+                }
+            }
+            steps
+        }
+    }
+
+    #[test]
+    fn fast_ethernet_gets_all_lanes_within_a_moment() {
+        let mut ethernet = Simulation::new(6, 1, 0.0);
+        let steps = ethernet.run(1, |lanes, _| 500 * lanes as u64);
+        assert_eq!(steps, [Step::Lanes(4), Step::Lanes(6)]);
+    }
+
+    #[test]
+    fn wifi_keeps_two_lanes_and_tries_again_rarely() {
+        let mut wifi = Simulation::new(6, 3, 0.0);
+        let steps = wifi.run(9, |_, _| 50);
+        assert_eq!(steps, [Step::Lanes(4), Step::Lanes(2)]);
+        let steps = wifi.run(60, |_, _| 50);
+        assert_eq!(steps.len(), 4, "{steps:?}");
+        // Full queues: not even a trial.
+        assert_eq!(Simulation::new(6, 25, 0.0).run(20, |_, _| 50), []);
+    }
+
+    #[test]
+    fn a_lossy_network_gets_help_from_quic() {
+        let mut lossy = Simulation::new(6, 10, 0.003);
+        let speed = |_, quic| if quic { 50 } else { 9 };
+        let steps = lossy.run(5, speed);
+        assert_eq!(steps, [Step::RequestAssist, Step::Lanes(0)]);
+        assert!(lossy.quic);
+        // The disk is the limit: QUIC changes nothing and rests again.
+        let mut useless = Simulation::new(6, 10, 0.003);
+        let steps = useless.run(5, |_, _| 9);
+        assert_eq!(steps[..2], [Step::RequestAssist, Step::DropAssist]);
+    }
+
+    #[test]
+    fn a_lossy_network_without_quic_gets_more_lanes() {
+        let mut lossy = Simulation::new(6, 10, 0.003);
+        lossy.ramp.may_assist = false;
+        let steps = lossy.run(5, |lanes, _| 9 * lanes as u64);
+        assert_eq!(steps, [Step::Lanes(4), Step::Lanes(6)]);
+    }
+
+    #[test]
+    fn an_unanswered_request_is_given_up() {
+        let now = Instant::now();
+        let mut ramp = Ramp::new(now, 2, true);
+        let view = |bytes| View {
+            bytes,
+            rtt: None,
+            loss: 0.01,
+        };
+        let at = |secs| now + Duration::from_secs(secs);
+        assert_eq!(ramp.observe(at(1), view(1000)), Some(Step::RequestAssist));
+        assert_eq!(ramp.observe(at(5), view(5000)), None);
+        for second in 8..30 {
+            assert_eq!(ramp.observe(at(second), view(second * 1000)), None);
+        }
+    }
+}
