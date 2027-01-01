@@ -1188,6 +1188,10 @@ async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
                 SessionEnd::Lost(reason) if next.is_none() => tokio::select! {
                     biased;
                     () = transfer.cancel.cancelled() => SessionEnd::Cancelled,
+                    Some(newer) = inbound.recv() => {
+                        next = Some(newer);
+                        SessionEnd::Lost(reason)
+                    }
                     last = link.last_word() => match last {
                         Some(ControlFrame::Cancel) => SessionEnd::PeerCancelled,
                         Some(ControlFrame::Error { message }) => {

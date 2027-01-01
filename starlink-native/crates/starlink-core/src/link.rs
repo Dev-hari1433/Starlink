@@ -9,15 +9,20 @@ use std::{
 };
 
 use starlink_protocol::{ControlFrame, PeerAuth};
-use starlink_transport::{AuthenticatedSession, ControlRx, ControlTx, TransportSession};
+use starlink_transport::{
+    AuthenticatedSession, ControlRx, ControlTx, TransportKind, TransportSession,
+};
 use tokio::{sync::mpsc, task::JoinSet};
 
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// A peer that sends nothing, neither heartbeats nor file data, for this long
 /// is gone.
 const LIVENESS: Duration = Duration::from_secs(10);
-/// How long a closing side waits for its last message to be taken.
+/// How long a closing side waits for its last message to be taken, and the
+/// other side for that message, on top of a few round trips.
 const LINGER: Duration = Duration::from_millis(300);
+/// A slow relay holds back everything for seconds when its queue is full.
+const MAX_LINGER: Duration = Duration::from_secs(8);
 
 /// The connection ended before the transfer did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,14 @@ impl Link {
         }
     }
 
+    fn linger(&self) -> Duration {
+        if self.session.path().kind == TransportKind::QuicRelay {
+            return MAX_LINGER;
+        }
+        let rtt = Duration::from_micros(self.rtt_us.load(Ordering::Relaxed));
+        (LINGER + 3 * rtt).min(MAX_LINGER)
+    }
+
     pub async fn send(&self, frame: ControlFrame) -> Result<(), Lost> {
         self.outgoing
             .send(Outgoing::Frame(frame))
@@ -125,6 +138,7 @@ impl Link {
     /// Looks for a goodbye after the connection seemed to break. A peer that
     /// cancels closes its data lanes while the message is still on its way.
     pub async fn last_word(&mut self) -> Option<ControlFrame> {
+        let linger = self.linger();
         let search = async {
             loop {
                 match self.recv().await {
@@ -136,11 +150,16 @@ impl Link {
                 }
             }
         };
-        tokio::time::timeout(LINGER, search).await.ok().flatten()
+        tokio::time::timeout(linger, search).await.ok().flatten()
     }
 
     /// Sends a last message, gives the peer a moment to take it, and closes.
     pub async fn close_with(mut self, last: Option<ControlFrame>) {
+        let linger = if last.is_some() {
+            self.linger()
+        } else {
+            LINGER
+        };
         let goodbye = async {
             if let Some(frame) = last {
                 let _ = self.send(frame).await;
@@ -148,7 +167,7 @@ impl Link {
             let _ = self.outgoing.send(Outgoing::Finish).await;
             while self.incoming.recv().await.is_some() {}
         };
-        let _ = tokio::time::timeout(LINGER, goodbye).await;
+        let _ = tokio::time::timeout(linger, goodbye).await;
     }
 }
 

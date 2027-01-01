@@ -155,8 +155,11 @@ impl Controller for Adaptive {
     }
 
     fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {
-        self.losses.advance(now);
-        self.losses.current.0 += u64::from(bytes);
+        // Next to instant paths are limited by the processor: nothing extra.
+        if self.stage != Stage::Instant {
+            self.losses.advance(now);
+            self.losses.current.0 += u64::from(bytes);
+        }
         self.inner.on_packet_sent(now, bytes, pn);
     }
 
@@ -195,7 +198,9 @@ impl Controller for Adaptive {
     ) {
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
-        if let Some(estimate) = self.inner.metrics().bandwidth_estimate {
+        if self.stage != Stage::Instant
+            && let Some(estimate) = self.inner.metrics().bandwidth_estimate
+        {
             self.best.update(now, estimate);
         }
     }

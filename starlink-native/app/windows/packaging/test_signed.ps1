@@ -6,12 +6,14 @@
 #>
 $ErrorActionPreference = 'Stop'
 $work = (New-Item (Join-Path $env:TEMP "starlink-signed-$PID") -ItemType Directory).FullName
-$certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Starlink test' `
+$created = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Starlink test' `
   -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+# PowerShell 7 gets only a copy of the properties from the line above.
+$certificate = Get-Item "Cert:\CurrentUser\My\$($created.Thumbprint)"
 $password = [guid]::NewGuid().ToString()
 $secure = ConvertTo-SecureString $password -AsPlainText -Force
-$null = Export-PfxCertificate $certificate "$work\test.pfx" -Password $secure
-$null = Export-Certificate $certificate "$work\test.cer"
+$null = Export-PfxCertificate -Cert $certificate.PSPath -FilePath "$work\test.pfx" -Password $secure
+[IO.File]::WriteAllBytes("$work\test.cer", $certificate.RawData)
 Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
 $null = Import-Certificate "$work\test.cer" -CertStoreLocation Cert:\LocalMachine\Root
 try {

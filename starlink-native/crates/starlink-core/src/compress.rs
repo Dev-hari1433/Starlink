@@ -9,7 +9,7 @@ use crate::transfer::lock;
 /// Bytes of the length that precedes a compressed block.
 pub(crate) const PREFIX: usize = 4;
 /// Compressed at first, to find out cheaply whether the rest is worth it.
-const SAMPLE: usize = 64 * 1024;
+const SAMPLE: usize = 16 * 1024;
 /// A block must shrink by at least 15 percent.
 const WORTH_PERCENT: usize = 85;
 
