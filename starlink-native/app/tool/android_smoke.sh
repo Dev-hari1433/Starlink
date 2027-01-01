@@ -14,7 +14,7 @@ alive() {
 }
 
 adb logcat -c
-flutter test integration_test -d emulator-5554 || {
+flutter test integration_test -d emulator-5554 --no-dds || {
   adb logcat -d | grep -iE "AndroidRuntime|DEBUG  |starlink|flutter" | tail -80
   exit 1
 }
