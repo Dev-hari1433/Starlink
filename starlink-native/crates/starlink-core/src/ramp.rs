@@ -1,6 +1,6 @@
 //! Finds out how many lanes a local network really benefits from.
 //!
-//! Every transfer starts with two TCP lanes. More are added one step at a time
+//! Every transfer starts with two TCP lanes, or four on a cable. More are added one step at a time
 //! and kept only if the whole transfer became clearly faster, because on Wi-Fi
 //! additional lanes soon compete with each other for the same air time.
 
@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 pub(crate) const FIRST_LANES: usize = 2;
 const STEP: usize = 2;
+/// On a cable, or within one device, nothing competes for air time. There, this
+/// many lanes work from the start, and more only cost processor time.
+pub(crate) const CABLE_LANES: usize = 4;
+/// No Wi-Fi answers this fast.
+const CABLE_RTT: Duration = Duration::from_micros(500);
 /// A step must bring more than this.
 const GAIN: f64 = 1.15;
 /// Lanes are added only while the network answers this fast: a longer round
@@ -114,6 +119,15 @@ impl Ramp {
 
     /// Called often; answers when something should change.
     pub fn observe(&mut self, now: Instant, view: View) -> Option<Step> {
+        if self.phase == Phase::Steady
+            && self.lanes < CABLE_LANES.min(self.max_lanes)
+            && view.rtt.is_some_and(|rtt| rtt < CABLE_RTT)
+        {
+            self.lanes = CABLE_LANES.min(self.max_lanes);
+            self.max_lanes = self.lanes;
+            self.restart(now, view.bytes);
+            return Some(Step::Lanes(self.lanes));
+        }
         let (since, from) = self.window;
         let elapsed = now.saturating_duration_since(since);
         let moved = view.bytes.saturating_sub(from);
@@ -252,6 +266,14 @@ mod tests {
         let mut ethernet = Simulation::new(6, 1, 0.0);
         let steps = ethernet.run(1, |lanes, _| 500 * lanes as u64);
         assert_eq!(steps, [Step::Lanes(4), Step::Lanes(6)]);
+    }
+
+    #[test]
+    fn a_cable_gets_four_lanes_at_once_and_no_trials() {
+        let mut cable = Simulation::new(6, 0, 0.0);
+        let steps = cable.run(30, |lanes, _| 1000 * lanes as u64);
+        assert_eq!(steps, [Step::Lanes(4)]);
+        assert_eq!(Simulation::new(2, 0, 0.0).run(30, |_, _| 1000), []);
     }
 
     #[test]

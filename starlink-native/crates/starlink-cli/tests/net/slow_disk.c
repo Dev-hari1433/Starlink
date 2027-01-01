@@ -1,5 +1,7 @@
 /* Makes every file behave like the storage of a cheap phone: 100 MB/s, and up
  * to 80 ms for a flush, during which nothing else can be written.
+ * It stands in for the disk of this computer, whose own flushes are skipped:
+ * they would be added on top, and data in the system's cache survives a kill.
  * Loaded into the program under test with LD_PRELOAD. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -59,12 +61,14 @@ ssize_t pwrite(int fd, const void *data, size_t len, off_t at) {
 
 int fsync(int fd) {
   REAL(fsync);
-  if (is_file(fd)) occupy(flush_time());
-  return real(fd);
+  if (!is_file(fd)) return real(fd);
+  occupy(flush_time());
+  return 0;
 }
 
 int fdatasync(int fd) {
   REAL(fdatasync);
-  if (is_file(fd)) occupy(flush_time());
-  return real(fd);
+  if (!is_file(fd)) return real(fd);
+  occupy(flush_time());
+  return 0;
 }

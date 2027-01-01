@@ -23,7 +23,7 @@ use crate::{
     compress::is_packed,
     link::Link,
     node::Inner,
-    ramp::{Ramp, Step, View},
+    ramp::{CABLE_LANES, Ramp, Step, View},
     transfer::{Route, SessionEnd, Transfer, lock, unpaused},
 };
 
@@ -198,8 +198,9 @@ async fn session(
 
     let over_tcp = link.session.path().kind == TransportKind::LanTcp;
     let max_lanes = node.lanes();
-    // The same amount of data read ahead, whatever the block size.
-    let readers = (max_lanes + EXTRA_READERS)
+    // The same amount of data read ahead, whatever the block size. More than
+    // the fastest case needs would only push useful data out of the CPU's cache.
+    let readers = (max_lanes.min(CABLE_LANES) + EXTRA_READERS)
         * if plan.block_size() < LARGE_BLOCK {
             2
         } else {

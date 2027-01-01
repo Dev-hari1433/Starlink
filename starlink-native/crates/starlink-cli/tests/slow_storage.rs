@@ -10,6 +10,7 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +20,12 @@ use starlink_cli::bench::random_file;
 const MIB: u64 = 1024 * 1024;
 /// What `slow_disk.c` allows, in bytes per second.
 const DISK: f64 = 100e6;
+
+/// One test at a time, so that they do not slow each other down.
+fn alone() -> MutexGuard<'static, ()> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn starlink(name: &str, dir: &Path) -> Command {
     let binary =
@@ -86,6 +93,7 @@ fn free_port() -> u16 {
 }
 
 fn slow_disk_is_the_only_limit(mode: &str) {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let disk = slow_disk(dir);
@@ -120,6 +128,7 @@ fn slow_disk_is_the_only_limit_over_quic() {
 
 #[test]
 fn killed_on_a_slow_disk_it_resumes_and_loses_nothing() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let disk = slow_disk(dir);
