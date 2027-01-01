@@ -42,11 +42,60 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: starlink-native
-      - run: cargo fmt --all --check
+      - run: cargo fmt --all -- --check
         if: runner.os == 'Linux'
-      - run: cargo test --workspace --release -- --nocapture
+      - name: All tests
+        run: cargo test --workspace --release -- --nocapture
+      - name: All tests, a second time in a row
+        run: cargo test --workspace --release -- --nocapture
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --release -- -D warnings
+
+  # Simulated Wi-Fi, 5G and a slow phone disk, then top speed on this machine.
+  speed:
+    name: Speed on real-world networks and disks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: starlink-native
+      - run: cargo test --release -p starlink-cli --no-run
+      - name: Wi-Fi at 85% and 5G at 80% of the link
+        shell: bash
+        run: |
+          sudo modprobe tun || true
+          sudo -E "$(which cargo)" test --release -p starlink-cli --test real_network \
+            -- --ignored --nocapture --test-threads 1 2>&1 | tee network.log
+      - name: A slow disk at 90%, and resuming after a crash
+        shell: bash
+        run: cargo test --release -p starlink-cli --test slow_storage -- --nocapture --test-threads 1 2>&1 | tee storage.log
+      - name: Top speed
+        shell: bash
+        run: |
+          cargo build --release -p starlink-cli
+          target/release/starlink bench --size-mb 1024 --transport all --disk | tee bench.log
+      - if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          { echo '```'; grep -hE ' of the link| MB/s' network.log storage.log || true
+            cat bench.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  relay:
+    name: Relay server kit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck relay/iroh-relay/*.sh app/tool/*.sh
+      - name: Tune the kernel as on a real server
+        run: |
+          sudo relay/iroh-relay/tune-linux-bbr.sh
+          test "$(sysctl -n net.ipv4.tcp_congestion_control)" = bbr
+      - name: Start the whole server and check every part
+        run: sudo relay/iroh-relay/test.sh
 
   # The relay test, then a real transfer between two machines behind NAT.
   internet-receive:
@@ -63,7 +112,7 @@ jobs:
           workspaces: starlink-native
       - run: cargo build --release -p starlink-cli
       - run: target/release/starlink doctor
-      - run: cargo test --release -p starlink-cli -- --ignored --nocapture
+      - run: cargo test --release -p starlink-cli --test e2e -- --ignored --nocapture
       - name: Start the receiver
         shell: bash
         run: |
@@ -134,10 +183,10 @@ jobs:
       matrix:
         include:
           - { target: linux, os: ubuntu-latest, output: "build/linux/x64/release/bundle" }
-          - { target: windows, os: windows-latest, output: "build/windows/x64/runner/Release" }
+          - { target: windows, os: windows-latest, output: "build/windows/x64/runner/Release", packages: "build/windows/packages/*.*" }
           - { target: macos, os: macos-15-intel, output: "" }
           - { target: ios, os: macos-15-intel, output: "" }
-          - { target: apk, os: ubuntu-latest, output: "build/app/outputs/flutter-apk/app-release.apk" }
+          - { target: apk, os: ubuntu-latest, output: "build/app/outputs/flutter-apk/app-release.apk", packages: build/packages }
     defaults:
       run:
         working-directory: starlink-native/app
@@ -184,6 +233,19 @@ jobs:
         if: matrix.target == 'windows' || matrix.target == 'macos'
         run: flutter test integration_test -d ${{ matrix.target }}
       - run: flutter build ${{ matrix.target }} --release ${{ matrix.target == 'ios' && '--no-codesign' || '' }}
+        env: &android_key
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: The smaller APK for today's phones, and the bundle for Google Play
+        if: matrix.target == 'apk'
+        env: *android_key
+        run: |
+          flutter build apk --release --split-per-abi --target-platform android-arm64 \
+            -P force-version-code-ignoring-abi=true
+          flutter build appbundle --release
+          tool/android_check.sh build/packages
       - name: The Windows release is complete and starts
         if: matrix.target == 'windows'
         shell: pwsh
@@ -196,6 +258,37 @@ jobs:
           Start-Sleep 15
           if ($app.HasExited) { throw "the app stopped with code $($app.ExitCode)" }
           Stop-Process -Id $app.Id
+      - name: Installer, MSIX and ZIP, signed if there is a certificate
+        if: matrix.target == 'windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_SUBJECT: ${{ vars.AZURE_SIGNING_SUBJECT }}
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_NAME: ${{ vars.MSIX_PUBLISHER_NAME }}
+        run: |
+          if ($env:AZURE_CLIENT_ID) {
+            $to = "$env:RUNNER_TEMP\signing-client"
+            Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg' -OutFile "$to.zip"
+            Expand-Archive "$to.zip" $to
+            $dlib = Get-ChildItem $to -Recurse -Filter Azure.CodeSigning.Dlib.dll | Where-Object FullName -Like '*x64*' | Select-Object -First 1
+            $env:AZURE_SIGNING_DLIB = $dlib.FullName
+          }
+          windows/packaging/package.ps1
+      # The same again with a throwaway certificate, so that signing itself and
+      # the installed packages are tested on every run.
+      - name: Sign, install, update and remove the packages
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: windows/packaging/test_signed.ps1
       - if: matrix.target == 'apk'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -222,5 +315,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: starlink-${{ matrix.target }}
-          path: starlink-native/app/${{ matrix.output }}
+          path: starlink-native/app/${{ matrix.packages || matrix.output }}
           retention-days: 14

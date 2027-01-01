@@ -8,6 +8,19 @@ abstract final class ExplorerMenu {
     r'HKCU\Software\Classes\Directory\shell\Starlink',
   ];
 
+  /// An app from the Microsoft Store has a registry of its own, which Explorer
+  /// does not read.
+  static bool isPackaged(String executable) =>
+      executable.toLowerCase().contains(r'\windowsapps\');
+
+  static Future<bool> isRegistered() async {
+    for (final key in _keys) {
+      final result = await Process.run('reg', ['query', key]);
+      if (result.exitCode != 0) return false;
+    }
+    return true;
+  }
+
   /// Arguments for `reg.exe`, one list per call.
   static List<List<String>> registerCommands(String executable) => [
     for (final key in _keys) ...[

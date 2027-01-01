@@ -12,4 +12,6 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+# Public on purpose, and only for builds outside the store.
+!app/dev-release.keystore
 .kotlin/

@@ -57,6 +57,18 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# The program itself must start even when its libraries are missing, to say so:
+# see runner/launch_check.cpp. It therefore brings its own C++ runtime, and loads
+# every library only when it first calls it.
+set_target_properties(${BINARY_NAME} flutter_wrapper_app PROPERTIES
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(${BINARY_NAME} PRIVATE "delayimp.lib")
+target_link_options(${BINARY_NAME} PRIVATE "/DELAYLOAD:flutter_windows.dll")
+foreach(plugin ${FLUTTER_PLUGIN_LIST})
+  target_link_options(${BINARY_NAME} PRIVATE
+    "/DELAYLOAD:$<TARGET_FILE_NAME:${plugin}_plugin>")
+endforeach()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
@@ -112,3 +124,16 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# What launch_check.cpp looks for. Comes last, so that everything is in place.
+install(CODE "
+  file(GLOB libraries RELATIVE \"${INSTALL_BUNDLE_LIB_DIR}\"
+    \"${INSTALL_BUNDLE_LIB_DIR}/*.dll\")
+  list(APPEND libraries \"data/icudtl.dat\" \"data/flutter_assets/AssetManifest.bin\")
+  if(EXISTS \"${INSTALL_BUNDLE_DATA_DIR}/app.so\")
+    list(APPEND libraries \"data/app.so\")
+  endif()
+  list(JOIN libraries \"\\n\" names)
+  string(REPLACE \"/\" \"\\\\\" names \"\${names}\")
+  file(WRITE \"${INSTALL_BUNDLE_DATA_DIR}/files.txt\" \"\${names}\\n\")
+  " COMPONENT Runtime)

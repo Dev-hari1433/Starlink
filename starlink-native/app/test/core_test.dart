@@ -9,6 +9,7 @@ import 'package:starlink_app/core/format.dart';
 import 'package:starlink_app/core/single_instance.dart';
 import 'package:starlink_app/core/theme.dart';
 import 'package:starlink_app/core/ticket.dart';
+import 'package:starlink_app/core/windows_state.dart';
 import 'package:starlink_app/src/rust/api/types.dart';
 
 double contrast(Color a, Color b) {
@@ -98,6 +99,39 @@ void main() {
       commands.map((command) => command[command.length - 2]),
       contains(r'"C:\My Apps\starlink.exe" "%1"'),
     );
+  });
+
+  test('apps from the Store do not touch the registry of Explorer', () {
+    const store =
+        r'C:\Program Files\WindowsApps\Starlink_1.0.0.0_x64__abc\starlink_app.exe';
+    expect(ExplorerMenu.isPackaged(store), isTrue);
+    expect(
+      ExplorerMenu.isPackaged(
+        r'C:\Users\a\AppData\Local\Programs\Starlink\starlink_app.exe',
+      ),
+      isFalse,
+    );
+  });
+
+  test('Windows state moves to the local folder once', () async {
+    expect(WindowsState.locate({}), isNull);
+    final root = await Directory.systemTemp.createTemp('starlink-state');
+    addTearDown(() => root.delete(recursive: true));
+    final old = Directory('${root.path}/roaming');
+    await Directory('${old.path}/engine').create(recursive: true);
+    await File('${old.path}/engine/identity').writeAsString('me');
+    await File('${old.path}/shared_preferences.json').writeAsString('{}');
+
+    final state = WindowsState(Directory('${root.path}/Starlink'));
+    await state.adopt(old);
+    final identity = File('${state.engine.path}/identity');
+    expect(await identity.readAsString(), 'me');
+    expect(File('${state.preferences.fileName}.json').existsSync(), isTrue);
+
+    await identity.writeAsString('newer');
+    await Directory('${old.path}/engine').create();
+    await state.adopt(old);
+    expect(await identity.readAsString(), 'newer');
   });
 
   test('a second start hands over its files', () async {

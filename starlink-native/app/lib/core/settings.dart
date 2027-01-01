@@ -18,8 +18,10 @@ class AppSettings {
   static Future<AppSettings> load({
     required String defaultName,
     required String defaultDir,
+    SharedPreferencesOptions storage = const SharedPreferencesOptions(),
   }) async => AppSettings(
     await SharedPreferencesWithCache.create(
+      sharedPreferencesOptions: storage,
       cacheOptions: const SharedPreferencesWithCacheOptions(),
     ),
     defaultName: defaultName,

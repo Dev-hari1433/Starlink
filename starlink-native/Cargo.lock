@@ -3737,7 +3737,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "starlink-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "lz4_flex",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-discovery"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3796,7 +3796,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-ffi"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "flutter_rust_bridge",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -3824,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-rendezvous"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-storage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -3853,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "starlink-transport"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",

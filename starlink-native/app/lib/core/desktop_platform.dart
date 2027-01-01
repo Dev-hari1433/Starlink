@@ -27,7 +27,9 @@ class DesktopPlatform extends SharedPlatform {
   @override
   bool get canScan => Platform.isMacOS;
   @override
-  bool get hasExplorerMenu => Platform.isWindows;
+  bool get hasExplorerMenu =>
+      Platform.isWindows &&
+      !ExplorerMenu.isPackaged(Platform.resolvedExecutable);
   @override
   bool get isInForeground =>
       (_window?.isVisible ?? false) && (_window?.isFocused ?? false);
