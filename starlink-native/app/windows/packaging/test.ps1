@@ -31,6 +31,9 @@ function Test-Explanation([string]$Program, [string]$Title, [string]$What) {
     if ($seen) { break }
   }
   Stop-Process $process -Force -ErrorAction Ignore
+  # Windows keeps the file locked until the process is really gone.
+  $null = $process.WaitForExit(10000)
+  Start-Sleep 1
   Assert ($seen -eq $Title) "$What (window: '$seen')"
 }
 $archive = 'Starlink is still inside a compressed file'
@@ -69,6 +72,9 @@ $desktop = [Environment]::GetFolderPath('Desktop') + '\Starlink.lnk'
 Stop-App
 Invoke-Setup "$Packages\Starlink-Setup-x64.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
 Assert (Test-Path "$installed\$exe") 'the app is installed for this user'
+if ($Certificate) {
+  Assert ((Get-AuthenticodeSignature "$installed\unins000.exe").Status -eq 'Valid') 'the uninstaller is signed, too'
+}
 Assert ((Test-Path $shortcut) -and (Test-Path $desktop)) 'both shortcuts exist'
 Assert ((Get-ItemProperty "$menu\command").'(default)' -eq "`"$installed\$exe`" `"%1`"") 'Explorer offers "Send with Starlink"'
 $null = Start-Process "$installed\$exe"
