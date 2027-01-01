@@ -4,6 +4,9 @@
 //!
 //! TCP runs with CUBIC, the default of Windows, Android, macOS and Linux.
 //!
+//! Set `TMPDIR` to a folder in memory where the disk is slow: a final flush
+//! counts as part of the transfer.
+//!
 //! Needs root and `ip`, therefore ignored by default:
 //! `sudo -E $(which cargo) test --release -p starlink-cli --test real_network -- --ignored --nocapture`
 #![cfg(target_os = "linux")]

@@ -70,7 +70,8 @@ jobs:
           # Adapters and network namespaces need root, compiling does not.
           test=$(cargo test --release -p starlink-cli --test real_network --no-run \
             --message-format json | jq -r 'select(.executable and .target.name == "real_network").executable')
-          sudo "$test" --ignored --nocapture --test-threads 1 2>&1 | tee network.log
+          # Files stay in memory: the disk of this machine must not count.
+          sudo env TMPDIR=/dev/shm "$test" --ignored --nocapture --test-threads 1 2>&1 | tee network.log
       - name: A slow disk at 90%, and resuming after a crash
         if: ${{ !cancelled() }}
         shell: bash
