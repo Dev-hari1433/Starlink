@@ -141,14 +141,11 @@ class StarlinkTransferService : Service() {
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "starlink:transfer")
                 .apply { acquire() }
         }
-        if (wifiLock == null) {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
+        // Android 14 turns every Wi-Fi lock into the low latency one, which may
+        // lower the throughput. A busy connection keeps the radio awake anyway.
+        if (wifiLock == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             wifiLock = applicationContext.getSystemService(WifiManager::class.java)
-                ?.createWifiLock(mode, "starlink:transfer")
+                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "starlink:transfer")
                 ?.apply { acquire() }
         }
         NetworkLocks.holdDiscovery(this, "service")

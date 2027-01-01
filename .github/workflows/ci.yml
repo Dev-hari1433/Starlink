@@ -189,8 +189,6 @@ jobs:
         include:
           - { target: linux, os: ubuntu-latest, output: "build/linux/x64/release/bundle" }
           - { target: windows, os: windows-latest, output: "build/windows/x64/runner/Release", packages: "build/windows/packages/*.*" }
-          - { target: macos, os: macos-15-intel, output: "" }
-          - { target: ios, os: macos-15-intel, output: "" }
           - { target: apk, os: ubuntu-latest, output: "build/app/outputs/flutter-apk/app-release.apk", packages: build/packages }
     defaults:
       run:
