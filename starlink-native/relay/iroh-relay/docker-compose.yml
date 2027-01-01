@@ -12,7 +12,7 @@ services:
     environment:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CADDYFILE:-./Caddyfile}:/etc/caddy/Caddyfile:ro
       - caddy:/data
 
   relay:
@@ -26,8 +26,6 @@ services:
       CERTIFICATE_DIR: /caddy/caddy/certificates/${CERTIFICATE_ISSUER:-acme-v02.api.letsencrypt.org-directory}
     volumes:
       - caddy:/caddy:ro
-    ulimits:
-      nofile: 1048576
 
   rendezvous:
     build:

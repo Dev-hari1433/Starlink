@@ -5,6 +5,8 @@ set -eu
 
 : "${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}"
 certificates="${CERTIFICATE_DIR:-/certificates}/$RELAY_DOMAIN"
+# [::] also covers IPv4, but fails on servers without IPv6.
+if [ -e /proc/net/if_inet6 ]; then any="[::]"; else any="0.0.0.0"; fi
 
 cat > /tmp/relay.toml <<EOF
 enable_relay = true
@@ -15,8 +17,8 @@ metrics_bind_addr = "127.0.0.1:9090"
 relay_urls = ["https://$RELAY_DOMAIN/"]
 
 [tls]
-https_bind_addr = "[::]:443"
-quic_bind_addr = "[::]:7842"
+https_bind_addr = "$any:443"
+quic_bind_addr = "$any:7842"
 cert_mode = "Reloading"
 manual_cert_path = "$certificates/$RELAY_DOMAIN.crt"
 manual_key_path = "$certificates/$RELAY_DOMAIN.key"

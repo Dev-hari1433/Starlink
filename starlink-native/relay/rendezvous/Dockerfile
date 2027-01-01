@@ -5,11 +5,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY relay relay
-RUN cargo build --release --locked -p starlink-rendezvous \
-    && cp "$(find target/release -maxdepth 1 -name starlink-rendezvous -type f)" /starlink-rendezvous
+RUN cargo build --release --locked -p starlink-rendezvous
 
 # Nothing but the program: no shell, nowhere to write.
 FROM scratch
-COPY --from=build /starlink-rendezvous /starlink-rendezvous
+COPY --from=build /src/target/release/starlink-rendezvous /starlink-rendezvous
 USER 65534:65534
 ENTRYPOINT ["/starlink-rendezvous"]
