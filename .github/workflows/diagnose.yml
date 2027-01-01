@@ -1,0 +1,68 @@
+name: Diagnose the Android emulator test (temporary)
+on:
+  push:
+    branches: [claude/diagnose-android-emulator]
+permissions:
+  contents: read
+jobs:
+  emulator:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: last-good, ref: 20f3f7b }
+          - { name: current, ref: 438b5f4 }
+    defaults:
+      run:
+        working-directory: starlink-native/app
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: git checkout ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: 3.50.4, channel: stable, cache: true }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - run: flutter pub get
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          mkdir -p $RUNNER_TEMP/logs
+          cat > $RUNNER_TEMP/loop.sh <<'S'
+          #!/usr/bin/env bash
+          L=$RUNNER_TEMP/logs
+          adb version | tee $L/version.txt
+          adb logcat -G 16M
+          (while true; do echo "== $(date +%T.%N)"; adb logcat -v threadtime -T 1; sleep 0.3; done) > $L/logcat.txt 2>&1 &
+          (while true; do echo "$(date +%T.%N) $(adb devices | tail -n +2 | tr '\n' ' ') server=$(pgrep -f 'adb.*fork-server' | tr '\n' ' ') mem=$(free -m | awk '/Mem/{print $7}')"; sleep 0.5; done) > $L/devices.txt 2>&1 &
+          for i in 1 2 3 4 5 6; do
+            echo "#### try $i $(date +%T.%N)"
+            timeout 900 flutter test integration_test -d emulator-5554 --no-dds > $L/try$i.txt 2>&1
+            echo "#### try $i exit $?"
+            sleep 5
+          done | tee $L/summary.txt
+          cp /tmp/adb.*.log $L/ 2>/dev/null
+          sudo dmesg | tail -200 > $L/dmesg.txt
+          kill $(jobs -p)
+          true
+          S
+          chmod +x $RUNNER_TEMP/loop.sh
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          working-directory: starlink-native/app
+          script: $RUNNER_TEMP/loop.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.name }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 3
