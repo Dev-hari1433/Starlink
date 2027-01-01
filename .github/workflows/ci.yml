@@ -179,10 +179,10 @@ jobs:
         run: flutter test windows_test
       - name: The whole app, on a virtual screen
         if: matrix.target == 'linux'
-        run: xvfb-run -a dbus-run-session -- flutter test integration_test -d linux --no-dds
+        run: xvfb-run -a dbus-run-session -- flutter test integration_test -d linux
       - name: The whole app
         if: matrix.target == 'windows' || matrix.target == 'macos'
-        run: flutter test integration_test -d ${{ matrix.target }} --no-dds
+        run: flutter test integration_test -d ${{ matrix.target }}
       - run: flutter build ${{ matrix.target }} --release ${{ matrix.target == 'ios' && '--no-codesign' || '' }}
       - name: The Windows release is complete and starts
         if: matrix.target == 'windows'

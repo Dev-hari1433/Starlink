@@ -13,11 +13,23 @@ alive() {
   exit 1
 }
 
-adb logcat -c
-flutter test integration_test -d emulator-5554 --no-dds || {
-  adb logcat -d | grep -iE "AndroidRuntime|DEBUG  |starlink|flutter" | tail -80
-  exit 1
+# The link between adb and the emulator sometimes breaks by itself, and then the
+# test cannot report back. Only that, which adb writes down, is worth a repeat.
+lost_links() {
+  grep -c "emulator-5554: connection terminated" "/tmp/adb.$(id -u).log" 2>/dev/null || true
 }
+
+adb logcat -c
+for try in 1 2 3; do
+  lost=$(lost_links)
+  flutter test integration_test -d emulator-5554 && break
+  if [[ $try == 3 || $(lost_links) == "$lost" ]]; then
+    adb logcat -d | grep -iE "AndroidRuntime|DEBUG  |starlink|flutter" | tail -80
+    exit 1
+  fi
+  echo "adb lost the emulator during the test, repeating it"
+  adb wait-for-device
+done
 
 adb uninstall "$app" || true
 adb install -g "$apk"
