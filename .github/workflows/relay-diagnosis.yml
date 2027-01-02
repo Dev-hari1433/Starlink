@@ -1,0 +1,42 @@
+# Temporary: finds out why transfers over a public relay lose their connection.
+name: Relay diagnosis
+on:
+  pull_request:
+    paths: [".github/workflows/relay-diagnosis.yml"]
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: starlink-native
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: starlink-native
+      - run: cargo build --release -p starlink-cli
+      - name: Transfer with UDP blocked
+        shell: bash
+        run: |
+          for t in iptables ip6tables; do
+            sudo $t -I OUTPUT -p udp -j DROP
+            sudo $t -I OUTPUT -p udp --dport 53 -j ACCEPT
+            sudo $t -I OUTPUT -p udp --sport 53 -j ACCEPT
+          done
+          mkdir -p /tmp/d; export RUST_LOG=starlink_core=debug,starlink_transport=debug,iroh=debug,iroh_relay=debug,noq_proto=info
+          S=target/release/starlink
+          $S --state-dir /tmp/a receive --mode quic --accept-all --out /tmp/out > /tmp/d/receive.log 2>&1 &
+          for _ in $(seq 60); do T=$(sed -n 's/^Ticket: //p' /tmp/d/receive.log); [ -n "$T" ] && break; sleep 1; done
+          head -c 268435456 /dev/urandom > /tmp/random.bin
+          timeout 600 $S --state-dir /tmp/b send --mode quic /tmp/random.bin --to "$T" > /tmp/d/send.log 2>&1 || echo "sender: $?"
+          grep -hE "lost|Lost|Received|Sent|reconnect" /tmp/d/*.log | head -40
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relay-logs
+          path: /tmp/d
+          retention-days: 3

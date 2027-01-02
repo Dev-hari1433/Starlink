@@ -122,6 +122,8 @@ jobs:
         run: cargo test --release -p starlink-discovery board -- --ignored --nocapture
       - name: Start the receiver
         shell: bash
+        env:
+          RUST_LOG: starlink_core=debug,starlink_transport=debug
         run: |
           mkdir -p "$RUNNER_TEMP/ticket"
           target/release/starlink receive --accept-all --out "$RUNNER_TEMP/out" \
@@ -170,6 +172,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RUST_LOG: starlink_core=debug,starlink_transport=debug
         run: |
           head -c 268435456 /dev/zero | openssl enc -aes-128-ctr -nosalt \
             -K 000102030405060708090a0b0c0d0e0f -iv 00000000000000000000000000000000 \
