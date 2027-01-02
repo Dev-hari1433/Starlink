@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher as _,
+    endpoint::WeakConnectionHandle,
     endpoint::{
         Connection, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, RecvStream, SendStream,
         VarInt, presets,
@@ -171,6 +172,10 @@ impl TransportSession for QuicSession {
         Ok(Some(LaneTx::Quic(stream)))
     }
 
+    fn received(&self) -> Option<u64> {
+        Some(self.connection.stats().udp_rx.bytes)
+    }
+
     fn losses(&self) -> Option<Losses> {
         let mut total = Losses::default();
         for path in self.connection.paths().iter() {
@@ -212,6 +217,32 @@ fn mtu_limit(adapter_mtu: Option<u32>) -> u16 {
         .unwrap_or_default()
         .saturating_sub(IP_UDP_HEADERS);
     payload.clamp(ETHERNET_MTU.into(), JUMBO_MTU.into()) as u16
+}
+
+/// Writes down how the network behaves, for support.
+async fn report(connection: WeakConnectionHandle) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(5));
+    while let Some(connection) = connection.upgrade() {
+        if connection.close_reason().is_some() {
+            return;
+        }
+        for path in connection.paths().iter() {
+            let stats = path.stats();
+            tracing::debug!(
+                relay = path.is_relay(),
+                selected = path.is_selected(),
+                rtt = ?stats.rtt,
+                window = stats.cwnd,
+                bits_per_second = stats.bandwidth_estimate,
+                sent = stats.udp_tx.bytes,
+                received = stats.udp_rx.bytes,
+                lost = stats.lost_bytes,
+                "QUIC path"
+            );
+        }
+        drop(connection);
+        ticks.tick().await;
+    }
 }
 
 fn transport_config(
@@ -517,6 +548,9 @@ async fn establish(
         &mut rx,
     )
     .await?;
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tokio::spawn(report(connection.weak_handle()));
+    }
     Ok(AuthenticatedSession {
         session: Arc::new(QuicSession {
             connection,

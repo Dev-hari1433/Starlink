@@ -102,6 +102,10 @@ pub trait TransportSession: Send + Sync + fmt::Debug {
     /// What the network did to our packets so far, where the engine knows.
     fn losses(&self) -> Option<Losses>;
 
+    /// Everything that came in so far, in bytes, where the engine knows. Also
+    /// counts what cannot be read yet because something before it is missing.
+    fn received(&self) -> Option<u64>;
+
     /// Drops the connection without waiting for the peer.
     fn close(&self);
 }

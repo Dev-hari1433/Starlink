@@ -21,6 +21,8 @@ const HEARTBEAT: Duration = Duration::from_millis(500);
 /// A peer that sends nothing, neither heartbeats nor file data, for this long
 /// is gone.
 const LIVENESS: Duration = Duration::from_secs(10);
+/// More than heartbeats alone bring within [`LIVENESS`].
+const SIGN_OF_DATA: u64 = 16 * 1024;
 /// How long a closing side waits for its last message to be taken, and the
 /// other side for that message, on top of a few round trips.
 const LINGER: Duration = Duration::from_millis(300);
@@ -86,7 +88,10 @@ impl Link {
             in_tx,
             out_tx.clone(),
             rtt_us.clone(),
-            arrived.clone(),
+            {
+                let (session, arrived) = (session.clone(), arrived.clone());
+                move || pulse_of(&*session, &arrived)
+            },
             heard_us.clone(),
             epoch,
         ));
@@ -124,6 +129,13 @@ impl Link {
             .map_err(|_| Lost("control stream closed".into()))
     }
 
+    /// Sends what the peer can do without, unless other messages already wait.
+    /// A jammed connection takes no message at all for a long time, and waiting
+    /// for it here would keep the caller from reading what the peer says.
+    pub fn mention(&self, frame: ControlFrame) -> bool {
+        self.outgoing.try_send(Outgoing::Frame(frame)).is_ok()
+    }
+
     /// Next frame from the peer. Cancel-safe.
     pub async fn recv(&mut self) -> Result<ControlFrame, Lost> {
         if let Some(frame) = self.stash.pop_front() {
@@ -155,6 +167,11 @@ impl Link {
         self.session.path().kind == TransportKind::LanTcp
     }
 
+    /// Changes whenever more file data came in.
+    pub fn pulse(&self) -> u64 {
+        pulse_of(&*self.session, &self.arrived)
+    }
+
     /// The last measured round trip, if there was one yet.
     pub fn round_trip(&self) -> Option<Duration> {
         let rtt = self.rtt_us.load(Ordering::Relaxed);
@@ -164,7 +181,7 @@ impl Link {
     /// Time since the peer was last heard, by a message or by file data.
     pub fn silent_for(&self) -> Duration {
         let heard = self.epoch + Duration::from_micros(self.heard_us.load(Ordering::Relaxed));
-        let arrived = self.arrived.load(Ordering::Relaxed);
+        let arrived = self.pulse();
         let mut pulse = lock(&self.pulse);
         if pulse.0 != arrived {
             *pulse = (arrived, Instant::now());
@@ -260,12 +277,19 @@ async fn write_loop(
     }
 }
 
+/// On a jammed connection, data keeps coming while none of it can be read,
+/// because a lost packet is still on its way again.
+fn pulse_of(session: &dyn TransportSession, arrived: &AtomicU64) -> u64 {
+    let received = session.received().unwrap_or_default();
+    arrived.load(Ordering::Relaxed) + received / SIGN_OF_DATA
+}
+
 async fn read_loop(
     mut control: ControlRx,
     incoming: mpsc::Sender<ControlFrame>,
     outgoing: mpsc::Sender<Outgoing>,
     rtt_us: Arc<AtomicU64>,
-    arrived: Arc<AtomicU64>,
+    pulse: impl Fn() -> u64,
     heard_us: Arc<AtomicU64>,
     epoch: Instant,
 ) {
@@ -277,9 +301,8 @@ async fn read_loop(
         }
         match next {
             Ok(Ok(ControlFrame::Ping { seq })) => {
-                let _ = outgoing
-                    .send(Outgoing::Frame(ControlFrame::Pong { seq }))
-                    .await;
+                // Without waiting, like `Link::mention`.
+                let _ = outgoing.try_send(Outgoing::Frame(ControlFrame::Pong { seq }));
             }
             // The echoed value is our own clock, so no per-ping state is needed.
             Ok(Ok(ControlFrame::Pong { seq })) => {
@@ -296,7 +319,7 @@ async fn read_loop(
                 return;
             }
             Err(_) => {
-                let now = arrived.load(Ordering::Relaxed);
+                let now = pulse();
                 if now != seen {
                     seen = now;
                     continue;

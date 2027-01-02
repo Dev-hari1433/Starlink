@@ -4,7 +4,7 @@
 //! packets that did not overflow any queue. CUBIC, the usual choice, takes
 //! every loss for a full queue and crawls on such networks.
 //!
-//! Three things are added to it here.
+//! Four things are added to it here.
 //!
 //! BBR version 3 slows down a little for every round trip with a loss. On a
 //! connection that always loses one packet in a hundred these steps add up to a
@@ -16,6 +16,11 @@
 //! filter behind it moves on with every one of them. As BBR sends slightly less
 //! than it measures, it then slows down by one or two percent each round trip
 //! until the next probe. So the best speed is remembered here as well.
+//!
+//! Some relays and mobile networks let a first burst through and then slow down
+//! a hundredfold. BBR keeps believing in the burst, and sends until queues of a
+//! minute build up. So a queue that stays far too long is left to drain, and
+//! the speed is then measured afresh.
 //!
 //! Following every packet as BBR does also costs processor time, which is what
 //! limits QUIC inside one device and on very fast wired networks. These are
@@ -48,6 +53,15 @@ const SPEED_SPAN: Duration = Duration::from_secs(3);
 /// A single best moment is a little too good; this avoids a standing queue.
 const MEMORY_MARGIN: f64 = 0.97;
 
+/// A queue of this length, and some round trips, is much too long...
+const LONG_QUEUE: Duration = Duration::from_secs(1);
+const LONG_QUEUE_RTTS: u32 = 4;
+/// ...when it stays for this long. A network that was silent for a moment
+/// answers quickly again.
+const JAM: Duration = Duration::from_millis(500);
+/// Packets that may be under way while a queue drains.
+const DRAIN_PACKETS: u64 = 4;
+
 /// Builds an [`Adaptive`] controller for every network path.
 #[derive(Debug, Default)]
 pub(crate) struct AdaptiveConfig(Arc<Bbr3Config>);
@@ -61,6 +75,7 @@ impl ControllerFactory for AdaptiveConfig {
             stage: Stage::Measuring(MEASURED_ACKS),
             losses: LossRate::new(now),
             best: BestSpeed::new(now),
+            queue: Queue::Short,
         })
     }
 }
@@ -74,6 +89,16 @@ enum Stage {
     Instant,
     /// BBR, for the rest of the connection.
     Settled,
+}
+
+/// How long packets wait on their way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queue {
+    Short,
+    /// Too long since this moment.
+    Long(Instant),
+    /// Next to nothing is sent since this moment, until the queue is gone.
+    Draining(Instant),
 }
 
 /// Share of data lost in the last moments.
@@ -147,6 +172,37 @@ struct Adaptive {
     stage: Stage,
     losses: LossRate,
     best: BestSpeed,
+    queue: Queue,
+}
+
+impl Adaptive {
+    /// Learns from a packet that was sent at `sent` and is now confirmed.
+    fn watch_queue(&mut self, now: Instant, sent: Instant, shortest: Duration) {
+        let waited = now.saturating_duration_since(sent);
+        let limit = LONG_QUEUE + shortest * LONG_QUEUE_RTTS;
+        self.queue = match self.queue {
+            Queue::Draining(since) if sent >= since && waited < limit / 2 => {
+                self.inner = self.bbr.clone().build(now, self.mtu);
+                self.stage = Stage::Settled;
+                self.best = BestSpeed::new(now);
+                self.losses = LossRate::new(now);
+                Queue::Short
+            }
+            // What was sent before says nothing about the queue now.
+            Queue::Draining(since) => Queue::Draining(since),
+            _ if waited < limit => Queue::Short,
+            Queue::Short => Queue::Long(now),
+            Queue::Long(since) if now.saturating_duration_since(since) >= JAM => {
+                tracing::debug!(?waited, ?shortest, "the connection is jammed, draining it");
+                Queue::Draining(now)
+            }
+            Queue::Long(since) => Queue::Long(since),
+        };
+    }
+
+    fn is_draining(&self) -> bool {
+        matches!(self.queue, Queue::Draining(_))
+    }
 }
 
 impl Controller for Adaptive {
@@ -176,6 +232,7 @@ impl Controller for Adaptive {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        self.watch_queue(now, sent, rtt.min());
         if let Stage::Measuring(left) = self.stage {
             self.stage = if rtt.min() < INSTANT_RTT {
                 self.inner = Arc::new(CubicConfig::default()).build(now, self.mtu);
@@ -257,6 +314,9 @@ impl Controller for Adaptive {
     }
 
     fn window(&self) -> u64 {
+        if self.is_draining() {
+            return DRAIN_PACKETS * u64::from(self.mtu);
+        }
         self.inner.window()
     }
 
@@ -307,12 +367,46 @@ mod tests {
             stage: Stage::Instant,
             losses: LossRate::new(now),
             best: BestSpeed::new(now),
+            queue: Queue::Short,
         };
         assert!(path.metrics().pacing_rate.is_none(), "CUBIC sets no rate");
         lose_one(&mut path, now);
         assert!(path.metrics().pacing_rate.is_some(), "BBR does");
         lose_one(&mut path, now);
         assert_eq!(path.stage, Stage::Settled);
+    }
+
+    #[test]
+    fn a_jam_is_drained_and_a_short_silence_is_not() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let shortest = Duration::from_millis(50);
+        let config = Arc::new(AdaptiveConfig::default());
+        let mut path = Adaptive {
+            inner: Arc::new(Bbr3Config::default()).build(start, 1200),
+            bbr: config.0.clone(),
+            mtu: 1200,
+            stage: Stage::Settled,
+            losses: LossRate::new(start),
+            best: BestSpeed::new(start),
+            queue: Queue::Short,
+        };
+        // Nothing for two seconds, and then the usual round trip again.
+        path.watch_queue(at(2_000), at(0), shortest);
+        path.watch_queue(at(2_050), at(2_000), shortest);
+        path.watch_queue(at(2_600), at(2_550), shortest);
+        assert_eq!(path.queue, Queue::Short);
+
+        // Packets keep coming, each much too late.
+        path.watch_queue(at(5_000), at(3_000), shortest);
+        path.watch_queue(at(5_600), at(3_100), shortest);
+        assert!(path.is_draining());
+        assert_eq!(path.window(), DRAIN_PACKETS * 1200);
+        path.watch_queue(at(9_000), at(4_000), shortest);
+        assert!(path.is_draining(), "sent before, so it waited in the jam");
+        path.watch_queue(at(9_100), at(9_000), shortest);
+        assert_eq!(path.queue, Queue::Short);
+        assert!(path.window() > DRAIN_PACKETS * 1200);
     }
 
     #[test]

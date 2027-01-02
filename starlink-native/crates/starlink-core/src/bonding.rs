@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::poll_fn,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     task::Poll,
     time::{Duration, Instant},
 };
@@ -72,12 +72,12 @@ impl<'a> Bundle<'a> {
         others.find(|(id, _)| *id == path).map(|(_, link)| link)
     }
 
-    /// File data that came in over all connections.
+    /// Changes whenever more file data came in, over any connection.
     pub fn arrived(&self) -> u64 {
         let others = self.others.iter().map(|(_, link)| link);
         std::iter::once(&*self.main)
             .chain(others)
-            .map(|link| link.arrived.load(Ordering::Relaxed))
+            .map(Link::pulse)
             .sum()
     }
 
@@ -109,6 +109,11 @@ impl<'a> Bundle<'a> {
             Err(_) if !self.others.is_empty() => Ok(()),
             result => result,
         }
+    }
+
+    /// See [`Link::mention`].
+    pub fn mention(&self, frame: ControlFrame) -> bool {
+        self.main.mention(frame)
     }
 
     /// Cancel-safe.

@@ -503,9 +503,8 @@ async fn session(
             }
             _ = stall_check.tick() => {
                 let gauges = transfer.gauges();
-                if gauges != sent_gauges {
+                if gauges != sent_gauges && bundle.mention(ControlFrame::Gauges(gauges)) {
                     sent_gauges = gauges;
-                    bundle.send(ControlFrame::Gauges(gauges)).await?;
                 }
                 let idle_ok = *transfer.paused.borrow() || offered_root.is_some();
                 if !idle_ok && last_progress.elapsed() > STALL_TIMEOUT {

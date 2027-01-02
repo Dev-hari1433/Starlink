@@ -653,9 +653,11 @@ async fn receive_blocks(
                     state.commit(node, now_paused);
                 }
                 let gauges = transfer.gauges();
-                if gauges != sent_gauges && last_gauges.elapsed() >= GAUGES_INTERVAL {
+                if gauges != sent_gauges
+                    && last_gauges.elapsed() >= GAUGES_INTERVAL
+                    && bundle.mention(ControlFrame::Gauges(gauges))
+                {
                     (sent_gauges, last_gauges) = (gauges, Instant::now());
-                    bundle.send(ControlFrame::Gauges(gauges)).await?;
                 }
                 // On a slow connection a block takes longer than the sender waits.
                 let now_arrived = bundle.arrived();
@@ -664,6 +666,7 @@ async fn receive_blocks(
                     last_progress = Instant::now();
                     if last_ack.elapsed() > SIGN_OF_LIFE {
                         last_ack = last_progress;
+                        tracing::debug!(arrived, "still receiving");
                         bundle.send(ControlFrame::BlockAck { indices: Vec::new() }).await?;
                     }
                 }

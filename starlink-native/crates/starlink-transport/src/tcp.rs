@@ -219,6 +219,10 @@ impl TransportSession for TcpSession {
         Ok(self.next_lane().await.map(LaneRx::Tcp))
     }
 
+    fn received(&self) -> Option<u64> {
+        None
+    }
+
     fn losses(&self) -> Option<Losses> {
         // Known per lane, see `LaneTx::tcp_health`.
         None

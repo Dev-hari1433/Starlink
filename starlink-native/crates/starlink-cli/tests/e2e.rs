@@ -7,6 +7,10 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,7 +24,10 @@ use starlink_core::{
 };
 use starlink_discovery::Ticket;
 use starlink_storage::CheckpointStore;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, broadcast::error::RecvError},
+};
 
 const MIB: u64 = 1024 * 1024;
 const BLOCK: u64 = 4 * MIB;
@@ -661,11 +668,16 @@ async fn test_10_different_network_uses_quic() {
 }
 
 /// A relay on this machine that slows every device down to `bytes_per_second`,
-/// as public relays do.
-async fn slow_relay(bytes_per_second: u32) -> (iroh_relay::server::Server, String) {
+/// as public relays do, after the first `burst` bytes.
+async fn slow_relay(
+    bytes_per_second: u32,
+    burst: Option<u32>,
+) -> (iroh_relay::server::Server, String) {
     use iroh_relay::server::{ClientRateLimit, Limits, RelayConfig, Server, ServerConfig};
     let mut limits = Limits::default();
-    limits.client_rx = Some(ClientRateLimit::new(bytes_per_second.try_into().unwrap()));
+    let mut limit = ClientRateLimit::new(bytes_per_second.try_into().unwrap());
+    limit.max_burst_bytes = burst.and_then(|burst| burst.try_into().ok());
+    limits.client_rx = Some(limit);
     let mut relay = RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0));
     relay.limits = limits;
     let mut config = ServerConfig::default();
@@ -675,11 +687,37 @@ async fn slow_relay(bytes_per_second: u32) -> (iroh_relay::server::Server, Strin
     (server, url)
 }
 
+/// Counts how often a device loses its connections from now on.
+fn count_reconnects(node: &StarlinkNode) -> Arc<AtomicUsize> {
+    let lost = Arc::new(AtomicUsize::new(0));
+    let mut events = node.subscribe_events();
+    let count = lost.clone();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(NodeEvent::StateChanged {
+                    state: TransferState::Reconnecting,
+                    ..
+                }) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(_) => {}
+                Err(RecvError::Closed) => return,
+                // One of the missed events may have been a lost connection.
+                Err(RecvError::Lagged(_)) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    lost
+}
+
 /// Two routers that allow no direct connection, as on many mobile networks.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_13_slow_relay_without_a_direct_path() {
     let _serial = SERIAL.lock().await;
-    let (_relay, url) = slow_relay(384 * 1024).await;
+    let (_relay, url) = slow_relay(384 * 1024, None).await;
     let pair = Pair::start(TransportMode::QuicOnly, |config| {
         config.relays = RelayPolicy::Only(vec![url.clone()]);
     })
@@ -687,7 +725,7 @@ async fn test_13_slow_relay_without_a_direct_path() {
     .unwrap();
     let source = pair.dir.path().join("file.bin");
     random_file(&source, 13, 16 * MIB).unwrap();
-    let mut events = pair.sender.subscribe_events();
+    let lost = count_reconnects(&pair.sender);
     let started = Instant::now();
     let (sent, received) = pair.transfer(file_source(&source)).await.unwrap();
     eprintln!(
@@ -696,15 +734,7 @@ async fn test_13_slow_relay_without_a_direct_path() {
     );
     assert_eq!(sent.transport, Some(TransportKind::QuicRelay));
     assert_received(&received, &source);
-    while let Ok(event) = events.try_recv() {
-        if let NodeEvent::StateChanged { state, .. } = event {
-            assert_ne!(
-                state,
-                TransferState::Reconnecting,
-                "the connection was lost"
-            );
-        }
-    }
+    assert_eq!(lost.load(Ordering::Relaxed), 0, "the connection was lost");
 
     // A cancel goes ahead of the file data that waits to be sent.
     let (sent, received) = pair.begin(file_source(&source)).await.unwrap();
@@ -944,4 +974,71 @@ async fn test_15_compressible_files_arrive_unchanged() {
         assert_eq!(tree(&arrived), tree(&source));
         pair.stop().await;
     }
+}
+
+/// A connection to `target` with the distance and the full queues of a real
+/// network: what goes in comes out `delay` later, and up to 4 MiB wait.
+async fn distant(target: String, delay: Duration) -> String {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let Ok(far) = TcpStream::connect(&target).await else {
+                continue;
+            };
+            let (near_rx, near_tx) = near.into_split();
+            let (far_rx, far_tx) = far.into_split();
+            for (mut from, mut to) in [(near_rx, far_tx), (far_rx, near_tx)] {
+                let (queue, mut queued) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(64);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    while let Ok(count @ 1..) = from.read(&mut buffer).await {
+                        let due = Instant::now() + delay;
+                        if queue.send((due, buffer[..count].to_vec())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((due, data)) = queued.recv().await {
+                        tokio::time::sleep_until(due.into()).await;
+                        if to.write_all(&data).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    url
+}
+
+/// Public relays and some mobile networks let the first megabytes through at
+/// full speed, and then only a trickle.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_16_a_relay_that_slows_down_after_a_burst() {
+    let _serial = SERIAL.lock().await;
+    let (_relay, url) = slow_relay(256 * 1024, Some(16 * MIB as u32)).await;
+    let url = distant(url.replace("http://", ""), Duration::from_millis(25)).await;
+    let pair = Pair::start(TransportMode::QuicOnly, |config| {
+        config.relays = RelayPolicy::Only(vec![url.clone()]);
+    })
+    .await
+    .unwrap();
+    let source = pair.dir.path().join("file.bin");
+    random_file(&source, 16, 48 * MIB).unwrap();
+    let lost = count_reconnects(&pair.sender);
+    let started = Instant::now();
+    let (_, received) = pair.transfer(file_source(&source)).await.unwrap();
+    eprintln!(
+        "48 MiB through a throttled relay in {:?}",
+        started.elapsed()
+    );
+    assert_received(&received, &source);
+    assert_eq!(lost.load(Ordering::Relaxed), 0, "the connection was lost");
+    pair.stop().await;
 }
