@@ -48,6 +48,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<CodeNotice> dco_decode_StreamSink_code_notice_Sse(dynamic raw);
+
+  @protected
   RustStreamSink<List<Device>> dco_decode_StreamSink_list_device_Sse(
     dynamic raw,
   );
@@ -77,6 +80,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_box_autoadd_bool(dynamic raw);
 
   @protected
+  CodeReach dco_decode_box_autoadd_code_reach(dynamic raw);
+
+  @protected
+  CodeStage dco_decode_box_autoadd_code_stage(dynamic raw);
+
+  @protected
   EngineConfig dco_decode_box_autoadd_engine_config(dynamic raw);
 
   @protected
@@ -101,7 +110,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   WifiView dco_decode_box_autoadd_wifi_view(dynamic raw);
 
   @protected
+  CodeNotice dco_decode_code_notice(dynamic raw);
+
+  @protected
+  CodeOwner dco_decode_code_owner(dynamic raw);
+
+  @protected
+  CodeReach dco_decode_code_reach(dynamic raw);
+
+  @protected
+  CodeStage dco_decode_code_stage(dynamic raw);
+
+  @protected
   Device dco_decode_device(dynamic raw);
+
+  @protected
+  DiskSpeed dco_decode_disk_speed(dynamic raw);
 
   @protected
   DoctorView dco_decode_doctor_view(dynamic raw);
@@ -120,6 +144,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
+  InboxOffer dco_decode_inbox_offer(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
@@ -156,6 +183,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
+
+  @protected
+  CodeReach? dco_decode_opt_box_autoadd_code_reach(dynamic raw);
+
+  @protected
+  CodeStage? dco_decode_opt_box_autoadd_code_stage(dynamic raw);
 
   @protected
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
@@ -239,6 +272,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<CodeNotice> sse_decode_StreamSink_code_notice_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<List<Device>> sse_decode_StreamSink_list_device_Sse(
     SseDeserializer deserializer,
   );
@@ -268,6 +306,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
+  CodeReach sse_decode_box_autoadd_code_reach(SseDeserializer deserializer);
+
+  @protected
+  CodeStage sse_decode_box_autoadd_code_stage(SseDeserializer deserializer);
+
+  @protected
   EngineConfig sse_decode_box_autoadd_engine_config(
     SseDeserializer deserializer,
   );
@@ -294,7 +338,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   WifiView sse_decode_box_autoadd_wifi_view(SseDeserializer deserializer);
 
   @protected
+  CodeNotice sse_decode_code_notice(SseDeserializer deserializer);
+
+  @protected
+  CodeOwner sse_decode_code_owner(SseDeserializer deserializer);
+
+  @protected
+  CodeReach sse_decode_code_reach(SseDeserializer deserializer);
+
+  @protected
+  CodeStage sse_decode_code_stage(SseDeserializer deserializer);
+
+  @protected
   Device sse_decode_device(SseDeserializer deserializer);
+
+  @protected
+  DiskSpeed sse_decode_disk_speed(SseDeserializer deserializer);
 
   @protected
   DoctorView sse_decode_doctor_view(SseDeserializer deserializer);
@@ -313,6 +372,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
+  InboxOffer sse_decode_inbox_offer(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
@@ -351,6 +413,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  CodeReach? sse_decode_opt_box_autoadd_code_reach(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CodeStage? sse_decode_opt_box_autoadd_code_stage(
+    SseDeserializer deserializer,
+  );
 
   @protected
   double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer);
@@ -442,6 +514,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_code_notice_Sse(
+    RustStreamSink<CodeNotice> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_list_device_Sse(
     RustStreamSink<List<Device>> self,
     SseSerializer serializer,
@@ -473,6 +551,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_code_reach(
+    CodeReach self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_code_stage(
+    CodeStage self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_engine_config(
@@ -511,7 +601,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_code_notice(CodeNotice self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_code_owner(CodeOwner self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_code_reach(CodeReach self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_code_stage(CodeStage self, SseSerializer serializer);
+
+  @protected
   void sse_encode_device(Device self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_disk_speed(DiskSpeed self, SseSerializer serializer);
 
   @protected
   void sse_encode_doctor_view(DoctorView self, SseSerializer serializer);
@@ -530,6 +635,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_inbox_offer(InboxOffer self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
@@ -575,6 +683,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_code_reach(
+    CodeReach? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_code_stage(
+    CodeStage? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer);

@@ -1,17 +1,24 @@
-//! Finding devices: mDNS-SD on the local network, tickets and the rendezvous
+//! Finding devices: mDNS-SD and UDP packets on the local network, tickets and the rendezvous
 //! service everywhere else.
 
+mod beacon;
+mod board;
 pub mod code;
 pub mod error;
 pub mod mdns;
 pub mod nic;
+mod registry;
 pub mod rendezvous;
 pub mod ticket;
 mod wifi;
 
-pub use code::PairingCode;
+pub use beacon::BEACON_PORT;
+pub use board::PUBLIC_BOARD;
+pub use code::{CodeKind, PairingCode};
 pub use error::DiscoveryError;
-pub use mdns::{Advertisement, Discovery, DiscoveryEvent, NearbyPeer, SERVICE_TYPE};
-pub use rendezvous::{Publication, Rendezvous};
+pub use mdns::{
+    Advertisement, Discovery, DiscoveryEvent, DiscoveryOptions, NearbyPeer, SERVICE_TYPE, Search,
+};
+pub use rendezvous::{Listing, Publication, Rendezvous};
 pub use ticket::Ticket;
 pub use wifi::{WifiLink, wifi_link};

@@ -27,6 +27,8 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var context: Context
     private lateinit var files: OutgoingFiles
+    private lateinit var hotspot: DirectHotspot
+    private lateinit var mobileData: MobileData
     private var channel: MethodChannel? = null
     private var picking: MethodChannel.Result? = null
 
@@ -64,6 +66,11 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
         this.context = context
         files = OutgoingFiles(context)
         worker.execute { files.clear() }
+        hotspot = DirectHotspot(context.applicationContext)
+        hotspot.onEnded = { send("boostEnded") }
+        mobileData = MobileData(context.applicationContext) { handle ->
+            main.post { channel?.invokeMethod("mobileNetwork", handle) }
+        }
         channel = MethodChannel(messenger, "app.starlink/native").also {
             it.setMethodCallHandler(this)
         }
@@ -91,6 +98,27 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
                 result,
             )
             "pickFolder" -> pick(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER, result)
+            "startBoost" -> hotspot.start(activity) { network, problem ->
+                if (network == null) {
+                    result.error("boost", problem, null)
+                } else {
+                    result.success(
+                        mapOf(
+                            "name" to network.name,
+                            "password" to network.password,
+                            "frequency" to network.frequency,
+                        ),
+                    )
+                }
+            }
+            "stopBoost" -> {
+                hotspot.stop()
+                result.success(null)
+            }
+            "useMobileData" -> {
+                mobileData.request(call.arguments == true)
+                result.success(null)
+            }
             "openDownloads" -> {
                 context.startActivity(
                     Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
@@ -154,6 +182,13 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
         }
         picking = result
         host.startActivityForResult(intent, request)
+    }
+
+    /** Returns `false` for answers to other plugins. */
+    fun onPermission(request: Int): Boolean {
+        if (request != DirectHotspot.PERMISSION_REQUEST) return false
+        hotspot.onPermission()
+        return true
     }
 
     /** Returns `false` for results of other plugins. */

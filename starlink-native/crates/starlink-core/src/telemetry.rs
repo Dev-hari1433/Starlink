@@ -1,22 +1,27 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use starlink_discovery::nic::is_private_address;
+use starlink_discovery::nic::{describe, is_private_address};
 use starlink_protocol::control::Gauges;
 use starlink_transport::{RelayPolicy, TransportKind};
 
 use crate::{
     Direction, NodeEvent, RuntimeProfile, TransferState,
+    bonding::PathId,
     node::Inner,
     profiler::{Profile, Profiler, Signals, hint},
+    transfer::Transfer,
 };
 
 /// Interval between telemetry events.
 pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// Names of networks that addresses do not tell.
+pub(crate) const MOBILE_DATA: &str = "Mobile data";
+pub(crate) const USB_CABLE: &str = "USB Direct";
 /// Shortest span that a speed is measured over.
 pub(crate) const WINDOW: Duration = Duration::from_secs(1);
 /// Silence this many times longer than usual means that nothing moves.
@@ -39,8 +44,11 @@ pub struct TelemetryEvent {
     pub average_bytes_per_sec: u64,
     pub eta_ms: Option<u64>,
     pub transport: Option<TransportKind>,
-    /// The route in words, such as `LAN Kernel TCP · 4 lanes`.
+    /// The route in words, such as `LAN Kernel TCP · 4 lanes`, or
+    /// `Bonded: Wi-Fi (240 Mbps) + USB (1.8 Gbps)`.
     pub active_path: String,
+    /// Every network in use right now, the main one first.
+    pub paths: Vec<PathTelemetry>,
     pub remote_address: Option<String>,
     pub lanes: u32,
     pub rtt_ms: Option<f64>,
@@ -74,6 +82,85 @@ pub struct TelemetryEvent {
     pub lan_blocked: bool,
     /// What limits the speed right now, in plain words.
     pub bottleneck_hint: String,
+}
+
+/// One of the networks that carry a transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathTelemetry {
+    /// `Wi-Fi`, `USB`, `Ethernet` or `Internet`.
+    pub network: String,
+    pub transport: TransportKind,
+    pub remote: String,
+    pub bytes_per_sec: u64,
+}
+
+/// Measures every network of one transfer.
+#[derive(Default)]
+struct PathMeters {
+    names: HashMap<IpAddr, &'static str>,
+    rates: HashMap<PathId, SlidingRate>,
+}
+
+impl PathMeters {
+    fn update(&mut self, now: Instant, transfer: &Transfer) -> Vec<PathTelemetry> {
+        let paths = transfer.paths();
+        self.rates
+            .retain(|id, _| paths.iter().any(|path| path.id == *id));
+        let Some(main) = paths.first().map(|path| path.info.kind) else {
+            return Vec::new();
+        };
+        // QUIC next to TCP is no network of its own.
+        let has_mobile = paths
+            .iter()
+            .any(|path| path.network == Some(MOBILE_DATA) && path.info.local.is_none());
+        let networks = paths
+            .into_iter()
+            .filter(|path| main != TransportKind::LanTcp || path.info.kind == main);
+        networks
+            .map(|path| {
+                // QUIC does not say which adapter it uses, but a neighbor does.
+                let remote = path.info.remote.parse().ok();
+                let nearby = remote
+                    .map(|addr: SocketAddr| addr.ip().to_canonical())
+                    .filter(is_private_address);
+                let ip = path.info.local.map(|local| local.ip()).or(nearby);
+                let network = match (path.network, ip) {
+                    (Some(name), _) => name,
+                    (None, Some(ip)) => *self.names.entry(ip).or_insert_with(|| describe(ip)),
+                    (None, None) if has_mobile => "Wi-Fi",
+                    (None, None) => "Internet",
+                };
+                if path.moved > 0 {
+                    transfer.note_network(network);
+                }
+                let rate = self.rates.entry(path.id).or_default();
+                PathTelemetry {
+                    network: network.to_owned(),
+                    transport: path.info.kind,
+                    remote: path.info.remote,
+                    bytes_per_sec: rate.update(now, path.moved),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Such as `240 Mbps` or `1.8 Gbps`.
+fn speed(bytes_per_sec: u64) -> String {
+    let megabits = bytes_per_sec as f64 * 8.0 / 1e6;
+    if megabits < 999.5 {
+        format!("{megabits:.0} Mbps")
+    } else {
+        format!("{:.1} Gbps", megabits / 1e3)
+    }
+}
+
+fn describe_bond(paths: &[PathTelemetry]) -> String {
+    let parts: Vec<String> = paths
+        .iter()
+        .map(|path| format!("{} ({})", path.network, speed(path.bytes_per_sec)))
+        .collect();
+    format!("Bonded: {}", parts.join(" + "))
 }
 
 /// Human name of the region in a relay URL; the host itself if it is not known.
@@ -181,6 +268,7 @@ impl SlidingRate {
 pub(crate) async fn run(node: Arc<Inner>) {
     let mut rates: HashMap<String, SlidingRate> = HashMap::new();
     let mut profilers: HashMap<String, Profiler> = HashMap::new();
+    let mut meters: HashMap<String, PathMeters> = HashMap::new();
     let mut reported: HashSet<String> = HashSet::new();
     let mut kinds: HashMap<String, TransportKind> = HashMap::new();
     let mut ticks = tokio::time::interval(TELEMETRY_INTERVAL);
@@ -201,6 +289,7 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 }
                 rates.remove(&transfer.id);
                 profilers.remove(&transfer.id);
+                meters.remove(&transfer.id);
                 kinds.remove(&transfer.id);
             } else if transfer.active_lanes() > 0
                 && let Some(current) = snapshot.transport
@@ -277,6 +366,22 @@ pub(crate) async fn run(node: Arc<Inner>) {
             } else {
                 String::new()
             };
+            let paths = if ended {
+                Vec::new()
+            } else {
+                let meters = meters.entry(transfer.id.clone()).or_default();
+                meters.update(now, &transfer)
+            };
+            let active_path = if paths.len() > 1 {
+                describe_bond(&paths)
+            } else {
+                describe_path(
+                    snapshot.transport,
+                    route.as_ref().map(|route| route.remote.as_str()),
+                    transfer.active_lanes(),
+                    transfer.assist_lanes(),
+                )
+            };
             let pool = node.pool.stats();
             let event = TelemetryEvent {
                 transfer_id: snapshot.transfer_id,
@@ -288,12 +393,8 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 average_bytes_per_sec: average,
                 eta_ms: (rate > 0).then_some((remaining as f64 * 1000.0 / rate as f64) as u64),
                 transport: snapshot.transport,
-                active_path: describe_path(
-                    snapshot.transport,
-                    route.as_ref().map(|route| route.remote.as_str()),
-                    transfer.active_lanes(),
-                    transfer.assist_lanes(),
-                ),
+                active_path,
+                paths,
                 remote_address: route.as_ref().map(|route| route.remote.clone()),
                 lanes: transfer.active_lanes(),
                 rtt_ms,
@@ -382,6 +483,20 @@ mod tests {
             "QUIC Relay (relay.example.in)"
         );
         assert_eq!(describe_path(None, None, 0, 0), "Connecting");
+    }
+
+    #[test]
+    fn several_networks_are_named_with_their_speeds() {
+        let path = |network: &str, megabits: u64| PathTelemetry {
+            network: network.to_owned(),
+            transport: TransportKind::LanTcp,
+            remote: String::new(),
+            bytes_per_sec: megabits * 125_000,
+        };
+        assert_eq!(
+            describe_bond(&[path("Wi-Fi", 240), path("USB", 1800)]),
+            "Bonded: Wi-Fi (240 Mbps) + USB (1.8 Gbps)"
+        );
     }
 
     #[test]

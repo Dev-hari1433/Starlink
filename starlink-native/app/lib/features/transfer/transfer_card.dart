@@ -20,7 +20,6 @@ Color toneColor(BuildContext context, PhaseTone tone) {
 }
 
 (IconData, String) actionLook(TransferAction action) => switch (action) {
-  TransferAction.showCode => (Icons.qr_code_2, 'Show code'),
   TransferAction.pause => (Icons.pause, 'Pause'),
   TransferAction.resume => (Icons.play_arrow, 'Resume'),
   TransferAction.retry => (Icons.refresh, 'Retry'),
@@ -52,10 +51,7 @@ class _TransferCardState extends State<TransferCard> {
     final model = AppScope.of(context);
     final text = Theme.of(context).textTheme;
     final color = toneColor(context, transfer.tone);
-    final actions = transfer.actions(
-      trusted: model.isTrusted(transfer.peerId),
-      shared: model.isShared(transfer.id),
-    );
+    final actions = transfer.actions(trusted: model.isTrusted(transfer.peerId));
     final moving =
         transfer.phase == Phase.transferring || transfer.phase == Phase.paused;
     return Panel(

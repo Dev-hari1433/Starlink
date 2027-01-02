@@ -30,6 +30,11 @@ abstract class Engine implements RustOpaqueInterface {
   /// Ends the transfer at once. Partial files are removed in the background.
   void cancel({required String transferId});
 
+  void closeInbox();
+
+  /// From where a code of this device can be found right now.
+  CodeReach? codeReach({required String code});
+
   void confirmSas({required String transferId, required bool codesMatch});
 
   String deviceId();
@@ -37,10 +42,21 @@ abstract class Engine implements RustOpaqueInterface {
   /// Checks network, relay and disk. Takes up to about ten seconds.
   Future<DoctorView> doctor();
 
+  /// Finds the device that shows `code`, without connecting. Fails after a
+  /// few seconds with the reason.
+  Future<CodeOwner> findCode({required String code});
+
   /// Removes an ended transfer from the list.
   void forget({required String transferId});
 
+  /// Writes `mebibytes` into the save folder and removes them again.
+  Future<DiskSpeed> measureDisk({required int mebibytes});
+
   MemoryView memory();
+
+  /// Shows a code under which others can send files to this device. Calling
+  /// it again returns the same code.
+  Future<InboxOffer> openInbox();
 
   void pause({required String transferId});
 
@@ -51,6 +67,13 @@ abstract class Engine implements RustOpaqueInterface {
   Future<String> receiveTicket();
 
   void reject({required String transferId});
+
+  /// Changes what a waiting share offers; its ticket and code stay. Returns
+  /// the id of the new transfer.
+  Future<String> replaceShare({
+    required String transferId,
+    required List<Payload> payloads,
+  });
 
   void resume({required String transferId});
 
@@ -63,6 +86,10 @@ abstract class Engine implements RustOpaqueInterface {
   });
 
   void setDownloadDir({required String dir});
+
+  /// A network to use next to Wi-Fi for transfers across the internet:
+  /// `Network.getNetworkHandle()` of mobile data on Android. `None` ends it.
+  void setMobileNetwork({PlatformInt64? handle});
 
   void setMode({required Mode mode});
 
@@ -90,6 +117,10 @@ abstract class Engine implements RustOpaqueInterface {
   Future<List<Device>> trustedDevices();
 
   Future<void> untrustPeer({required String deviceId});
+
+  /// Tells how far the codes of this device reach, and how the search for an
+  /// entered code goes.
+  Stream<CodeNotice> watchCodes();
 
   /// Sends the list of nearby devices whenever it changes.
   Stream<List<Device>> watchNearby();

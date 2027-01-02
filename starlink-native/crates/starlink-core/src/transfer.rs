@@ -1,20 +1,24 @@
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use starlink_protocol::{
-    ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId, control::Gauges,
+    ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId,
+    control::{Gauges, Networks},
 };
-use starlink_transport::{Losses, PeerAddr, TransportKind, TransportMode, TransportSession};
+use starlink_transport::{
+    Losses, PathInfo, PeerAddr, TransportKind, TransportMode, TransportSession,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     CoreError, Direction, NodeEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
+    bonding::PathId,
     fsm::TransferFsm,
     link::{Link, Lost},
     meter::BusyMeter,
@@ -138,13 +142,35 @@ pub(crate) struct Stats {
     pub tcp_sent: AtomicU64,
 }
 
-/// Links that add lanes to a running transfer.
-pub(crate) type Assists = (mpsc::Sender<Link>, AsyncMutex<mpsc::Receiver<Link>>);
+/// A connection that joins a running transfer.
+pub(crate) struct Joining {
+    pub link: Link,
+    /// Another network, rather than QUIC next to TCP on the same one.
+    pub bond: bool,
+}
+
+/// Connections on their way into the running session.
+pub(crate) type Joins = (mpsc::Sender<Joining>, AsyncMutex<mpsc::Receiver<Joining>>);
 
 #[derive(Debug, Clone)]
 struct ActiveSession {
+    id: PathId,
+    network: Option<&'static str>,
     session: Arc<dyn TransportSession>,
     rtt_us: Arc<AtomicU64>,
+    arrived: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+}
+
+/// One network that carries a transfer right now.
+#[derive(Debug, Clone)]
+pub(crate) struct ActivePath {
+    pub id: PathId,
+    /// Its name, where the addresses do not tell.
+    pub network: Option<&'static str>,
+    pub info: PathInfo,
+    /// File data that it moved so far.
+    pub moved: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +180,17 @@ pub(crate) struct RouteInfo {
 }
 
 impl ActiveSession {
+    fn new(id: PathId, link: &Link) -> Self {
+        Self {
+            id,
+            network: link.network,
+            session: link.session.clone(),
+            rtt_us: link.rtt_us.clone(),
+            arrived: link.arrived.clone(),
+            sent: link.sent.clone(),
+        }
+    }
+
     fn route(&self) -> RouteInfo {
         let path = self.session.path();
         let measured = self.rtt_us.load(Ordering::Relaxed);
@@ -171,6 +208,12 @@ impl ActiveSession {
 struct Details {
     peer: Option<PeerAuth>,
     active: Option<ActiveSession>,
+    /// Networks next to `active`.
+    others: Vec<ActiveSession>,
+    /// Names of all networks that were used so far.
+    networks: Vec<String>,
+    /// Where the peer says it can be reached.
+    peer_networks: Networks,
     last_transport: Option<TransportKind>,
     last_route: Option<RouteInfo>,
     clock: Clock,
@@ -201,6 +244,9 @@ pub(crate) struct Transfer {
     pub route: Route,
     /// Identifier used on the wire; known up front for pushes.
     pub wire_id: Mutex<Option<TransferId>>,
+    /// The sender used the code that this device shows for receiving, so the
+    /// person here already asked for the files.
+    pub invited: AtomicBool,
     pub cancel: CancellationToken,
     pub paused: watch::Sender<bool>,
     pub offer_decision: watch::Sender<Option<bool>>,
@@ -209,7 +255,7 @@ pub(crate) struct Transfer {
     pub retry_now: Notify,
     pub inbound_tx: mpsc::Sender<Link>,
     pub inbound_rx: AsyncMutex<mpsc::Receiver<Link>>,
-    pub assists: Assists,
+    pub joins: Joins,
     pub work: AsyncMutex<Work>,
     pub stats: Stats,
     fsm: Mutex<TransferFsm>,
@@ -227,12 +273,13 @@ impl Transfer {
         events: broadcast::Sender<NodeEvent>,
     ) -> Arc<Self> {
         let (inbound_tx, inbound_rx) = mpsc::channel(2);
-        let (assist_tx, assist_rx) = mpsc::channel(1);
+        let (join_tx, join_rx) = mpsc::channel(4);
         Arc::new(Self {
             id,
             direction,
             route,
             wire_id: Mutex::new(wire_id),
+            invited: AtomicBool::new(false),
             cancel: CancellationToken::new(),
             paused: watch::Sender::new(false),
             offer_decision: watch::Sender::new(None),
@@ -240,7 +287,7 @@ impl Transfer {
             retry_now: Notify::new(),
             inbound_tx,
             inbound_rx: AsyncMutex::new(inbound_rx),
-            assists: (assist_tx, AsyncMutex::new(assist_rx)),
+            joins: (join_tx, AsyncMutex::new(join_rx)),
             work: AsyncMutex::new(work),
             stats: Stats::default(),
             fsm: Mutex::new(TransferFsm::new()),
@@ -312,16 +359,53 @@ impl Transfer {
         details.last_transport = Some(link.session.path().kind);
         details.lan_blocked = link.lan_blocked;
         details.peer_gauges = None;
-        details.active = Some(ActiveSession {
-            session: link.session.clone(),
-            rtt_us: link.rtt_us.clone(),
-        });
+        details.active = Some(ActiveSession::new(0, link));
+        details.others.clear();
+        details.peer_networks = Networks::default();
+    }
+
+    /// The main connection first.
+    pub fn set_paths<'a>(&self, paths: impl Iterator<Item = (PathId, &'a Link)>) {
+        let mut paths = paths.map(|(id, link)| ActiveSession::new(id, link));
+        let mut details = lock(&self.details);
+        details.active = paths.next();
+        details.others = paths.collect();
+    }
+
+    pub fn paths(&self) -> Vec<ActivePath> {
+        let details = lock(&self.details);
+        let active = details.active.iter().chain(&details.others);
+        active
+            .map(|path| ActivePath {
+                id: path.id,
+                network: path.network,
+                info: path.session.path(),
+                moved: path.arrived.load(Ordering::Relaxed) + path.sent.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// Remembers which networks carried this transfer, in words people know.
+    pub fn note_network(&self, name: &str) {
+        let mut details = lock(&self.details);
+        if !details.networks.iter().any(|known| known == name) {
+            details.networks.push(name.to_owned());
+        }
+    }
+
+    pub fn set_peer_networks(&self, networks: Networks) {
+        lock(&self.details).peer_networks = networks;
+    }
+
+    pub fn peer_networks(&self) -> Networks {
+        lock(&self.details).peer_networks.clone()
     }
 
     pub fn detach(&self) {
         self.stats.lanes.store(0, Ordering::Relaxed);
         self.stats.assist_lanes.store(0, Ordering::Relaxed);
         let mut details = lock(&self.details);
+        details.others.clear();
         if let Some(active) = details.active.take() {
             details.last_route = Some(active.route());
         }
@@ -438,6 +522,7 @@ impl Transfer {
             peer_id: details.peer.as_ref().map(|peer| peer.device_id.to_string()),
             peer_name: details.peer.as_ref().map(|peer| peer.device_name.clone()),
             transport: details.last_transport,
+            networks: details.networks.clone(),
             speed_test: details
                 .manifest
                 .as_ref()

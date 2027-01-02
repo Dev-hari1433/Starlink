@@ -9,8 +9,8 @@ use starlink_protocol::{DeviceId, DeviceIdentity};
 use tokio::sync::mpsc;
 
 use crate::{
-    AuthenticatedSession, PeerAddr, RelayPolicy, TransportError, TransportMode,
-    quic::{IrohQuicTransport, QuicDiagnosis, QuicWindows},
+    AuthenticatedSession, ExtraNetwork, PeerAddr, RelayPolicy, TransportError, TransportMode, adb,
+    quic::{ExtraEndpoint, IrohQuicTransport, QuicDiagnosis, QuicWindows},
     tcp::LanTcpTransport,
 };
 
@@ -205,17 +205,98 @@ impl TransportRouter {
             .map_err(|_| TransportError::Timeout("connecting back over the LAN"))?
     }
 
-    /// Those of `addrs` that are reached over a faster medium than `current`,
-    /// for example since a USB cable was plugged in.
-    pub fn faster_than(&self, current: SocketAddr, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-        let adapters = nic::adapters();
-        let now = ranked(&adapters, &[current])[0].1;
-        // Unknown means that the current network has just disappeared.
-        ranked(&adapters, addrs)
-            .into_iter()
-            .filter(|(_, medium)| now.is_some() && *medium > now)
-            .map(|(addr, _)| addr)
-            .collect()
+    /// The LAN addresses of this device, grouped by adapter.
+    pub fn lan_networks(&self) -> Vec<Vec<SocketAddr>> {
+        let Some(port) = self.lan_port() else {
+            return Vec::new();
+        };
+        let mut networks: Vec<(String, Vec<SocketAddr>)> = Vec::new();
+        for adapter in nic::adapters() {
+            if !adapter.is_usable()
+                || (adapter.address.is_ipv4() && !nic::is_private_address(&adapter.address))
+            {
+                continue;
+            }
+            let addr = SocketAddr::new(adapter.address, port);
+            match networks.iter_mut().find(|(name, _)| *name == adapter.name) {
+                Some((_, addrs)) => addrs.push(addr),
+                None => networks.push((adapter.name, vec![addr])),
+            }
+        }
+        networks.into_iter().map(|(_, addrs)| addrs).collect()
+    }
+
+    /// Ways to the other device that share neither an adapter of this device
+    /// nor one of the other with any connection in `used`, given as own and
+    /// remote address. `networks` are the peer's [`Self::lan_networks`].
+    pub fn spare_routes(
+        &self,
+        used: &[(IpAddr, IpAddr)],
+        networks: &[Vec<SocketAddr>],
+    ) -> Vec<(IpAddr, SocketAddr)> {
+        spare_routes(&nic::adapters(), used, networks)
+    }
+
+    /// One more connection to a device, through a certain adapter.
+    pub async fn connect_from(
+        &self,
+        from: IpAddr,
+        addr: SocketAddr,
+        device_id: DeviceId,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        let Some(tcp) = &self.tcp else {
+            return Err(TransportError::Disabled("LAN TCP"));
+        };
+        let connecting = tcp.connect_from(from, addr, device_id, lanes);
+        tokio::time::timeout(LAN_PRIORITY, connecting)
+            .await
+            .map_err(|_| TransportError::Timeout("connecting a second network"))?
+    }
+
+    /// The same through a phone's USB cable. See [`adb`].
+    pub async fn connect_through_cable(
+        &self,
+        port: u16,
+        device_id: DeviceId,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        let Some(tcp) = &self.tcp else {
+            return Err(TransportError::Disabled("LAN TCP"));
+        };
+        let forwards = tokio::task::spawn_blocking(move || adb::forwards(adb::server(), port))
+            .await
+            .map_err(TransportError::quic)?
+            .map_err(|error| TransportError::Unreachable(error.to_string()))?;
+        for forward in &forwards {
+            let addrs = [(forward.local, None)];
+            let connecting = tcp.connect(&addrs, Some(device_id), lanes);
+            if let Ok(Ok(session)) = tokio::time::timeout(LAN_PRIORITY, connecting).await {
+                return Ok(session);
+            }
+        }
+        Err(TransportError::Unreachable(
+            "not the phone on the cable".into(),
+        ))
+    }
+
+    /// Prepares connections through a network that is not the default.
+    pub async fn extra(&self, network: ExtraNetwork) -> Result<ExtraEndpoint, TransportError> {
+        match &self.quic {
+            Some(quic) => quic.extra(network).await,
+            None => Err(TransportError::Disabled("QUIC")),
+        }
+    }
+
+    pub async fn connect_extra(
+        &self,
+        extra: &ExtraEndpoint,
+        peer: &PeerAddr,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        match &self.quic {
+            Some(quic) => quic.connect_extra(extra, peer).await,
+            None => Err(TransportError::Disabled("QUIC")),
+        }
     }
 
     /// A QUIC connection that stays on the local network, next to TCP.
@@ -296,6 +377,49 @@ impl TransportRouter {
     }
 }
 
+fn spare_routes(
+    adapters: &[NetworkAdapter],
+    used: &[(IpAddr, IpAddr)],
+    networks: &[Vec<SocketAddr>],
+) -> Vec<(IpAddr, SocketAddr)> {
+    let used: Vec<(IpAddr, IpAddr)> = used
+        .iter()
+        .map(|(own, remote)| (own.to_canonical(), remote.to_canonical()))
+        .collect();
+    let mut taken: Vec<&str> = adapters
+        .iter()
+        .filter(|adapter| used.iter().any(|(own, _)| *own == adapter.address))
+        .map(|adapter| adapter.name.as_str())
+        .collect();
+    let mut routes = Vec::new();
+    for network in networks {
+        let in_use = network.iter().any(|addr| {
+            used.iter()
+                .any(|(_, remote)| *remote == addr.ip().to_canonical())
+        });
+        if in_use {
+            continue;
+        }
+        let route = network.iter().find_map(|addr| {
+            let ip = addr.ip().to_canonical();
+            adapters
+                .iter()
+                .find(|adapter| {
+                    adapter.is_usable()
+                        && adapter.is_neighbor(ip)
+                        && adapter.address != ip
+                        && !taken.contains(&adapter.name.as_str())
+                })
+                .map(|adapter| (adapter, SocketAddr::new(ip, addr.port())))
+        });
+        if let Some((adapter, addr)) = route {
+            taken.push(&adapter.name);
+            routes.push((adapter.address, addr));
+        }
+    }
+    routes
+}
+
 /// Every address with the medium that leads there.
 fn ranked(adapters: &[NetworkAdapter], addrs: &[SocketAddr]) -> Vec<(SocketAddr, Option<Medium>)> {
     // Nothing to sort, and asking Windows for the types takes time.
@@ -313,6 +437,45 @@ fn ranked(adapters: &[NetworkAdapter], addrs: &[SocketAddr]) -> Vec<(SocketAddr,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use starlink_discovery::nic::AdapterKind;
+
+    #[test]
+    fn a_second_connection_uses_other_adapters_on_both_sides()
+    -> Result<(), std::net::AddrParseError> {
+        let adapter = |name: &str, ip: &str, prefix_len| {
+            Ok::<_, std::net::AddrParseError>(NetworkAdapter {
+                name: name.into(),
+                address: ip.parse()?,
+                prefix_len,
+                kind: AdapterKind::Physical,
+            })
+        };
+        let own = [
+            adapter("Wi-Fi", "192.168.1.20", 24)?,
+            adapter("Wi-Fi", "fd00::20", 64)?,
+            adapter("Ethernet 5", "192.168.42.10", 24)?,
+        ];
+        let wifi: Vec<SocketAddr> = vec!["192.168.1.7:9".parse()?, "[fd00::7]:9".parse()?];
+        let usb: Vec<SocketAddr> = vec!["192.168.42.129:9".parse()?];
+        let networks = [wifi, usb.clone()];
+        let on_wifi = [("192.168.1.20".parse()?, "192.168.1.7".parse()?)];
+        let cable = ("192.168.42.10".parse()?, usb[0]);
+        assert_eq!(spare_routes(&own, &on_wifi, &networks), [cable]);
+        let on_cable = [(cable.0, usb[0].ip())];
+        assert_eq!(
+            spare_routes(&own, &on_cable, &networks),
+            [("192.168.1.20".parse()?, "192.168.1.7:9".parse()?)]
+        );
+        let both = [on_wifi[0], on_cable[0]];
+        assert_eq!(spare_routes(&own, &both, &networks), []);
+        // Two adapters of ours on one network do not double the peer's Wi-Fi.
+        let desk = [
+            adapter("Wi-Fi", "192.168.1.20", 24)?,
+            adapter("Ethernet", "192.168.1.21", 24)?,
+        ];
+        assert_eq!(spare_routes(&desk, &on_wifi, &networks[..1]), []);
+        Ok(())
+    }
     use crate::TransportKind;
     use bytes::Bytes;
     use starlink_protocol::{BlockDesc, BlockLayout, DataHeader, hash_block};

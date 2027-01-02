@@ -150,12 +150,16 @@ void main() {
     );
     expect(done.verifiedBytes, 64 * _mib);
     expect(done.peerName, 'alice');
-    // Some cloud machines have no private address; LAN TCP needs one.
+    // Without a private address, LAN TCP works once the devices hear each
+    // other's broadcasts, which may be too late for this transfer.
     final doctor = await alice.engine.doctor();
     final hasLan = doctor.adapters.any(
       (adapter) => adapter.usable && _isPrivate(adapter.address),
     );
-    expect(done.route, hasLan ? RouteKind.lanTcp : RouteKind.quicDirect);
+    expect(
+      done.route,
+      hasLan ? RouteKind.lanTcp : anyOf(RouteKind.lanTcp, RouteKind.quicDirect),
+    );
     final saved = File(done.savedPaths.single);
     expect(saved.parent.absolute.path, bob.downloads.absolute.path);
     expect(await _same(saved, file), isTrue, reason: 'the bytes differ');

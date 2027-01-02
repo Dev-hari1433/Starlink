@@ -5,9 +5,11 @@
 //!
 //! [`TransportRouter`] picks between them.
 
+pub mod adb;
 mod congestion;
 pub mod control_io;
 pub mod error;
+mod extra;
 pub mod lane;
 pub mod quic;
 pub mod router;
@@ -19,8 +21,9 @@ pub mod tls;
 
 pub use control_io::{ControlRx, ControlTx};
 pub use error::TransportError;
+pub use extra::ExtraNetwork;
 pub use lane::{LaneRx, LaneTx};
-pub use quic::{NatMapping, QuicDiagnosis, QuicWindows};
+pub use quic::{ExtraEndpoint, NatMapping, QuicDiagnosis, QuicWindows};
 pub use router::{Dialed, RouterConfig, TransportRouter};
 pub use session::{
     AuthenticatedSession, Losses, PathInfo, PeerAddr, RelayPolicy, TransportKind, TransportMode,

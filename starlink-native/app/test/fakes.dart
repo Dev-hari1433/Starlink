@@ -35,7 +35,7 @@ TransferView transfer({
   phase: phase,
   error: error,
   canRetry: canRetry,
-  peerId: 'peer-1',
+  peerId: phase == Phase.pairing ? null : 'peer-1',
   peerName: peerName,
   route: RouteKind.lanTcp,
   path: 'LAN Kernel TCP · 4 lanes',
@@ -73,6 +73,7 @@ class FakeEngine implements Engine {
   final _transfers = StreamController<List<TransferView>>.broadcast();
   final _nearby = StreamController<List<Device>>.broadcast();
   final _routes = StreamController<RouteChange>.broadcast();
+  final _codes = StreamController<CodeNotice>.broadcast();
   final trusted = <Device>[];
   List<TransferView> current = const [];
 
@@ -185,9 +186,50 @@ class FakeEngine implements Engine {
       transferId: 's1',
       ticket: 'starlink1:${'A' * 200}',
       code: 'K7M2QX',
-      codeWorksOnline: false,
     );
   }
+
+  @override
+  Future<String> replaceShare({
+    required String transferId,
+    required List<Payload> payloads,
+  }) async {
+    calls.add('replaceShare $transferId ${payloads.length}');
+    final id = '$transferId+';
+    emit([
+      for (final each in current)
+        if (each.id != transferId) each,
+      transfer(id: id, phase: Phase.pairing),
+    ]);
+    return id;
+  }
+
+  /// What entered codes lead to. Others do not exist.
+  final owners = <String, CodeOwner>{};
+  Completer<void>? searching;
+  CodeReach reach = CodeReach.anywhere;
+
+  void emitCode(CodeNotice notice) => _codes.add(notice);
+
+  @override
+  Future<CodeOwner> findCode({required String code}) async {
+    calls.add('findCode $code');
+    await searching?.future;
+    return owners[code] ?? (throw Exception('no device shows this code'));
+  }
+
+  @override
+  Future<InboxOffer> openInbox() async {
+    calls.add('openInbox');
+    return InboxOffer(code: 'HJ4K9P', ticket: 'starlink1:${'B' * 200}');
+  }
+
+  @override
+  void closeInbox() => calls.add('closeInbox');
+  @override
+  CodeReach? codeReach({required String code}) => reach;
+  @override
+  Stream<CodeNotice> watchCodes() => _codes.stream;
 
   @override
   Future<String> speedTest({required Target target}) async {
@@ -206,6 +248,12 @@ class FakeEngine implements Engine {
   @override
   void setDownloadDir({required String dir}) =>
       calls.add('setDownloadDir $dir');
+  @override
+  void setMobileNetwork({PlatformInt64? handle}) =>
+      calls.add('setMobileNetwork $handle');
+  @override
+  Future<DiskSpeed> measureDisk({required int mebibytes}) async =>
+      const DiskSpeed(usual: 300, direct: 900);
   @override
   void setMode({required Mode mode}) => calls.add('setMode ${mode.name}');
   @override
@@ -298,6 +346,31 @@ class FakePlatform implements PlatformServices {
   @override
   Future<void> setExplorerMenu(bool enabled) async =>
       calls.add('setExplorerMenu $enabled');
+
+  @override
+  bool get canBoost => !isDesktop;
+  @override
+  bool get hasMobileData => !isDesktop;
+
+  /// What goes wrong when a direct network is asked for.
+  String? boostProblem;
+  @override
+  Future<BoostNetwork> startBoost() async {
+    calls.add('startBoost');
+    final problem = boostProblem;
+    if (problem != null) throw Exception(problem);
+    return const BoostNetwork(
+      name: 'DIRECT-k7-Starlink',
+      password: 'mq7x2abcde',
+      frequencyMhz: 5180,
+    );
+  }
+
+  @override
+  Future<void> stopBoost() async => calls.add('stopBoost');
+  @override
+  Future<void> useMobileData(bool wanted) async =>
+      calls.add('useMobileData $wanted');
 
   WifiView? wifi = const WifiView(frequencyMhz: 5180, megabits: 433);
   @override

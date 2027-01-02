@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use starlink_core::{
-    AcceptPolicy, Direction, NodeConfig, NodeEvent, PayloadSource, PeerTarget, StarlinkNode,
-    TransferState,
+    AcceptPolicy, CodeReach, Direction, NodeConfig, NodeEvent, PayloadSource, PeerTarget,
+    StarlinkNode, TransferState,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -51,6 +51,7 @@ fn node_config(device: &DeviceArgs, download_dir: PathBuf) -> Result<NodeConfig,
     config.rendezvous = device.rendezvous.clone();
     config.profile = device.profile.into();
     config.advertise_loopback = device.loopback;
+    config.bonding = !device.no_bond;
     Ok(config)
 }
 
@@ -72,27 +73,16 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
     let mut config = node_config(device, PathBuf::from("."))?;
     config.mode = args.mode.into();
     config.lanes = args.lanes.unwrap_or(config.profile.default_lanes());
-    let node = StarlinkNode::start(config).await?;
+    let node = start(device, config).await?;
     let sources = args.paths.into_iter().map(PayloadSource::Path).collect();
     let outcome = async {
         let id = match args.to {
-            Some(to) => {
-                let target = peer_target(&to);
-                if matches!(target, PeerTarget::Code(_)) {
-                    return Err(CliError::Usage("--to needs a ticket or a device id"));
-                }
-                node.send(sources, target).await?
-            }
+            Some(to) => node.send(sources, peer_target(&to)).await?,
             None => {
                 let share = node.share(sources).await?;
                 println!("Ticket: {}", share.ticket);
                 if let Some(code) = &share.code {
-                    let reach = if share.code_works_online {
-                        "from anywhere with the same --relay"
-                    } else {
-                        "same network"
-                    };
-                    println!("Code:   {code} ({reach})");
+                    println!("Code:   {code}");
                 }
                 println!("On the other device: starlink receive --ticket <TICKET or CODE>");
                 share.transfer_id
@@ -108,13 +98,10 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
 /// `starlink bench-live`
 pub async fn bench_live(device: &DeviceArgs, args: BenchLiveArgs) -> Result<(), CliError> {
     let target = peer_target(&args.to);
-    if matches!(target, PeerTarget::Code(_)) {
-        return Err(CliError::Usage("--to needs a ticket or a device id"));
-    }
     let mut config = node_config(device, PathBuf::from("."))?;
     config.mode = args.mode.into();
     config.lanes = config.profile.default_lanes();
-    let node = StarlinkNode::start(config).await?;
+    let node = start(device, config).await?;
     let outcome = async {
         let id = node.speed_test(target).await?;
         follow(&node, Some(&id)).await
@@ -133,7 +120,7 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
         config.accept = AcceptPolicy::AcceptAll;
         config.auto_confirm_sas = true;
     }
-    let node = StarlinkNode::start(config).await?;
+    let node = start(device, config).await?;
     let outcome = async {
         match args.ticket {
             Some(ticket) => {
@@ -141,8 +128,13 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
                 follow(&node, Some(&id)).await
             }
             None => {
+                let inbox = node.open_inbox().await?;
                 println!("Device: {}", node.device_id());
-                println!("Ticket: {}", node.receive_ticket().await?);
+                println!("Ticket: {}", inbox.ticket);
+                if let Some(code) = &inbox.code {
+                    println!("Code:   {code}");
+                }
+                println!("On the other device: starlink send --to <TICKET or CODE> <FILES>");
                 println!("Waiting for files. Press Ctrl+C to stop.");
                 follow(&node, None).await
             }
@@ -151,6 +143,13 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
     .await;
     node.shutdown().await;
     outcome
+}
+
+async fn start(device: &DeviceArgs, config: NodeConfig) -> Result<StarlinkNode, CliError> {
+    let node = StarlinkNode::start(config).await?;
+    let extra = device.extra_adapter.clone();
+    node.set_extra_network(extra.map(starlink_core::ExtraNetwork::Adapter));
+    Ok(node)
 }
 
 /// `starlink discover`
@@ -272,6 +271,13 @@ async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError>
                 {
                     eprintln!("\nPath changed: {previous} -> {current}");
                 }
+                Ok(NodeEvent::CodeReachChanged { code, reach }) => {
+                    let place = match reach {
+                        CodeReach::Anywhere => "from anywhere",
+                        CodeReach::Publishing | CodeReach::LocalNetwork => "on this network only",
+                    };
+                    eprintln!("Code {code} works {place}.");
+                }
                 Err(RecvError::Closed) => return Ok(()),
                 Err(RecvError::Lagged(_)) => if let Some(id) = only {
                     let state = node.snapshot(id)?.state;
@@ -283,6 +289,16 @@ async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError>
             },
         }
     }
+}
+
+/// Such as ` · over LAN Kernel TCP (Wi-Fi + USB)`.
+fn route(done: &starlink_core::TransferSnapshot) -> String {
+    let networks = match done.networks.as_slice() {
+        [] | [_] => String::new(),
+        several => format!(" ({})", several.join(" + ")),
+    };
+    done.transport
+        .map_or_else(String::new, |kind| format!(" · over {kind}{networks}"))
 }
 
 fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), CliError> {
@@ -299,8 +315,7 @@ fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), Cl
                     "Link speed test: {:.0} Mbit/s ({:.1} MB/s) without disks{}",
                     done.average_gbps() * 1e3,
                     done.average_gbps() * 125.0,
-                    done.transport
-                        .map_or_else(String::new, |kind| format!(" · over {kind}")),
+                    route(&done),
                 );
                 return Ok(());
             }
@@ -310,8 +325,7 @@ fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), Cl
                 ui::bytes(done.total_bytes),
                 done.average_gbps(),
                 done.verify_ms,
-                done.transport
-                    .map_or_else(String::new, |kind| format!(" · over {kind}")),
+                route(&done),
             );
             for path in done.saved_paths.iter().take(10) {
                 println!("  {}", ui::printable(path));

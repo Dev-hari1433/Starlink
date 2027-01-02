@@ -273,6 +273,54 @@ pub fn media(adapters: &[NetworkAdapter], ips: &[IpAddr]) -> Vec<Option<Medium>>
         .collect()
 }
 
+/// The adapter that has the address `ip`.
+pub fn adapter_name(ip: IpAddr) -> Option<String> {
+    let mut adapters = adapters().into_iter();
+    adapters.find(|own| own.address == ip).map(|own| own.name)
+}
+
+/// The network that leads to `ip`, in words people know.
+pub fn describe(ip: IpAddr) -> &'static str {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return "This device";
+    }
+    let adapters = adapters();
+    let Some(adapter) = adapters
+        .iter()
+        .find(|adapter| adapter.is_usable() && adapter.is_neighbor(ip))
+    else {
+        return "Network";
+    };
+    match medium(adapter, wireless_addresses().contains(&adapter.address)) {
+        Medium::Bluetooth => "Bluetooth",
+        Medium::Wireless => "Wi-Fi",
+        Medium::Cable if is_usb(adapter) => "USB",
+        Medium::Cable => "Ethernet",
+    }
+}
+
+/// Whether an adapter is the network of a phone on a USB cable.
+fn is_usb(adapter: &NetworkAdapter) -> bool {
+    let usb = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        ["rndis", "usb", "ncm"]
+            .iter()
+            .any(|part| text.contains(part))
+    };
+    // Windows only tells in the description: "Remote NDIS based Internet
+    // Sharing Device" or "UsbNcm Host Device".
+    usb(&adapter.name)
+        || (cfg!(windows)
+            && netdev::get_interfaces().iter().any(|interface| {
+                interface.ip_addrs().contains(&adapter.address)
+                    && interface
+                        .description
+                        .as_deref()
+                        .is_some_and(|text| usb(text) || text.contains("Remote NDIS"))
+            }))
+}
+
 /// Whether `ip` belongs to an adapter of this device that nobody else can reach.
 pub fn is_unreachable_own_address(adapters: &[NetworkAdapter], ip: IpAddr) -> bool {
     adapters.iter().any(|adapter| {

@@ -6,6 +6,7 @@ import '../../core/app_model.dart';
 import '../../core/format.dart';
 import '../../core/theme.dart';
 import '../../src/rust/api/types.dart';
+import '../pairing/code_card.dart';
 
 /// Choose files, then tap a device or show a code.
 class SendPanel extends StatelessWidget {
@@ -141,18 +142,44 @@ class _StagedItems extends StatelessWidget {
         const SizedBox(height: 8),
         const _PickButtons(),
         const SizedBox(height: 16),
-        FilledButton.icon(
-          onPressed: model.preparing ? null : model.shareStaged,
-          icon: model.preparing
-              ? const SizedBox.square(
-                  dimension: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.qr_code_2, size: 18),
-          label: Text(model.preparing ? 'Reading files' : 'Show code and QR'),
-        ),
+        const _ShareCode(),
+        const SizedBox(height: 4),
         TextButton(onPressed: model.clearStaged, child: const Text('Clear')),
       ],
+    );
+  }
+}
+
+/// The code that the chosen files wait under, shown without being asked for.
+class _ShareCode extends StatelessWidget {
+  const _ShareCode();
+
+  @override
+  Widget build(BuildContext context) {
+    final model = AppScope.of(context);
+    final share = model.share?.offer;
+    final error = model.shareError;
+    if (share == null && error == null) {
+      return const BusyLine('Preparing the code…');
+    }
+    if (share == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            error!,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+          TextButton(onPressed: model.reshare, child: const Text('Try again')),
+        ],
+      );
+    }
+    return CodeCard(
+      code: share.code,
+      codeKey: const Key('share-code'),
+      hint: 'Enter this code on the other device to receive.',
+      ticket: share.ticket,
+      onShowQr: () => model.showQr(visible: true),
     );
   }
 }

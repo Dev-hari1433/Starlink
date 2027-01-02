@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use starlink_discovery::{BEACON_PORT, CodeKind};
 use starlink_protocol::ContentKind;
 use starlink_transport::{RelayPolicy, TransportKind, TransportMode};
 
@@ -65,11 +66,20 @@ pub struct NodeConfig {
     pub lan_port: u16,
     pub profile: RuntimeProfile,
     pub relays: RelayPolicy,
-    /// Address of the service that finds codes over the internet. `None` uses
-    /// the one beside your own relay; the public relays have none.
+    /// Address of a service that finds codes over the internet. `None` uses the
+    /// one beside your own relay. With the public relays, the public board of
+    /// the same operator is used as well.
     pub rendezvous: Option<String>,
     /// Announce this device and browse for others on the local network.
     pub discovery: bool,
+    /// Use mDNS for that.
+    pub mdns: bool,
+    /// Use plain UDP packets on this port for that, as many networks block
+    /// mDNS. `None` turns it off.
+    pub beacon_port: Option<u16>,
+    /// Use every network between two devices at once, such as Wi-Fi and a USB
+    /// cable.
+    pub bonding: bool,
     /// Also reachable from the same machine.
     pub advertise_loopback: bool,
     pub accept: AcceptPolicy,
@@ -103,6 +113,9 @@ impl NodeConfig {
             relays: default_relays(),
             rendezvous: None,
             discovery: true,
+            mdns: true,
+            beacon_port: Some(BEACON_PORT),
+            bonding: true,
             advertise_loopback: false,
             accept: AcceptPolicy::Ask,
             auto_confirm_sas: false,
@@ -120,8 +133,7 @@ impl NodeConfig {
 pub enum PeerTarget {
     /// A `starlink1:` ticket. Needs no code comparison.
     Ticket(String),
-    /// A 6-character code shown by a device on the same network, or by one
-    /// anywhere that uses the same relay of your own.
+    /// A 6-character code shown by another device, nearby or anywhere.
     Code(String),
     /// The id of a device from the nearby list.
     Nearby(String),
@@ -132,9 +144,44 @@ pub enum PeerTarget {
 pub struct ShareInfo {
     pub transfer_id: String,
     pub ticket: String,
+    /// Works nearby at once; see [`NodeEvent::CodeReachChanged`] for the rest.
     pub code: Option<String>,
-    /// The code works from anywhere, not just on the same local network.
-    pub code_works_online: bool,
+}
+
+/// Ways for others to send files to this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxInfo {
+    pub code: Option<String>,
+    pub ticket: String,
+}
+
+/// From where a code of this device can be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeReach {
+    /// On the local network; the internet follows in a moment.
+    Publishing,
+    /// Only on the local network, because there is no internet.
+    LocalNetwork,
+    Anywhere,
+}
+
+/// Where a code is being looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeSearchStage {
+    LocalNetwork,
+    /// On the internet as well.
+    Internet,
+}
+
+/// The device that shows a code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundCode {
+    pub code: String,
+    pub kind: CodeKind,
+    pub device_id: String,
+    pub device_name: String,
+    /// Found over the internet, not on the local network.
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +233,16 @@ pub enum NodeEvent {
         previous: TransportKind,
         current: TransportKind,
     },
+    /// A code of this device can now be found from elsewhere, or no longer.
+    CodeReachChanged {
+        code: String,
+        reach: CodeReach,
+    },
+    /// Progress of looking up a code that was entered here.
+    CodeSearch {
+        code: String,
+        stage: CodeSearchStage,
+    },
     PeerDiscovered(NearbyDevice),
     PeerUpdated(NearbyDevice),
     PeerLost {
@@ -202,6 +259,8 @@ pub struct TransferSnapshot {
     pub peer_id: Option<String>,
     pub peer_name: Option<String>,
     pub transport: Option<TransportKind>,
+    /// The networks that carried it so far, such as `Wi-Fi` and `USB`.
+    pub networks: Vec<String>,
     /// Measures the connection; nothing is read from or written to a disk.
     pub speed_test: bool,
     pub file_count: u32,

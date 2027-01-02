@@ -1,7 +1,8 @@
 use std::{
+    collections::{HashMap, HashSet},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -11,19 +12,18 @@ use starlink_protocol::{
     ProtocolError, TransferId, TransferPlan, control::Gauges, hash_block,
 };
 use starlink_storage::{Allocation, BlockSink, DiskSink, IncomingRecord, Slab, StorageError};
-use starlink_transport::{LaneRx, TransportError, TransportSession};
+use starlink_transport::{LaneRx, TransportError};
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     AcceptPolicy, NodeEvent, TransferError, TransferState,
+    bonding::{Bundle, Heard, PathId},
     link::Link,
     node::Inner,
     reorder::Reorder,
-    send::{
-        GAUGES_INTERVAL, MAX_RESENDS, STALL_TIMEOUT, apply_remote_pause, set_progress, unexpected,
-    },
-    transfer::{PREVIEW_FILES, Question, Route, SessionEnd, Transfer},
+    send::{GAUGES_INTERVAL, MAX_RESENDS, Pausing, STALL_TIMEOUT, set_progress, unexpected},
+    transfer::{Joining, PREVIEW_FILES, Question, Route, SessionEnd, Transfer, lock},
 };
 
 /// Save a checkpoint after this many bytes or this much time. What the last
@@ -39,10 +39,19 @@ const GAP_PATIENCE: Duration = Duration::from_millis(100);
 const MAX_SPEED_TEST: u64 = 1024 * 1024 * 1024;
 
 enum Event {
-    Written { index: u32, digest: Digest },
-    Corrupt { index: u32 },
+    Written {
+        index: u32,
+        digest: Digest,
+    },
+    Corrupt {
+        index: u32,
+    },
+    /// A block that was there already came again.
+    Repeated {
+        index: u32,
+    },
     Committed(Result<(), Vec<(u32, Digest)>>),
-    Lost(String),
+    Lost(PathId, String),
     Failed(TransferError),
 }
 
@@ -121,7 +130,10 @@ impl ReceiveState {
                     self.record(index, digest);
                 }
                 Event::Committed(result) => self.committed(result),
-                Event::Corrupt { .. } | Event::Lost(_) | Event::Failed(_) => {}
+                Event::Corrupt { .. }
+                | Event::Repeated { .. }
+                | Event::Lost(..)
+                | Event::Failed(_) => {}
             }
         }
     }
@@ -271,13 +283,8 @@ async fn session(
         received: state.received.clone(),
     })
     .await?;
-    if *transfer.paused.borrow() {
-        transfer.advance(TransferState::Paused)?;
-        link.send(ControlFrame::Pause).await?;
-    } else {
-        transfer.advance(TransferState::Transferring)?;
-    }
-    let root = receive_blocks(node, transfer, state, link).await?;
+    let pausing = Pausing::start(transfer, link).await?;
+    let root = receive_blocks(node, transfer, state, link, pausing).await?;
     finalize(node, transfer, state, link, root).await
 }
 
@@ -325,6 +332,7 @@ async fn prepare(
     let asks = match node.config.accept {
         // Whoever entered the ticket or code already asked for these files.
         _ if matches!(transfer.route, Route::Dial { .. }) => false,
+        _ if transfer.invited.load(Ordering::Relaxed) => false,
         // Nothing is stored, and both devices know each other by now.
         _ if speed_test => false,
         AcceptPolicy::Ask => true,
@@ -476,9 +484,11 @@ async fn receive_blocks(
     transfer: &Arc<Transfer>,
     state: &mut ReceiveState,
     link: &mut Link,
+    mut pausing: Pausing,
 ) -> Result<Digest, SessionEnd> {
     let stop = CancellationToken::new();
     let _stop_lanes = stop.clone().drop_guard();
+    let have = Arc::new(Mutex::new(state.received.clone()));
     let context = LaneContext {
         node: node.clone(),
         transfer: transfer.clone(),
@@ -486,19 +496,30 @@ async fn receive_blocks(
         sink: state.sink.clone(),
         events: state.events_tx.clone(),
         jobs: state.jobs.clone(),
-        arrived: link.arrived.clone(),
+        have: have.clone(),
         in_order: spawn_writer(node, transfer, state),
     };
-    spawn_lanes(&context, link.session.clone(), &stop, false);
-    let mut assist_links = Vec::new();
-    let mut assists = transfer.assists.1.lock().await;
+    // Lanes of a connection end with its token.
+    let mut carriers = HashMap::new();
+    let start = |path: PathId, link: &Link, assist: bool| {
+        let ended = stop.child_token();
+        spawn_lanes(&context, path, link, &ended, assist);
+        ended
+    };
+    carriers.insert(0, start(0, link, false));
+    let mut bundle = Bundle::new(link, transfer.clone());
+    let mut joins = transfer.joins.1.lock().await;
+    let mut networks = node.networks.subscribe();
+    networks.mark_changed();
     let mut paused = transfer.paused.subscribe();
-    let mut peer_knows_paused = *paused.borrow_and_update();
+    paused.borrow_and_update();
     let mut last_progress = Instant::now();
     let mut last_ack = Instant::now();
-    let mut arrived = link.arrived.load(Ordering::Relaxed);
+    let mut arrived = bundle.arrived();
     let mut ticks = tokio::time::interval(Duration::from_millis(250));
     let mut damaged = 0u32;
+    // Damaged blocks that did not come again yet.
+    let mut wanted = HashSet::new();
     let (mut sent_gauges, mut last_gauges) = (Gauges::default(), Instant::now());
     let mut root = None;
     loop {
@@ -506,6 +527,23 @@ async fn receive_blocks(
             && state.received.is_complete()
         {
             return Ok(root);
+        }
+        if bundle.take_moved() {
+            // What was said last may be lost with the old connection.
+            bundle.send(pausing.repeat()).await?;
+            bundle
+                .send(ControlFrame::BitSetSync {
+                    received: state.received.clone(),
+                })
+                .await?;
+            for index in &wanted {
+                bundle
+                    .send(ControlFrame::BlockResendRequest {
+                        block_index: *index,
+                    })
+                    .await?;
+            }
+            networks.mark_changed();
         }
         tokio::select! {
             Some(event) = state.events.recv() => {
@@ -518,9 +556,12 @@ async fn receive_blocks(
                                 let bytes = state.plan.content_len(index);
                                 transfer.stats.verified_blocks.fetch_add(1, Ordering::Relaxed);
                                 transfer.stats.verified_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                lock(&have).insert(index);
+                                wanted.remove(&index);
                             }
                             acks.push(index);
                         }
+                        Event::Repeated { index } => acks.push(index),
                         Event::Corrupt { index } => {
                             tracing::warn!(index, "damaged block, requesting it again");
                             transfer.stats.corrupt_blocks.fetch_add(1, Ordering::Relaxed);
@@ -530,11 +571,17 @@ async fn receive_blocks(
                                     "too many damaged blocks".into(),
                                 ).into());
                             }
-                            link.send(ControlFrame::BlockResendRequest { block_index: index })
+                            wanted.insert(index);
+                            bundle.send(ControlFrame::BlockResendRequest { block_index: index })
                                 .await?;
                         }
                         Event::Committed(result) => state.committed(result),
-                        Event::Lost(reason) => return Err(SessionEnd::Lost(reason)),
+                        Event::Lost(path, reason) => {
+                            bundle.retire(path, reason).await?;
+                            if let Some(ended) = carriers.remove(&path) {
+                                ended.cancel();
+                            }
+                        }
                         Event::Failed(error) => return Err(error.into()),
                     }
                     next = state.events.try_recv().ok();
@@ -542,44 +589,51 @@ async fn receive_blocks(
                 if !acks.is_empty() {
                     last_progress = Instant::now();
                     last_ack = last_progress;
-                    link.send(ControlFrame::BlockAck { indices: acks }).await?;
+                    bundle.send(ControlFrame::BlockAck { indices: acks }).await?;
                 }
                 if state.commit_due() {
                     state.commit(node, false);
                 }
             }
-            frame = link.recv() => match frame? {
-                ControlFrame::Complete { root: announced } => root = Some(announced),
-                ControlFrame::Pause => {
-                    peer_knows_paused = true;
-                    apply_remote_pause(transfer, true)?;
+            heard = bundle.recv() => match heard? {
+                Heard::Gone(path) => {
+                    if let Some(ended) = carriers.remove(&path) {
+                        ended.cancel();
+                    }
                 }
-                ControlFrame::Resume => {
-                    peer_knows_paused = false;
-                    apply_remote_pause(transfer, false)?;
-                    link.send(ControlFrame::BitSetSync { received: state.received.clone() }).await?;
-                }
-                ControlFrame::Cancel => return Err(SessionEnd::PeerCancelled),
-                ControlFrame::Error { message } => {
-                    return Err(TransferError::Remote(message).into());
-                }
-                ControlFrame::Gauges(gauges) => transfer.set_peer_gauges(gauges),
-                ControlFrame::WantAssist => node.dial_assist(transfer),
-                other => return Err(unexpected(&other)),
+                Heard::Frame(frame) => match frame {
+                    ControlFrame::Complete { root: announced } => root = Some(announced),
+                    ControlFrame::SetPaused { paused, change } => {
+                        if pausing.heard(transfer, paused, change)? && !paused {
+                            bundle.send(ControlFrame::BitSetSync {
+                                received: state.received.clone(),
+                            }).await?;
+                        }
+                    }
+                    ControlFrame::Cancel => return Err(SessionEnd::PeerCancelled),
+                    ControlFrame::Error { message } => {
+                        return Err(TransferError::Remote(message).into());
+                    }
+                    ControlFrame::Gauges(gauges) => transfer.set_peer_gauges(gauges),
+                    ControlFrame::Networks(networks) => transfer.set_peer_networks(networks),
+                    ControlFrame::WantAssist => node.dial_assist(transfer),
+                    other => return Err(unexpected(&other)),
+                },
             },
-            Some(assist) = assists.recv() => {
-                spawn_lanes(&context, assist.session.clone(), &stop, true);
-                assist_links.push(assist);
+            Some(Joining { link, bond }) = joins.recv() => {
+                let remote = link.session.path().remote;
+                let id = bundle.add(link);
+                tracing::info!(id, %remote, bond, "one more connection");
+                if let Some(link) = bundle.get(id) {
+                    carriers.insert(id, start(id, link, !bond));
+                }
             }
             _ = paused.changed() => {
                 let now_paused = *paused.borrow_and_update();
-                if now_paused != peer_knows_paused {
-                    peer_knows_paused = now_paused;
-                    if now_paused {
-                        link.send(ControlFrame::Pause).await?;
-                    } else {
-                        link.send(ControlFrame::Resume).await?;
-                        link.send(ControlFrame::BitSetSync { received: state.received.clone() })
+                if let Some(frame) = pausing.say(now_paused) {
+                    bundle.send(frame).await?;
+                    if !now_paused {
+                        bundle.send(ControlFrame::BitSetSync { received: state.received.clone() })
                             .await?;
                     }
                 }
@@ -588,7 +642,12 @@ async fn receive_blocks(
                 }
                 last_progress = Instant::now();
             }
+            _ = networks.changed() => {
+                let networks = networks.borrow_and_update().clone();
+                bundle.send(ControlFrame::Networks(networks)).await?;
+            }
             _ = ticks.tick() => {
+                bundle.check();
                 let now_paused = *transfer.paused.borrow();
                 if state.commit_due() || now_paused {
                     state.commit(node, now_paused);
@@ -596,16 +655,16 @@ async fn receive_blocks(
                 let gauges = transfer.gauges();
                 if gauges != sent_gauges && last_gauges.elapsed() >= GAUGES_INTERVAL {
                     (sent_gauges, last_gauges) = (gauges, Instant::now());
-                    link.send(ControlFrame::Gauges(gauges)).await?;
+                    bundle.send(ControlFrame::Gauges(gauges)).await?;
                 }
                 // On a slow connection a block takes longer than the sender waits.
-                let now_arrived = link.arrived.load(Ordering::Relaxed);
+                let now_arrived = bundle.arrived();
                 if now_arrived != arrived {
                     arrived = now_arrived;
                     last_progress = Instant::now();
                     if last_ack.elapsed() > SIGN_OF_LIFE {
                         last_ack = last_progress;
-                        link.send(ControlFrame::BlockAck { indices: Vec::new() }).await?;
+                        bundle.send(ControlFrame::BlockAck { indices: Vec::new() }).await?;
                     }
                 }
                 let idle_ok = *transfer.paused.borrow() || state.received.is_complete();
@@ -811,20 +870,28 @@ impl Writer {
 /// Accepts data lanes and starts a reader on each, until `stop`.
 fn spawn_lanes(
     context: &LaneContext,
-    session: Arc<dyn TransportSession>,
+    path: PathId,
+    link: &Link,
     stop: &CancellationToken,
     assist: bool,
 ) {
     let (context, stop) = (context.clone(), stop.clone());
+    let (session, arrived) = (link.session.clone(), link.arrived.clone());
     context.jobs.clone().spawn(async move {
         let accept = async {
             while let Ok(Some(lane)) = session.next_recv_lane().await {
                 let (context, stop) = (context.clone(), stop.clone());
+                let arrived = arrived.clone();
                 context.jobs.clone().spawn(async move {
                     tokio::select! {
                         () = stop.cancelled() => {}
-                        result = context.read_lane(lane, assist) => if let Err(error) = result {
-                            let _ = context.events.send(error);
+                        result = context.read_lane(lane, &arrived, assist) => {
+                            let event = match result {
+                                Ok(()) => return,
+                                Err(LaneError::Lost(reason)) => Event::Lost(path, reason),
+                                Err(LaneError::Failed(error)) => Event::Failed(error),
+                            };
+                            let _ = context.events.send(event);
                         }
                     }
                 });
@@ -845,12 +912,19 @@ struct LaneContext {
     sink: Arc<BlockSink>,
     events: mpsc::UnboundedSender<Event>,
     jobs: TaskTracker,
-    arrived: Arc<AtomicU64>,
+    /// Blocks on disk. They may come twice over different networks.
+    have: Arc<Mutex<BlockBitSet>>,
     /// Where verified blocks go on devices that write in order.
     in_order: Option<mpsc::UnboundedSender<Verified>>,
 }
 
-impl From<TransportError> for Event {
+enum LaneError {
+    /// The connection broke.
+    Lost(String),
+    Failed(TransferError),
+}
+
+impl From<TransportError> for LaneError {
     fn from(error: TransportError) -> Self {
         match error {
             TransportError::Protocol(error) => error.into(),
@@ -859,26 +933,59 @@ impl From<TransportError> for Event {
     }
 }
 
-impl From<ProtocolError> for Event {
+impl From<ProtocolError> for LaneError {
     fn from(error: ProtocolError) -> Self {
         Self::Failed(error.into())
     }
 }
 
+/// Counts a working lane until it ends.
+struct Working {
+    transfer: Arc<Transfer>,
+    assist: bool,
+}
+
+impl Working {
+    fn counter(&self) -> &AtomicU32 {
+        let stats = &self.transfer.stats;
+        if self.assist {
+            &stats.assist_lanes
+        } else {
+            &stats.lanes
+        }
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        // The end of the session has set it to zero already.
+        let _ = self
+            .counter()
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count.checked_sub(1)
+            });
+    }
+}
+
 impl LaneContext {
-    async fn read_lane(&self, mut lane: LaneRx, assist: bool) -> Result<(), Event> {
-        let mut working = false;
+    async fn read_lane(
+        &self,
+        mut lane: LaneRx,
+        arrived: &AtomicU64,
+        assist: bool,
+    ) -> Result<(), LaneError> {
+        let mut working = None;
         while let Some(header) = lane.recv_header().await? {
             let stats = &self.transfer.stats;
-            if !std::mem::replace(&mut working, true) {
-                // Lanes that only stand by are not counted.
-                let lanes = if assist {
-                    &stats.assist_lanes
-                } else {
-                    &stats.lanes
+            // Lanes that only stand by are not counted.
+            working.get_or_insert_with(|| {
+                let working = Working {
+                    transfer: self.transfer.clone(),
+                    assist,
                 };
-                lanes.fetch_add(1, Ordering::Relaxed);
-            }
+                working.counter().fetch_add(1, Ordering::Relaxed);
+                working
+            });
             let block = self.plan.block(header.block_index)?;
             header.check(&block)?;
             let len = block.payload_len as usize;
@@ -888,7 +995,7 @@ impl LaneContext {
                 .pool
                 .acquire(len)
                 .await
-                .map_err(|error| Event::Failed(error.into()))?;
+                .map_err(|error| LaneError::Failed(error.into()))?;
             stats
                 .pool_wait_us
                 .fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -896,11 +1003,17 @@ impl LaneContext {
                 let small = lane.recv_compressed_len(block.payload_len).await?;
                 slab.resize(small as usize);
             }
-            let digest = lane.recv_payload(slab.as_mut(), &self.arrived).await?;
+            let digest = lane.recv_payload(slab.as_mut(), arrived).await?;
             stats.wire_bytes.fetch_add(len as u64, Ordering::Relaxed);
             stats
                 .socket_bytes
                 .fetch_add(slab.len() as u64, Ordering::Relaxed);
+            if lock(&self.have).contains(header.block_index) {
+                let _ = self.events.send(Event::Repeated {
+                    index: header.block_index,
+                });
+                continue;
+            }
             // Verified and written off the network threads, while this lane
             // already reads the next block.
             let context = self.clone();

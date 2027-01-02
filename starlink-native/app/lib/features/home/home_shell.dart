@@ -11,6 +11,7 @@ import '../diagnostics/diagnostics_panel.dart';
 import '../pairing/connect_panel.dart';
 import '../pairing/prompts.dart';
 import '../transfer/transfer_list.dart';
+import 'boost_card.dart';
 import 'mode_switcher.dart';
 import 'send_panel.dart';
 import 'settings_panel.dart';
@@ -140,6 +141,8 @@ class _Wide extends StatelessWidget {
                         const SizedBox(height: 12),
                         const ConnectPanel(),
                         const SizedBox(height: 12),
+                        const ReceivePanel(),
+                        const SizedBox(height: 12),
                         const ClipboardPanel(),
                       ],
                     ),
@@ -202,18 +205,32 @@ class _Narrow extends StatelessWidget {
         'Starlink',
         [
           if (running > 0) ...[
-            _RunningHint(count: running, onTap: () => onTab(1)),
+            _RunningHint(count: running, onTap: () => onTab(2)),
             gap,
           ],
           SendPanel(dropping: dropping),
           gap,
           const ConnectPanel(),
           gap,
+          if (model.platform.canBoost) ...[const BoostCard(), gap],
           const ModeSwitcher(wide: false),
         ],
       ),
-      1 => ('Transfers', const [TransferList()]),
-      2 => ('Clipboard', const [ClipboardPanel()]),
+      1 => (
+        'Receive',
+        [
+          if (running > 0) ...[
+            _RunningHint(count: running, onTap: () => onTab(2)),
+            gap,
+          ],
+          const ReceivePanel(openAtOnce: true),
+          gap,
+          const ConnectPanel(),
+          if (model.platform.canBoost) ...[gap, const BoostCard()],
+        ],
+      ),
+      2 => ('Transfers', const [TransferList()]),
+      3 => ('Clipboard', const [ClipboardPanel()]),
       _ => ('More', const [DiagnosticsPanel(), gap, SettingsPanel()]),
     };
     return Scaffold(
@@ -237,6 +254,11 @@ class _Narrow extends StatelessWidget {
             icon: Icon(Icons.send_outlined),
             selectedIcon: Icon(Icons.send),
             label: 'Send',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.download_outlined),
+            selectedIcon: Icon(Icons.download),
+            label: 'Receive',
           ),
           NavigationDestination(
             icon: Badge.count(

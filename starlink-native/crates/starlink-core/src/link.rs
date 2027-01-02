@@ -2,9 +2,10 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -14,7 +15,9 @@ use starlink_transport::{
 };
 use tokio::{sync::mpsc, task::JoinSet};
 
-const HEARTBEAT: Duration = Duration::from_secs(1);
+use crate::transfer::lock;
+
+const HEARTBEAT: Duration = Duration::from_millis(500);
 /// A peer that sends nothing, neither heartbeats nor file data, for this long
 /// is gone.
 const LIVENESS: Duration = Duration::from_secs(10);
@@ -42,10 +45,19 @@ pub(crate) struct Link {
     pub verified: bool,
     /// Both devices are on one network, but its LAN port is out of reach.
     pub lan_blocked: bool,
+    /// Name of the network, where the addresses do not tell.
+    pub network: Option<&'static str>,
     pub rtt_us: Arc<AtomicU64>,
     /// File data received so far, in bytes. On a congested connection it keeps
     /// coming while heartbeats are held up.
     pub arrived: Arc<AtomicU64>,
+    /// File data sent so far.
+    pub sent: Arc<AtomicU64>,
+    epoch: Instant,
+    /// When the last message came in, in microseconds since `epoch`.
+    heard_us: Arc<AtomicU64>,
+    /// `arrived` when it last changed.
+    pulse: Mutex<(u64, Instant)>,
     outgoing: mpsc::Sender<Outgoing>,
     incoming: mpsc::Receiver<ControlFrame>,
     stash: VecDeque<ControlFrame>,
@@ -65,6 +77,7 @@ impl Link {
         let (in_tx, in_rx) = mpsc::channel(64);
         let rtt_us = Arc::new(AtomicU64::new(0));
         let arrived = Arc::new(AtomicU64::new(0));
+        let heard_us = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
         let mut tasks = JoinSet::new();
         tasks.spawn(write_loop(control_tx, out_rx, epoch));
@@ -74,6 +87,7 @@ impl Link {
             out_tx.clone(),
             rtt_us.clone(),
             arrived.clone(),
+            heard_us.clone(),
             epoch,
         ));
         Self {
@@ -81,8 +95,13 @@ impl Link {
             peer,
             verified: false,
             lan_blocked: false,
+            network: None,
             rtt_us,
             arrived,
+            sent: Arc::default(),
+            epoch,
+            heard_us,
+            pulse: Mutex::new((0, epoch)),
             outgoing: out_tx,
             incoming: in_rx,
             stash: VecDeque::new(),
@@ -114,6 +133,37 @@ impl Link {
             .recv()
             .await
             .ok_or_else(|| Lost("peer disconnected".into()))
+    }
+
+    /// [`recv`](Self::recv) for use within a larger wait.
+    pub fn poll_recv(&mut self, context: &mut Context<'_>) -> Poll<Result<ControlFrame, Lost>> {
+        if let Some(frame) = self.stash.pop_front() {
+            return Poll::Ready(Ok(frame));
+        }
+        self.incoming
+            .poll_recv(context)
+            .map(|frame| frame.ok_or_else(|| Lost("peer disconnected".into())))
+    }
+
+    /// Keeps a message for the next [`recv`](Self::recv).
+    pub fn stash(&mut self, frame: ControlFrame) {
+        self.stash.push_back(frame);
+    }
+
+    /// Whether this is a TCP connection inside a local network.
+    pub fn is_lan(&self) -> bool {
+        self.session.path().kind == TransportKind::LanTcp
+    }
+
+    /// Time since the peer was last heard, by a message or by file data.
+    pub fn silent_for(&self) -> Duration {
+        let heard = self.epoch + Duration::from_micros(self.heard_us.load(Ordering::Relaxed));
+        let arrived = self.arrived.load(Ordering::Relaxed);
+        let mut pulse = lock(&self.pulse);
+        if pulse.0 != arrived {
+            *pulse = (arrived, Instant::now());
+        }
+        heard.max(pulse.1).elapsed()
     }
 
     /// Waits for `future` (usually a person) while still noticing that the peer
@@ -210,11 +260,16 @@ async fn read_loop(
     outgoing: mpsc::Sender<Outgoing>,
     rtt_us: Arc<AtomicU64>,
     arrived: Arc<AtomicU64>,
+    heard_us: Arc<AtomicU64>,
     epoch: Instant,
 ) {
     let mut seen = 0;
     loop {
-        match tokio::time::timeout(LIVENESS, control.recv()).await {
+        let next = tokio::time::timeout(LIVENESS, control.recv()).await;
+        if matches!(next, Ok(Ok(_))) {
+            heard_us.store(epoch.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        match next {
             Ok(Ok(ControlFrame::Ping { seq })) => {
                 let _ = outgoing
                     .send(Outgoing::Frame(ControlFrame::Pong { seq }))

@@ -5,7 +5,7 @@ members = ["crates/*", "relay/rendezvous"]
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 license = "UNLICENSED"
 publish = false
 
@@ -22,6 +22,8 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 bytes = { version = "1.12", features = ["serde"] }
 mimalloc = "3"
 iroh = { version = "1.7", default-features = false, features = ["metrics", "portmapper", "fast-apple-datapath", "tls-aws-lc-rs", "unstable-net-report"] }
+iroh-base = { version = "1.7", default-features = false, features = ["key"] }
+iroh-dns = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
 # Must be the version that iroh uses; only names the congestion controller.
 noq-proto = { version = "1.7", default-features = false }
 libc = "0.2"
@@ -46,6 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.6", features = ["derive"] }
 async-trait = "0.1"
 data-encoding = "2"
+httpdate = "1"
 if-addrs = "0.16"
 netdev = { version = "0.48", default-features = false }
 fs4 = "1.1"

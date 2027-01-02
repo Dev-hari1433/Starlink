@@ -79,8 +79,7 @@ pub struct Payload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Ticket,
-    /// 6 characters. Works on the same network, and from anywhere when both
-    /// devices use the same relay of their own.
+    /// 6 characters, nearby or from anywhere.
     Code,
     /// Device id from the nearby list.
     Nearby,
@@ -97,8 +96,48 @@ pub struct ShareOffer {
     pub transfer_id: String,
     pub ticket: String,
     pub code: Option<String>,
-    /// The code works from anywhere, not just on the same local network.
-    pub code_works_online: bool,
+}
+
+/// Lets others send files to this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxOffer {
+    pub code: Option<String>,
+    pub ticket: String,
+}
+
+/// From where a code of this device can be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeReach {
+    /// Nearby; the internet follows in a moment.
+    Publishing,
+    LocalNetwork,
+    Anywhere,
+}
+
+/// Where an entered code is being looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeStage {
+    LocalNetwork,
+    Internet,
+}
+
+/// News about a shown code (`reach`) or an entered one (`stage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeNotice {
+    pub code: String,
+    pub reach: Option<CodeReach>,
+    pub stage: Option<CodeStage>,
+}
+
+/// The device that shows a code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeOwner {
+    pub device_id: String,
+    pub device_name: String,
+    /// It waits for files. Otherwise it offers some.
+    pub wants_files: bool,
+    /// Found over the internet, not on the local network.
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +233,14 @@ pub struct AdapterView {
     pub usable: bool,
 }
 
+/// Speed of writing to the save folder, in MB/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskSpeed {
+    pub usual: f64,
+    /// Below the slow layer of Android's shared storage, where that works.
+    pub direct: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DoctorView {
     pub version: String,
@@ -247,6 +294,36 @@ impl From<core::TransportKind> for RouteKind {
             core::TransportKind::LanTcp => Self::LanTcp,
             core::TransportKind::QuicDirect => Self::QuicDirect,
             core::TransportKind::QuicRelay => Self::QuicRelay,
+        }
+    }
+}
+
+impl From<core::CodeReach> for CodeReach {
+    fn from(reach: core::CodeReach) -> Self {
+        match reach {
+            core::CodeReach::Publishing => Self::Publishing,
+            core::CodeReach::LocalNetwork => Self::LocalNetwork,
+            core::CodeReach::Anywhere => Self::Anywhere,
+        }
+    }
+}
+
+impl From<core::CodeSearchStage> for CodeStage {
+    fn from(stage: core::CodeSearchStage) -> Self {
+        match stage {
+            core::CodeSearchStage::LocalNetwork => Self::LocalNetwork,
+            core::CodeSearchStage::Internet => Self::Internet,
+        }
+    }
+}
+
+impl From<core::FoundCode> for CodeOwner {
+    fn from(found: core::FoundCode) -> Self {
+        Self {
+            device_id: found.device_id,
+            device_name: found.device_name,
+            wants_files: found.kind == core::CodeKind::Inbox,
+            online: found.online,
         }
     }
 }

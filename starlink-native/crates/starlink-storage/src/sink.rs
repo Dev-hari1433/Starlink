@@ -14,7 +14,7 @@ use starlink_protocol::{
 };
 
 use crate::{
-    StorageError,
+    StorageError, direct,
     paths::{free_variation, part_path, place},
     platform::{clear_sparse, free_space, is_transient_lock, preallocate, retry_while},
 };
@@ -217,15 +217,30 @@ impl DiskSink {
             // Whatever is still in the page cache is synced when the file is done.
             open.retain(|_, file| Arc::strong_count(file) > 1);
         }
-        let file = Arc::new(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&part)
-                .map_err(StorageError::io("cannot open", &part))?,
-        );
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part)
+            .map_err(StorageError::io("cannot open", &part))?;
+        let entry = self.manifest.files.get(file_id as usize);
+        if entry.is_some_and(|entry| entry.size >= direct::WORTH_IT) {
+            // Both must not be open at once, or the system uses the slow way.
+            drop(file);
+            file = match direct::open(&part) {
+                Some(faster) => {
+                    tracing::debug!(part = %part.display(), "writing below the slow layer");
+                    faster
+                }
+                None => OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&part)
+                    .map_err(StorageError::io("cannot open", &part))?,
+            };
+        }
+        let file = Arc::new(file);
         open.insert(file_id, file.clone());
         Ok((file, part))
     }

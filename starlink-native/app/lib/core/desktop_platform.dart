@@ -127,6 +127,17 @@ class DesktopPlatform extends SharedPlatform {
   Future<WifiView?> wifiLink() => engine.wifiLink();
 
   @override
+  bool get canBoost => false;
+  @override
+  bool get hasMobileData => false;
+  @override
+  Future<BoostNetwork> startBoost() => throw UnsupportedError('phones only');
+  @override
+  Future<void> stopBoost() async {}
+  @override
+  Future<void> useMobileData(bool wanted) async {}
+
+  @override
   Future<void> setExplorerMenu(bool enabled) => enabled
       ? ExplorerMenu.register(Platform.resolvedExecutable)
       : ExplorerMenu.unregister();

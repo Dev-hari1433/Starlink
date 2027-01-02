@@ -143,7 +143,10 @@ class _Measurements extends StatelessWidget {
               ),
             ),
           ),
-        _Fact('Route', measured ? transfer.path : 'No connection yet'),
+        _Fact(
+          'Active connections',
+          measured ? transfer.path : 'No connection yet',
+        ),
         _Fact('Wi-Fi band and link speed', describeWifi(wifi)),
         _Fact(
           'Round trip',
@@ -176,6 +179,12 @@ class _Measurements extends StatelessWidget {
           0 => _mbps(transfer?.diskWriteMbps),
           final ms => '${_mbps(transfer?.diskWriteMbps)}, flushing $ms ms',
         }),
+        _Fact(
+          'Final check (BLAKE3)',
+          transfer?.phase == Phase.completed
+              ? '${transfer!.verifyMs.toStringAsFixed(2)} ms'
+              : '–',
+        ),
       ],
     );
   }
@@ -214,12 +223,6 @@ class _DetailFacts extends StatelessWidget {
         _Fact(
           'Waiting for buffers',
           measured ? '${transfer.poolWaitPct}%' : '–',
-        ),
-        _Fact(
-          'Final check',
-          transfer?.phase == Phase.completed
-              ? '${transfer!.verifyMs.toStringAsFixed(2)} ms'
-              : '–',
         ),
         _Fact(
           'Transfer memory',

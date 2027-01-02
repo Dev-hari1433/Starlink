@@ -4,7 +4,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicI32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -17,13 +17,15 @@ use iroh::{
     },
 };
 use starlink_discovery::nic;
-use starlink_protocol::{ALPN, DeviceIdentity, Digest, HandshakeRole, ProtocolError};
+use starlink_protocol::{ALPN, BOND_ALPN, DeviceIdentity, Digest, HandshakeRole, ProtocolError};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    AuthenticatedSession, ControlRx, ControlTx, LaneRx, LaneTx, Losses, MAX_LANES, MAX_QUIC_LANES,
-    PathInfo, PeerAddr, RelayPolicy, TransportError, TransportKind, TransportSession,
+    AuthenticatedSession, ControlRx, ControlTx, ExtraNetwork, LaneRx, LaneTx, Losses, MAX_LANES,
+    MAX_QUIC_LANES, PathInfo, PeerAddr, RelayPolicy, TransportError, TransportKind,
+    TransportSession,
     congestion::AdaptiveConfig,
+    extra,
     session::{EXPORTER_LABEL, HANDSHAKE_TIMEOUT, authenticate},
 };
 
@@ -37,11 +39,15 @@ const JUMBO_MTU: u16 = 8_952;
 const IP_UDP_HEADERS: u32 = 28;
 const MAX_PENDING: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a new ticket waits for a relay assignment.
+/// How long tickets wait for a relay assignment, counted from the start. A
+/// device without internet must not wait again for every ticket.
 const RELAY_WAIT: Duration = Duration::from_secs(5);
 /// How long it waits for the endpoint's own addresses, which usually takes
 /// a few milliseconds.
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
+
+/// How long punching a hole may take before a second network is given up.
+const DIRECT_WAIT: Duration = Duration::from_secs(15);
 
 /// How long a diagnosis waits for the first network probe.
 const PROBE_WAIT: Duration = Duration::from_secs(8);
@@ -130,6 +136,7 @@ impl TransportSession for QuicSession {
                         TransportAddr::Relay(url) => url.to_string(),
                         _ => "custom".to_owned(),
                     },
+                    local: None,
                     rtt: Some(path.rtt()),
                 };
                 info.clone_into(
@@ -193,7 +200,9 @@ pub struct IrohQuicTransport {
     endpoint: Endpoint,
     identity: Arc<DeviceIdentity>,
     device_name: String,
-    relays_enabled: bool,
+    relays: RelayPolicy,
+    windows: QuicWindows,
+    started: Instant,
 }
 
 /// Largest payload worth probing for. Looking for jumbo frames that no adapter
@@ -254,7 +263,7 @@ impl IrohQuicTransport {
         };
         let endpoint = builder
             .secret_key(SecretKey::from_bytes(identity.seed()))
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), BOND_ALPN.to_vec()])
             .transport_config(transport_config(windows, loopback)?)
             .bind()
             .await
@@ -269,14 +278,17 @@ impl IrohQuicTransport {
             endpoint,
             identity,
             device_name,
-            relays_enabled: *relays != RelayPolicy::Disabled,
+            relays: relays.clone(),
+            windows,
+            started: Instant::now(),
         })
     }
 
-    /// Direct addresses and relay to advertise. Waits briefly for a relay.
+    /// Direct addresses and relay to advertise. Waits for a relay only during
+    /// the first seconds after the start.
     pub async fn advertised(&self) -> (Vec<SocketAddr>, Option<String>) {
-        if self.relays_enabled
-            && tokio::time::timeout(RELAY_WAIT, self.endpoint.online())
+        if self.relays != RelayPolicy::Disabled
+            && tokio::time::timeout_at((self.started + RELAY_WAIT).into(), self.endpoint.online())
                 .await
                 .is_err()
         {
@@ -310,7 +322,7 @@ impl IrohQuicTransport {
             public_v6: None,
             captive_portal: false,
         };
-        if !self.relays_enabled {
+        if self.relays == RelayPolicy::Disabled {
             return diagnosis;
         }
         let mut reports = self.endpoint.net_report();
@@ -364,6 +376,15 @@ impl IrohQuicTransport {
     }
 
     pub async fn connect(&self, peer: &PeerAddr) -> Result<AuthenticatedSession, TransportError> {
+        self.dial(&self.endpoint, ALPN, peer).await
+    }
+
+    async fn dial(
+        &self,
+        endpoint: &Endpoint,
+        alpn: &[u8],
+        peer: &PeerAddr,
+    ) -> Result<AuthenticatedSession, TransportError> {
         let device_id = peer
             .device_id
             .ok_or_else(|| TransportError::Unreachable("QUIC needs the peer's device id".into()))?;
@@ -373,7 +394,7 @@ impl IrohQuicTransport {
         if let Some(url) = &peer.relay_url {
             addr = addr.with_relay_url(url.parse().map_err(TransportError::quic)?);
         }
-        let connecting = self.endpoint.connect(addr, ALPN);
+        let connecting = endpoint.connect(addr, alpn);
         let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
             .map_err(|_| TransportError::Timeout("connecting over QUIC"))?
@@ -390,7 +411,75 @@ impl IrohQuicTransport {
         .await
     }
 
+    /// An endpoint of its own on `network`. It has another name, because a
+    /// relay knows only one connection for each name.
+    pub async fn extra(&self, network: ExtraNetwork) -> Result<ExtraEndpoint, TransportError> {
+        let relay_mode = match &self.relays {
+            RelayPolicy::Public => RelayMode::Default,
+            RelayPolicy::Disabled => RelayMode::Disabled,
+            RelayPolicy::Custom(urls) => RelayMode::custom(
+                urls.iter()
+                    .map(|url| url.parse::<RelayUrl>().map_err(TransportError::quic))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            RelayPolicy::Only(_) => return Err(TransportError::Disabled("direct QUIC")),
+        };
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(relay_mode)
+            .secret_key(SecretKey::generate())
+            .transport_config(transport_config(self.windows, false)?)
+            .bind()
+            .await
+            .map_err(TransportError::quic)?;
+        let extra = ExtraEndpoint { endpoint, network };
+        extra.tie()?;
+        Ok(extra)
+    }
+
+    /// One more connection to a device, through another network. Fails unless
+    /// it becomes direct: a relay would be reached through the usual network.
+    pub async fn connect_extra(
+        &self,
+        extra: &ExtraEndpoint,
+        peer: &PeerAddr,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        extra.tie()?;
+        let session = self.dial(&extra.endpoint, BOND_ALPN, peer).await?;
+        let started = Instant::now();
+        while session.session.path().kind != TransportKind::QuicDirect {
+            if started.elapsed() > DIRECT_WAIT {
+                session.session.close();
+                return Err(TransportError::Unreachable("no direct way".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(session)
+    }
+
     pub async fn shutdown(&self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// See [`IrohQuicTransport::extra`].
+#[derive(Debug)]
+pub struct ExtraEndpoint {
+    endpoint: Endpoint,
+    network: ExtraNetwork,
+}
+
+impl ExtraEndpoint {
+    /// Sockets are replaced when networks change, so this is repeated.
+    pub fn tie(&self) -> Result<(), TransportError> {
+        let bound = self.endpoint.bound_sockets();
+        match extra::tie(&self.network, &bound) {
+            Ok(0) => Err(TransportError::Unreachable("no socket to tie".into())),
+            Ok(_) => Ok(()),
+            Err(error) => Err(TransportError::quic(error)),
+        }
+    }
+
+    pub async fn close(&self) {
         self.endpoint.close().await;
     }
 }
@@ -410,14 +499,16 @@ async fn establish(
     connection
         .export_keying_material(&mut binding, EXPORTER_LABEL, b"")
         .map_err(|_| TransportError::quic("key export failed"))?;
+    // The QUIC handshake already proved this identity; both must agree. Only
+    // a device that called through another network has a temporary one there.
+    let is_extra = role == HandshakeRole::Listener && connection.alpn() == BOND_ALPN;
     let remote = starlink_protocol::DeviceId(*connection.remote_id().as_bytes());
     let peer = authenticate(
         identity,
         device_name,
         role,
         binding,
-        // The QUIC handshake already proved this identity; both must agree.
-        Some(remote),
+        (!is_extra).then_some(remote),
         &mut tx,
         &mut rx,
     )
@@ -429,6 +520,7 @@ async fn establish(
             last_path: Mutex::new(PathInfo {
                 kind: TransportKind::QuicRelay,
                 remote: "connecting".to_owned(),
+                local: None,
                 rtt: None,
             }),
         }),
@@ -460,7 +552,7 @@ async fn accept_loop(
                     .map_err(TransportError::quic)?
                     .await
                     .map_err(TransportError::quic)?;
-                if connection.alpn() != ALPN {
+                if connection.alpn() != ALPN && connection.alpn() != BOND_ALPN {
                     return Err(ProtocolError::AuthFailed("unexpected ALPN").into());
                 }
                 let (send, recv) = connection.accept_bi().await.map_err(TransportError::quic)?;

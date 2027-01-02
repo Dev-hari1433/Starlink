@@ -17,7 +17,7 @@ class PromptLayer extends StatelessWidget {
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
     final question = model.question;
-    final share = model.openShare;
+    final share = model.showingQr ? model.share?.offer : null;
     final Widget? prompt;
     if (question != null) {
       prompt = question.awaitingSas
@@ -214,7 +214,7 @@ class SharePrompt extends StatelessWidget {
         Text('Ready to send', style: text.headlineSmall),
         const SizedBox(height: 8),
         Text(
-          'On the other device, open Receive and scan this. It works from '
+          'Scan this with Starlink on the other device. It works from '
           'anywhere.',
           style: muted,
         ),
@@ -222,16 +222,10 @@ class SharePrompt extends StatelessWidget {
         Center(child: TicketQr(data: share.ticket)),
         if (code != null) ...[
           const SizedBox(height: 20),
-          Text(
-            share.codeWorksOnline
-                ? 'Or type this code, from anywhere'
-                : 'On the same Wi-Fi, type this code instead',
-            style: muted,
-          ),
+          Text('Or enter this code there', style: muted),
           const SizedBox(height: 4),
           SelectableText(
-            '${code.substring(0, 3)} ${code.substring(3)}',
-            key: const Key('share-code'),
+            formatCode(code),
             style: const TextStyle(
               fontSize: 32,
               fontWeight: FontWeight.w700,
@@ -250,12 +244,8 @@ class SharePrompt extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         OutlinedButton(
-          onPressed: () {
-            model
-              ..hideShare()
-              ..say('Still waiting. You find it in your transfers.');
-          },
-          child: const Text('Hide'),
+          onPressed: () => model.showQr(visible: false),
+          child: const Text('Close'),
         ),
       ],
     );

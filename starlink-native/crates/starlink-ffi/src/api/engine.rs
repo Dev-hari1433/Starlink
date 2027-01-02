@@ -7,15 +7,15 @@ use std::{
 use anyhow::Result;
 use flutter_rust_bridge::frb;
 use starlink_core::{
-    AcceptPolicy, NodeConfig, NodeEvent, PeerTarget, RelayPolicy, RuntimeProfile, StarlinkNode,
-    TelemetryEvent, TransportMode, default_relays, parse_relay_url,
+    AcceptPolicy, ExtraNetwork, NodeConfig, NodeEvent, PeerTarget, RelayPolicy, RuntimeProfile,
+    StarlinkNode, TelemetryEvent, TransportMode, default_relays, parse_relay_url,
 };
 use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
 use tracing_subscriber::EnvFilter;
 
 use super::types::{
-    Device, DoctorView, EngineConfig, FileView, MemoryView, Mode, Payload, RouteChange, ShareOffer,
-    Target, TransferView, WifiView,
+    CodeNotice, CodeOwner, CodeReach, Device, DiskSpeed, DoctorView, EngineConfig, FileView,
+    InboxOffer, MemoryView, Mode, Payload, RouteChange, ShareOffer, Target, TransferView, WifiView,
 };
 use crate::frb_generated::StreamSink;
 
@@ -121,6 +121,27 @@ impl Engine {
     #[frb(sync)]
     pub fn set_download_dir(&self, dir: String) {
         self.node.set_download_dir(dir);
+    }
+
+    /// A network to use next to Wi-Fi for transfers across the internet:
+    /// `Network.getNetworkHandle()` of mobile data on Android. `None` ends it.
+    #[frb(sync)]
+    pub fn set_mobile_network(&self, handle: Option<i64>) {
+        // Android passes an unsigned number in a signed one.
+        let network = handle.map(|handle| ExtraNetwork::Android(handle.cast_unsigned()));
+        self.node.set_extra_network(network);
+    }
+
+    /// Writes `mebibytes` into the save folder and removes them again.
+    pub async fn measure_disk(&self, mebibytes: u32) -> Result<DiskSpeed> {
+        self.with(move |node| async move {
+            let speed = node.measure_disk(mebibytes).await?;
+            Ok(DiskSpeed {
+                usual: speed.usual,
+                direct: speed.direct,
+            })
+        })
+        .await
     }
 
     /// Sends all transfers whenever one changes state, and every 250 ms while
@@ -230,6 +251,65 @@ impl Engine {
         Ok(())
     }
 
+    /// Tells how far the codes of this device reach, and how the search for an
+    /// entered code goes.
+    pub fn watch_codes(&self, sink: StreamSink<CodeNotice>) -> Result<()> {
+        let mut events = self.node.subscribe_events();
+        runtime()?.spawn(async move {
+            loop {
+                let notice = match events.recv().await {
+                    Ok(NodeEvent::CodeReachChanged { code, reach }) => CodeNotice {
+                        code,
+                        reach: Some(reach.into()),
+                        stage: None,
+                    },
+                    Ok(NodeEvent::CodeSearch { code, stage }) => CodeNotice {
+                        code,
+                        reach: None,
+                        stage: Some(stage.into()),
+                    },
+                    Err(RecvError::Closed) => return,
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                };
+                if sink.add(notice).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// From where a code of this device can be found right now.
+    #[frb(sync)]
+    pub fn code_reach(&self, code: String) -> Option<CodeReach> {
+        self.node.code_reach(&code).map(Into::into)
+    }
+
+    /// Finds the device that shows `code`, without connecting. Fails after a
+    /// few seconds with the reason.
+    pub async fn find_code(&self, code: String) -> Result<CodeOwner> {
+        self.with(|node| async move { Ok(node.find_code(&code).await?.into()) })
+            .await
+    }
+
+    /// Shows a code under which others can send files to this device. Calling
+    /// it again returns the same code.
+    pub async fn open_inbox(&self) -> Result<InboxOffer> {
+        self.with(|node| async move {
+            let inbox = node.open_inbox().await?;
+            Ok(InboxOffer {
+                code: inbox.code,
+                ticket: inbox.ticket,
+            })
+        })
+        .await
+    }
+
+    #[frb(sync)]
+    pub fn close_inbox(&self) {
+        self.node.close_inbox();
+    }
+
     /// Lets one other device send to this one without comparing codes.
     pub async fn receive_ticket(&self) -> Result<String> {
         self.with(|node| async move { Ok(node.receive_ticket().await?) })
@@ -245,8 +325,21 @@ impl Engine {
                 transfer_id: share.transfer_id,
                 ticket: share.ticket,
                 code: share.code,
-                code_works_online: share.code_works_online,
             })
+        })
+        .await
+    }
+
+    /// Changes what a waiting share offers; its ticket and code stay. Returns
+    /// the id of the new transfer.
+    pub async fn replace_share(
+        &self,
+        transfer_id: String,
+        payloads: Vec<Payload>,
+    ) -> Result<String> {
+        self.with(|node| async move {
+            let sources = payloads.into_iter().map(Into::into).collect();
+            Ok(node.replace_share(&transfer_id, sources).await?)
         })
         .await
     }

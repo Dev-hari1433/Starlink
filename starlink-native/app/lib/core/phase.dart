@@ -2,7 +2,6 @@ import '../src/rust/api/types.dart';
 
 /// What a person can do with a transfer.
 enum TransferAction {
-  showCode,
   pause,
   resume,
   retry,
@@ -28,6 +27,21 @@ extension PhaseView on TransferView {
       phase == Phase.completed ||
       phase == Phase.cancelled ||
       phase == Phase.failed;
+
+  /// Files that nobody has asked for yet.
+  bool get isWaitingShare =>
+      sending && phase == Phase.pairing && !awaitingSas && peerId == null;
+
+  /// Both devices have agreed to talk to each other.
+  bool get isAuthorized => switch (phase) {
+    Phase.offering ||
+    Phase.transferring ||
+    Phase.paused ||
+    Phase.reconnecting ||
+    Phase.verifying ||
+    Phase.completed => true,
+    _ => false,
+  };
 
   bool get needsAnswer => awaitingSas || awaitingAccept;
 
@@ -69,13 +83,9 @@ extension PhaseView on TransferView {
     Phase.failed => PhaseTone.bad,
   };
 
-  List<TransferAction> actions({required bool trusted, bool shared = false}) {
+  List<TransferAction> actions({required bool trusted}) {
     final canTrust = peerId != null && !trusted;
     return switch (phase) {
-      Phase.pairing when shared && !awaitingSas => const [
-        TransferAction.showCode,
-        TransferAction.cancel,
-      ],
       Phase.idle ||
       Phase.pairing ||
       Phase.connecting ||
