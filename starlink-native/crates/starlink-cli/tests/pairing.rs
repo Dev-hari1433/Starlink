@@ -107,10 +107,9 @@ async fn finish(
     );
     assert_eq!(shown, seen);
     let done = completed(&pair.sender, sent).await.unwrap();
-    let received = pair.receiver.transfers().into_iter();
+    let mut received = pair.receiver.transfers().into_iter();
     let received = received
-        .filter(|transfer| transfer.root_hash == done.root_hash)
-        .last()
+        .rfind(|transfer| transfer.root_hash == done.root_hash)
         .expect("the received transfer");
     let arrived = std::fs::read(&received.saved_paths[0]).unwrap();
     assert!(arrived == std::fs::read(source).unwrap(), "contents differ");
