@@ -1,20 +1,27 @@
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use starlink_protocol::{ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId};
-use starlink_transport::{PeerAddr, TransportKind, TransportMode, TransportSession};
+use starlink_protocol::{
+    ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId,
+    control::{Gauges, Networks},
+};
+use starlink_transport::{
+    Losses, PathInfo, PeerAddr, TransportKind, TransportMode, TransportSession,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     CoreError, Direction, NodeEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
+    bonding::PathId,
     fsm::TransferFsm,
     link::{Link, Lost},
+    meter::BusyMeter,
     receive::ReceiveState,
     send::SendState,
 };
@@ -107,22 +114,63 @@ impl Clock {
 pub(crate) struct Stats {
     pub total_bytes: AtomicU64,
     pub total_blocks: AtomicU32,
+    pub block_size: AtomicU32,
     pub file_count: AtomicU32,
     pub verified_bytes: AtomicU64,
     pub verified_blocks: AtomicU32,
     pub wire_bytes: AtomicU64,
+    /// What really went through the network: less than `wire_bytes` when
+    /// blocks were compressed.
+    pub socket_bytes: AtomicU64,
+    /// Reading the source files, or writing the received ones.
+    pub disk: BusyMeter,
+    pub fsync_us: AtomicU64,
+    /// Time that lanes spent waiting for a free slab, added up over all lanes.
+    pub pool_wait_us: AtomicU64,
+    /// Time that sending lanes waited for the disk, added up over all lanes.
+    pub starved_us: AtomicU64,
+    /// Working QUIC lanes next to a TCP connection.
+    pub assist_lanes: AtomicU32,
     pub resumed_bytes: AtomicU64,
     pub corrupt_blocks: AtomicU32,
     pub resent_blocks: AtomicU32,
     pub lanes: AtomicU32,
     pub verify_us: AtomicU64,
     pub finalize_us: AtomicU64,
+    /// Data that TCP had to send again, and all it sent, over all lanes.
+    pub tcp_resent: AtomicU64,
+    pub tcp_sent: AtomicU64,
 }
+
+/// A connection that joins a running transfer.
+pub(crate) struct Joining {
+    pub link: Link,
+    /// Another network, rather than QUIC next to TCP on the same one.
+    pub bond: bool,
+}
+
+/// Connections on their way into the running session.
+pub(crate) type Joins = (mpsc::Sender<Joining>, AsyncMutex<mpsc::Receiver<Joining>>);
 
 #[derive(Debug, Clone)]
 struct ActiveSession {
+    id: PathId,
+    network: Option<&'static str>,
     session: Arc<dyn TransportSession>,
     rtt_us: Arc<AtomicU64>,
+    arrived: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+}
+
+/// One network that carries a transfer right now.
+#[derive(Debug, Clone)]
+pub(crate) struct ActivePath {
+    pub id: PathId,
+    /// Its name, where the addresses do not tell.
+    pub network: Option<&'static str>,
+    pub info: PathInfo,
+    /// File data that it moved so far.
+    pub moved: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +180,17 @@ pub(crate) struct RouteInfo {
 }
 
 impl ActiveSession {
+    fn new(id: PathId, link: &Link) -> Self {
+        Self {
+            id,
+            network: link.network,
+            session: link.session.clone(),
+            rtt_us: link.rtt_us.clone(),
+            arrived: link.arrived.clone(),
+            sent: link.sent.clone(),
+        }
+    }
+
     fn route(&self) -> RouteInfo {
         let path = self.session.path();
         let measured = self.rtt_us.load(Ordering::Relaxed);
@@ -149,6 +208,12 @@ impl ActiveSession {
 struct Details {
     peer: Option<PeerAuth>,
     active: Option<ActiveSession>,
+    /// Networks next to `active`.
+    others: Vec<ActiveSession>,
+    /// Names of all networks that were used so far.
+    networks: Vec<String>,
+    /// Where the peer says it can be reached.
+    peer_networks: Networks,
     last_transport: Option<TransportKind>,
     last_route: Option<RouteInfo>,
     clock: Clock,
@@ -157,6 +222,9 @@ struct Details {
     manifest: Option<Arc<Manifest>>,
     sas_code: Option<String>,
     question: Option<Question>,
+    lan_blocked: bool,
+    gauges: Gauges,
+    peer_gauges: Option<Gauges>,
 }
 
 /// What a person has to answer before the transfer goes on.
@@ -176,6 +244,9 @@ pub(crate) struct Transfer {
     pub route: Route,
     /// Identifier used on the wire; known up front for pushes.
     pub wire_id: Mutex<Option<TransferId>>,
+    /// The sender used the code that this device shows for receiving, so the
+    /// person here already asked for the files.
+    pub invited: AtomicBool,
     pub cancel: CancellationToken,
     pub paused: watch::Sender<bool>,
     pub offer_decision: watch::Sender<Option<bool>>,
@@ -184,6 +255,7 @@ pub(crate) struct Transfer {
     pub retry_now: Notify,
     pub inbound_tx: mpsc::Sender<Link>,
     pub inbound_rx: AsyncMutex<mpsc::Receiver<Link>>,
+    pub joins: Joins,
     pub work: AsyncMutex<Work>,
     pub stats: Stats,
     fsm: Mutex<TransferFsm>,
@@ -201,11 +273,13 @@ impl Transfer {
         events: broadcast::Sender<NodeEvent>,
     ) -> Arc<Self> {
         let (inbound_tx, inbound_rx) = mpsc::channel(2);
+        let (join_tx, join_rx) = mpsc::channel(4);
         Arc::new(Self {
             id,
             direction,
             route,
             wire_id: Mutex::new(wire_id),
+            invited: AtomicBool::new(false),
             cancel: CancellationToken::new(),
             paused: watch::Sender::new(false),
             offer_decision: watch::Sender::new(None),
@@ -213,6 +287,7 @@ impl Transfer {
             retry_now: Notify::new(),
             inbound_tx,
             inbound_rx: AsyncMutex::new(inbound_rx),
+            joins: (join_tx, AsyncMutex::new(join_rx)),
             work: AsyncMutex::new(work),
             stats: Stats::default(),
             fsm: Mutex::new(TransferFsm::new()),
@@ -282,15 +357,55 @@ impl Transfer {
     pub fn attach(&self, link: &Link) {
         let mut details = lock(&self.details);
         details.last_transport = Some(link.session.path().kind);
-        details.active = Some(ActiveSession {
-            session: link.session.clone(),
-            rtt_us: link.rtt_us.clone(),
-        });
+        details.lan_blocked = link.lan_blocked;
+        details.peer_gauges = None;
+        details.active = Some(ActiveSession::new(0, link));
+        details.others.clear();
+        details.peer_networks = Networks::default();
+    }
+
+    /// The main connection first.
+    pub fn set_paths<'a>(&self, paths: impl Iterator<Item = (PathId, &'a Link)>) {
+        let mut paths = paths.map(|(id, link)| ActiveSession::new(id, link));
+        let mut details = lock(&self.details);
+        details.active = paths.next();
+        details.others = paths.collect();
+    }
+
+    pub fn paths(&self) -> Vec<ActivePath> {
+        let details = lock(&self.details);
+        let active = details.active.iter().chain(&details.others);
+        active
+            .map(|path| ActivePath {
+                id: path.id,
+                network: path.network,
+                info: path.session.path(),
+                moved: path.arrived.load(Ordering::Relaxed) + path.sent.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// Remembers which networks carried this transfer, in words people know.
+    pub fn note_network(&self, name: &str) {
+        let mut details = lock(&self.details);
+        if !details.networks.iter().any(|known| known == name) {
+            details.networks.push(name.to_owned());
+        }
+    }
+
+    pub fn set_peer_networks(&self, networks: Networks) {
+        lock(&self.details).peer_networks = networks;
+    }
+
+    pub fn peer_networks(&self) -> Networks {
+        lock(&self.details).peer_networks.clone()
     }
 
     pub fn detach(&self) {
         self.stats.lanes.store(0, Ordering::Relaxed);
+        self.stats.assist_lanes.store(0, Ordering::Relaxed);
         let mut details = lock(&self.details);
+        details.others.clear();
         if let Some(active) = details.active.take() {
             details.last_route = Some(active.route());
         }
@@ -315,6 +430,34 @@ impl Transfer {
         lock(&self.details).question = question;
     }
 
+    /// The peer is on this same network, but neither side could reach the
+    /// other's LAN port.
+    pub fn lan_blocked(&self) -> bool {
+        lock(&self.details).lan_blocked
+    }
+
+    pub fn set_gauges(&self, gauges: Gauges) {
+        lock(&self.details).gauges = gauges;
+    }
+
+    pub fn gauges(&self) -> Gauges {
+        lock(&self.details).gauges
+    }
+
+    pub fn set_peer_gauges(&self, gauges: Gauges) {
+        lock(&self.details).peer_gauges = Some(gauges);
+    }
+
+    pub fn peer_gauges(&self) -> Option<Gauges> {
+        lock(&self.details).peer_gauges
+    }
+
+    /// Slow-downs and lost packets of the current connection, as QUIC counts
+    /// them.
+    pub fn losses(&self) -> Option<Losses> {
+        lock(&self.details).active.as_ref()?.session.losses()
+    }
+
     pub fn files(&self, limit: usize) -> Vec<TransferFile> {
         let manifest = lock(&self.details).manifest.clone();
         manifest.map_or_else(Vec::new, |manifest| {
@@ -334,6 +477,10 @@ impl Transfer {
 
     pub fn active_lanes(&self) -> u32 {
         self.stats.lanes.load(Ordering::Relaxed)
+    }
+
+    pub fn assist_lanes(&self) -> u32 {
+        self.stats.assist_lanes.load(Ordering::Relaxed)
     }
 
     /// Bytes to base speed on: socket-drained when sending, verified and
@@ -375,6 +522,11 @@ impl Transfer {
             peer_id: details.peer.as_ref().map(|peer| peer.device_id.to_string()),
             peer_name: details.peer.as_ref().map(|peer| peer.device_name.clone()),
             transport: details.last_transport,
+            networks: details.networks.clone(),
+            speed_test: details
+                .manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.content == ContentKind::SpeedTest),
             file_count: load32(&self.stats.file_count),
             total_bytes: load(&self.stats.total_bytes),
             verified_bytes: load(&self.stats.verified_bytes),

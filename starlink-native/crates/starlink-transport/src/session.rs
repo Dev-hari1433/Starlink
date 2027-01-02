@@ -53,6 +53,11 @@ pub enum RelayPolicy {
     Disabled,
 }
 
+/// Whether `url` can name a relay.
+pub fn is_relay_url(url: &str) -> bool {
+    url.parse::<iroh::RelayUrl>().is_ok()
+}
+
 /// Everything known about how to reach a device.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeerAddr {
@@ -68,8 +73,18 @@ pub struct PeerAddr {
 pub struct PathInfo {
     pub kind: TransportKind,
     pub remote: String,
+    /// Address of this device that the connection uses, where it has just one.
+    pub local: Option<SocketAddr>,
     /// Known for QUIC; TCP sessions measure it on the control stream.
     pub rtt: Option<Duration>,
+}
+
+/// Counters of one connection, from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Losses {
+    /// Times the sender slowed down because of the network.
+    pub congestion_events: u64,
+    pub lost_packets: u64,
 }
 
 /// One authenticated connection to a peer, whichever engine carries it.
@@ -78,11 +93,18 @@ pub trait TransportSession: Send + Sync + fmt::Debug {
     /// The active route right now. QUIC may migrate between routes.
     fn path(&self) -> PathInfo;
 
-    /// Data lanes for sending. Called once, by the sending side.
-    async fn open_send_lanes(&self, lanes: usize) -> Result<Vec<LaneTx>, TransportError>;
+    /// Next data lane for sending, or `None` when there will be no more.
+    async fn next_send_lane(&self) -> Result<Option<LaneTx>, TransportError>;
 
     /// Next incoming data lane, or `None` when there will be no more.
     async fn next_recv_lane(&self) -> Result<Option<LaneRx>, TransportError>;
+
+    /// What the network did to our packets so far, where the engine knows.
+    fn losses(&self) -> Option<Losses>;
+
+    /// Everything that came in so far, in bytes, where the engine knows. Also
+    /// counts what cannot be read yet because something before it is missing.
+    fn received(&self) -> Option<u64>;
 
     /// Drops the connection without waiting for the peer.
     fn close(&self);

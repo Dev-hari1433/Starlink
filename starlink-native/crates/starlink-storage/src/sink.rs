@@ -1,9 +1,9 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -14,12 +14,12 @@ use starlink_protocol::{
 };
 
 use crate::{
-    StorageError,
+    StorageError, direct,
     paths::{free_variation, part_path, place},
     platform::{clear_sparse, free_space, is_transient_lock, preallocate, retry_while},
 };
 
-/// Open handles tolerated before a finished file is synced and closed inline.
+/// Open handles kept for files that are not finished yet.
 const MAX_OPEN_FILES: usize = 128;
 /// Threads used to sync and rename files at the end of a transfer.
 const FINALIZE_THREADS: usize = 8;
@@ -41,44 +41,71 @@ pub struct SinkLayout {
 /// Destination of verified blocks.
 #[derive(Debug)]
 pub enum BlockSink {
-    Disk(DiskSink),
+    Disk(Box<DiskSink>),
     /// Verify and drop; used to measure the wire without the disk.
     Discard,
 }
 
-/// Writes blocks into pre-allocated `.starlink.part` files.
+/// How disk space for a new file is claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allocation {
+    /// The full length at once, so that lanes may write anywhere in the file.
+    #[default]
+    Reserve,
+    /// The file grows as it is written from start to end. Reserving space on
+    /// Android's shared storage can mean filling it with zeros first.
+    Append,
+}
+
+/// Writes blocks into `.starlink.part` files.
 #[derive(Debug)]
 pub struct DiskSink {
     manifest: Arc<Manifest>,
     plan: Arc<TransferPlan>,
     layout: SinkLayout,
-    open: Mutex<OpenFiles>,
+    open: Mutex<HashMap<u32, Arc<File>>>,
+    written: Mutex<Written>,
 }
 
-#[derive(Debug, Default)]
-struct OpenFiles {
-    handles: HashMap<u32, OpenFile>,
-}
-
+/// What is on disk already, to know when a file is complete.
 #[derive(Debug)]
-struct OpenFile {
-    file: Arc<File>,
-    dirty: bool,
+struct Written {
+    blocks: BlockBitSet,
+    /// Blocks each file still needs, for files written to in this run.
+    missing: HashMap<u32, u32>,
+    /// Files that need no further sync.
+    synced: HashSet<u32>,
+}
+
+impl Written {
+    fn new(blocks: BlockBitSet) -> Mutex<Self> {
+        Mutex::new(Self {
+            blocks,
+            missing: HashMap::new(),
+            synced: HashSet::new(),
+        })
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl BlockSink {
-    /// Writes one block whose digest was already verified. Blocking.
-    pub fn write_block(&self, index: u32, payload: &[u8]) -> Result<(), StorageError> {
+    /// Writes one block whose digest was already verified. Returns the file
+    /// that became complete, which should be passed to
+    /// [`DiskSink::sync_file`] soon. Blocking.
+    pub fn write_block(&self, index: u32, payload: &[u8]) -> Result<Option<u32>, StorageError> {
         match self {
             Self::Disk(sink) => sink.write_block(index, payload),
-            Self::Discard => Ok(()),
+            Self::Discard => Ok(None),
         }
     }
 }
 
 impl DiskSink {
-    /// Reserves names, calls `persist` with the layout, then creates and
-    /// pre-allocates every part file. Blocking.
+    /// Reserves names, calls `persist` with the layout, then creates every part
+    /// file. Blocking.
     ///
     /// The layout is persisted first, so a crash in between can never leave
     /// part files that no checkpoint knows about.
@@ -86,11 +113,12 @@ impl DiskSink {
         manifest: Arc<Manifest>,
         plan: Arc<TransferPlan>,
         out_dir: &Path,
+        allocation: Allocation,
         persist: impl FnOnce(&SinkLayout) -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
         fs::create_dir_all(out_dir).map_err(StorageError::io("cannot create", out_dir))?;
         check_space(out_dir, manifest.total_bytes())?;
-        let guard = PLACEMENT.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = lock(&PLACEMENT);
         let placement = place(&manifest, out_dir)?;
         let mut layout = SinkLayout {
             out_dir: out_dir.to_owned(),
@@ -102,12 +130,13 @@ impl DiskSink {
         layout.created_dirs = dirs.iter().filter(|dir| !dir.exists()).cloned().collect();
         persist(&layout)?;
         let sink = Self {
+            written: Written::new(BlockBitSet::new(plan.total_blocks())),
             manifest,
             plan,
             layout,
             open: Mutex::default(),
         };
-        let created = sink.create_parts(&dirs);
+        let created = sink.create_parts(&dirs, allocation);
         drop(guard);
         if let Err(error) = created {
             sink.discard();
@@ -119,6 +148,7 @@ impl DiskSink {
     /// Reopens a layout loaded from a checkpoint.
     pub fn reopen(manifest: Arc<Manifest>, plan: Arc<TransferPlan>, layout: SinkLayout) -> Self {
         Self {
+            written: Written::new(BlockBitSet::new(plan.total_blocks())),
             manifest,
             plan,
             layout,
@@ -126,7 +156,11 @@ impl DiskSink {
         }
     }
 
-    fn create_parts(&self, dirs: &BTreeSet<PathBuf>) -> Result<(), StorageError> {
+    fn create_parts(
+        &self,
+        dirs: &BTreeSet<PathBuf>,
+        allocation: Allocation,
+    ) -> Result<(), StorageError> {
         for dir in dirs {
             fs::create_dir_all(dir).map_err(StorageError::io("cannot create", dir))?;
         }
@@ -137,7 +171,7 @@ impl DiskSink {
                 .create_new(true)
                 .open(&part)
                 .map_err(StorageError::io("cannot create", &part))?;
-            if entry.size > 0 {
+            if entry.size > 0 && allocation == Allocation::Reserve {
                 preallocate(&file, entry.size)
                     .map_err(StorageError::io("cannot allocate", &part))?;
             }
@@ -145,14 +179,15 @@ impl DiskSink {
         Ok(())
     }
 
-    fn write_block(&self, index: u32, payload: &[u8]) -> Result<(), StorageError> {
+    fn write_block(&self, index: u32, payload: &[u8]) -> Result<Option<u32>, StorageError> {
         let block = self.plan.block(index)?;
         match &block.layout {
             BlockLayout::File { file_id, offset } => {
                 let (file, part) = self.open_part(*file_id)?;
                 write_all_at(&file, payload, *offset)
                     .map_err(StorageError::io("cannot write", &part))?;
-                self.mark_dirty(*file_id)
+                drop(file);
+                Ok(self.count_block(index, *file_id, *offset))
             }
             BlockLayout::Bundle { file_ids } => {
                 for bundled in decode_bundle(&self.manifest, file_ids, payload)? {
@@ -167,63 +202,89 @@ impl DiskSink {
                         .and_then(|()| file.set_len(bundled.data.len() as u64))
                         .map_err(StorageError::io("cannot write", &part))?;
                 }
-                Ok(())
+                Ok(None)
             }
         }
     }
 
     fn open_part(&self, file_id: u32) -> Result<(Arc<File>, PathBuf), StorageError> {
         let part = part_path(&self.layout.target(file_id as usize)?);
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = open.handles.get(&file_id) {
-            return Ok((entry.file.clone(), part));
+        let mut open = lock(&self.open);
+        if let Some(file) = open.get(&file_id) {
+            return Ok((file.clone(), part));
         }
-        let file = Arc::new(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&part)
-                .map_err(StorageError::io("cannot open", &part))?,
-        );
-        open.handles.insert(
-            file_id,
-            OpenFile {
-                file: file.clone(),
-                dirty: false,
-            },
-        );
+        if open.len() >= MAX_OPEN_FILES {
+            // Whatever is still in the page cache is synced when the file is done.
+            open.retain(|_, file| Arc::strong_count(file) > 1);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part)
+            .map_err(StorageError::io("cannot open", &part))?;
+        let entry = self.manifest.files.get(file_id as usize);
+        if entry.is_some_and(|entry| entry.size >= direct::WORTH_IT) {
+            // Both must not be open at once, or the system uses the slow way.
+            drop(file);
+            file = match direct::open(&part) {
+                Some(faster) => {
+                    tracing::debug!(part = %part.display(), "writing below the slow layer");
+                    faster
+                }
+                None => OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&part)
+                    .map_err(StorageError::io("cannot open", &part))?,
+            };
+        }
+        let file = Arc::new(file);
+        open.insert(file_id, file.clone());
         Ok((file, part))
     }
 
-    fn mark_dirty(&self, file_id: u32) -> Result<(), StorageError> {
-        let crowded = {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = open.handles.get_mut(&file_id) {
-                entry.dirty = true;
-            }
-            open.handles.len() > MAX_OPEN_FILES
-        };
-        if crowded { self.sync_dirty() } else { Ok(()) }
+    /// Notes a written block. Returns the file if that was its last one.
+    fn count_block(&self, index: u32, file_id: u32, offset: u64) -> Option<u32> {
+        let size = self.manifest.files.get(file_id as usize)?.size;
+        let block_size = u64::from(self.plan.block_size());
+        let first = index.checked_sub(u32::try_from(offset / block_size).ok()?)?;
+        let blocks = u32::try_from(size.div_ceil(block_size)).ok()?;
+        let mut guard = lock(&self.written);
+        let written = &mut *guard;
+        if written.blocks.contains(index) {
+            return None;
+        }
+        let missing = written.missing.entry(file_id).or_insert_with(|| {
+            let blocks = first..first + blocks;
+            blocks.filter(|i| !written.blocks.contains(*i)).count() as u32
+        });
+        *missing = missing.saturating_sub(1);
+        let done = *missing == 0;
+        written.blocks.insert(index);
+        done.then_some(file_id)
     }
 
-    /// Pushes written data of large files to the device and closes idle handles,
-    /// which keeps write-back smooth and the final sync short. Blocking.
-    pub fn sync_dirty(&self) -> Result<(), StorageError> {
-        let work: Vec<(u32, Arc<File>)> = {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            // A handle that saw no write since the previous sync is finished or idle.
-            open.handles
-                .retain(|_, entry| entry.dirty || Arc::strong_count(&entry.file) > 1);
-            open.handles
-                .iter_mut()
-                .filter_map(|(file_id, entry)| {
-                    std::mem::take(&mut entry.dirty).then(|| (*file_id, entry.file.clone()))
-                })
-                .collect()
+    /// Pushes one completely written file to the device and closes it, so that
+    /// little is left to do when the transfer ends. Blocking.
+    pub fn sync_file(&self, file_id: u32) -> Result<(), StorageError> {
+        let (file, part) = self.open_part(file_id)?;
+        file.sync_data()
+            .map_err(StorageError::io("cannot sync", &part))?;
+        lock(&self.open).remove(&file_id);
+        lock(&self.written).synced.insert(file_id);
+        Ok(())
+    }
+
+    /// Pushes everything written so far to the device, for a pause or an
+    /// orderly stop. Never called while data is arriving. Blocking.
+    pub fn sync_open(&self) -> Result<(), StorageError> {
+        let files: Vec<(u32, Arc<File>)> = {
+            let open = lock(&self.open);
+            open.iter().map(|(id, file)| (*id, file.clone())).collect()
         };
-        for (file_id, file) in work {
+        for (file_id, file) in files {
             let path = self.layout.target(file_id as usize)?;
             file.sync_data()
                 .map_err(StorageError::io("cannot sync", path))?;
@@ -252,6 +313,11 @@ impl DiskSink {
                 received.remove(index);
             }
         }
+        *lock(&self.written) = Written {
+            blocks: received.clone(),
+            missing: HashMap::new(),
+            synced: HashSet::new(),
+        };
         Ok(())
     }
 
@@ -279,10 +345,7 @@ impl DiskSink {
     /// Syncs every part file and atomically renames it into place. Returns the
     /// final paths. Safe to repeat after a crash in the middle. Blocking.
     pub fn finalize(&self) -> Result<Vec<PathBuf>, StorageError> {
-        {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            open.handles.clear();
-        }
+        lock(&self.open).clear();
         for dir in &self.layout.empty_dirs {
             let dir = self.layout.out_dir.join(dir);
             fs::create_dir_all(&dir).map_err(StorageError::io("cannot create", &dir))?;
@@ -335,8 +398,12 @@ impl DiskSink {
             let _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(ms));
         }
         clear_sparse(&file);
-        file.sync_data()
-            .map_err(StorageError::io("cannot sync", &part))?;
+        let synced =
+            u32::try_from(file_id).is_ok_and(|id| lock(&self.written).synced.contains(&id));
+        if !synced {
+            file.sync_data()
+                .map_err(StorageError::io("cannot sync", &part))?;
+        }
         drop(file);
         // The name was free when the transfer started; never overwrite a file
         // that appeared in the meantime.
@@ -352,10 +419,7 @@ impl DiskSink {
 
     /// Deletes part files and any directory this transfer created. Blocking.
     pub fn discard(&self) {
-        {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            open.handles.clear();
-        }
+        lock(&self.open).clear();
         self.layout.remove_parts();
     }
 
@@ -479,16 +543,22 @@ fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> io::Result<()>
 mod tests {
     use super::*;
     use crate::{PayloadSource, SourceSet};
-    use starlink_protocol::BLOCK_SIZE;
+    use starlink_protocol::MIN_BLOCK_SIZE;
 
     fn sample(root: &Path) -> Result<SourceSet, StorageError> {
         let io = |e| StorageError::io("test", root)(e);
         fs::create_dir_all(root.join("tree/deep/empty")).map_err(io)?;
         fs::write(root.join("tree/a.txt"), b"alpha").map_err(|e| StorageError::io("t", root)(e))?;
         fs::write(root.join("tree/deep/zero"), b"").map_err(|e| StorageError::io("t", root)(e))?;
-        let big: Vec<u8> = (0..BLOCK_SIZE + 77).map(|i| (i % 251) as u8).collect();
+        let big: Vec<u8> = (0..MIN_BLOCK_SIZE + 77).map(|i| (i % 251) as u8).collect();
         fs::write(root.join("tree/big.bin"), big).map_err(|e| StorageError::io("t", root)(e))?;
         SourceSet::scan(&[PayloadSource::Path(root.join("tree"))])
+    }
+
+    const SIZE: u32 = MIN_BLOCK_SIZE as u32;
+
+    fn plan(source: &SourceSet) -> Result<Arc<TransferPlan>, StorageError> {
+        Ok(Arc::new(TransferPlan::new(source.manifest(), SIZE)?))
     }
 
     fn copy(
@@ -496,12 +566,15 @@ mod tests {
         sink: &DiskSink,
         blocks: &[u32],
     ) -> Result<DigestLedger, StorageError> {
-        let mut ledger = DigestLedger::new(source.plan().total_blocks());
+        let plan = plan(source)?;
+        let mut ledger = DigestLedger::new(plan.total_blocks());
         for index in blocks {
-            let mut slab = vec![0; source.plan().block(*index)?.payload_len as usize];
-            source.read_block(*index, &mut slab)?;
+            let mut slab = vec![0; plan.block(*index)?.payload_len as usize];
+            source.read_block(&plan, *index, &mut slab)?;
             ledger.record(*index, hash_block(&slab));
-            sink.write_block(*index, &slab)?;
+            if let Some(file_id) = sink.write_block(*index, &slab)? {
+                sink.sync_file(file_id)?;
+            }
         }
         Ok(ledger)
     }
@@ -515,13 +588,19 @@ mod tests {
         let source = sample(src.path())?;
         let sink = DiskSink::create(
             source.manifest().clone(),
-            source.plan().clone(),
+            plan(&source)?,
             dst.path(),
+            Allocation::Append,
             |_| Ok(()),
         )?;
-        let all: Vec<u32> = (0..source.plan().total_blocks()).collect();
+        let all: Vec<u32> = (0..plan(&source)?.total_blocks()).collect();
         copy(&source, &sink, &all)?;
-        sink.sync_dirty()?;
+        assert_eq!(
+            lock(&sink.written).synced.len(),
+            1,
+            "only big.bin is not bundled"
+        );
+        sink.sync_open()?;
         sink.finalize()?;
         for name in ["tree/a.txt", "tree/deep/zero", "tree/big.bin"] {
             assert_eq!(
@@ -552,27 +631,35 @@ mod tests {
         let source = sample(src.path())?;
         let sink = DiskSink::create(
             source.manifest().clone(),
-            source.plan().clone(),
+            plan(&source)?,
             dst.path(),
+            Allocation::Reserve,
             |_| Ok(()),
         )?;
-        let total = source.plan().total_blocks();
+        let total = plan(&source)?.total_blocks();
         let all: Vec<u32> = (0..total).collect();
         let ledger = copy(&source, &sink, &all)?;
         let mut received = BlockBitSet::new(total);
         all.iter().for_each(|index| {
             received.insert(*index);
         });
-        let mut scratch = vec![0; BLOCK_SIZE];
+        let mut scratch = vec![0; MIN_BLOCK_SIZE];
         sink.audit(&mut received, &ledger, &mut scratch)?;
         assert!(received.is_complete());
         let file = OpenOptions::new()
             .write(true)
             .open(part_path(&dst.path().join("tree/big.bin")))
             .map_err(StorageError::io("t", ""))?;
-        write_all_at(&file, &[0xFF], BLOCK_SIZE as u64 + 3).map_err(StorageError::io("t", ""))?;
+        write_all_at(&file, &[0xFF], MIN_BLOCK_SIZE as u64 + 3)
+            .map_err(StorageError::io("t", ""))?;
         sink.audit(&mut received, &ledger, &mut scratch)?;
-        assert_eq!(received.iter_missing().count(), 1);
+        let missing: Vec<u32> = received.iter_missing().collect();
+        assert_eq!(missing.len(), 1);
+        // Writing only what was lost completes the file again.
+        let mut slab = vec![0; plan(&source)?.block(missing[0])?.payload_len as usize];
+        source.read_block(&*plan(&source)?, missing[0], &mut slab)?;
+        assert!(sink.write_block(missing[0], &slab)?.is_some());
+        assert!(sink.write_block(missing[0], &slab)?.is_none());
         sink.discard();
         assert_eq!(fs::read_dir(dst.path()).map(Iterator::count).ok(), Some(0));
         Ok(())

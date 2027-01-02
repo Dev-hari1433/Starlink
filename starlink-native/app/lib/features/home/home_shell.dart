@@ -4,19 +4,29 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_model.dart';
+import '../../core/format.dart';
 import '../../core/phase.dart';
 import '../../core/theme.dart';
-import '../clipboard/clipboard_panel.dart';
-import '../diagnostics/diagnostics_panel.dart';
-import '../pairing/connect_panel.dart';
 import '../pairing/prompts.dart';
+import '../receive/receive_page.dart';
+import '../send/send_page.dart';
+import '../settings/settings_page.dart';
 import '../transfer/transfer_list.dart';
-import 'mode_switcher.dart';
-import 'send_panel.dart';
-import 'settings_panel.dart';
 
-/// From this width on, everything fits side by side.
-const wideLayout = 900.0;
+/// From this width on, the destinations stand at the side.
+const wideLayout = 800.0;
+
+/// The only places of the app. Settings open from the corner.
+enum Destination {
+  send('Send', Icons.arrow_upward),
+  receive('Receive', Icons.arrow_downward),
+  transfers('Transfers', Icons.swap_vert);
+
+  const Destination(this.label, this.icon);
+
+  final String label;
+  final IconData icon;
+}
 
 class HomeShell extends StatefulWidget {
   const HomeShell({super.key});
@@ -27,46 +37,114 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   final _scaffold = GlobalKey<ScaffoldMessengerState>();
-  StreamSubscription<String>? _messages;
-  int _tab = 0;
+  final _subscriptions = <StreamSubscription<void>>[];
+  Destination _current = Destination.send;
+  bool _inSettings = false;
   bool _dropping = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _messages ??= AppScope.of(context).messages.listen((message) {
-      _scaffold.currentState
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(message)));
-    });
+    if (_subscriptions.isNotEmpty) return;
+    final model = AppScope.of(context);
+    _subscriptions
+      ..add(
+        model.messages.listen((message) {
+          _scaffold.currentState
+            ?..hideCurrentSnackBar()
+            ..showSnackBar(SnackBar(content: Text(message)));
+        }),
+      )
+      ..add(model.started.listen((_) => _open(Destination.transfers)));
   }
 
   @override
   void dispose() {
-    unawaited(_messages?.cancel());
+    for (final subscription in _subscriptions) {
+      unawaited(subscription.cancel());
+    }
     super.dispose();
   }
+
+  void _open(Destination destination) => setState(() {
+    _current = destination;
+    _inSettings = false;
+  });
+
+  void _toggleSettings() => setState(() => _inSettings = !_inSettings);
 
   @override
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
     final wide = MediaQuery.sizeOf(context).width >= wideLayout;
-    Widget body = wide
-        ? _Wide(dropping: _dropping)
-        : _Narrow(
-            tab: _tab,
-            dropping: _dropping,
-            onTab: (tab) => setState(() => _tab = tab),
-          );
+    final running = model.transfers.where((each) => !each.isEnded).length;
+    final page = _Scroll(
+      key: ValueKey((_current, _inSettings)),
+      wide: wide,
+      children: [
+        if (_inSettings)
+          const SettingsPage()
+        else ...[
+          if (running > 0 && _current != Destination.transfers)
+            _RunningHint(onTap: () => _open(Destination.transfers)),
+          switch (_current) {
+            Destination.send => SendPage(dropping: _dropping),
+            Destination.receive => const ReceivePage(),
+            Destination.transfers => const TransferList(),
+          },
+        ],
+      ],
+    );
+    Widget body = Scaffold(
+      body: SafeArea(
+        bottom: wide,
+        child: Column(
+          children: [
+            _TopBar(inSettings: _inSettings, onSettings: _toggleSettings),
+            Expanded(
+              child: wide
+                  ? Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _SideBar(
+                          current: _inSettings ? null : _current,
+                          running: running,
+                          onOpen: _open,
+                        ),
+                        Expanded(child: page),
+                      ],
+                    )
+                  : page,
+            ),
+          ],
+        ),
+      ),
+      bottomNavigationBar: wide
+          ? null
+          : NavigationBar(
+              key: const Key('destinations'),
+              selectedIndex: _current.index,
+              onDestinationSelected: (index) =>
+                  _open(Destination.values[index]),
+              destinations: [
+                for (final destination in Destination.values)
+                  NavigationDestination(
+                    icon: _RunningBadge(
+                      destination: destination,
+                      running: running,
+                    ),
+                    label: destination.label,
+                  ),
+              ],
+            ),
+    );
     if (model.platform.isDesktop) {
       body = DropTarget(
         onDragEntered: (_) => setState(() => _dropping = true),
         onDragExited: (_) => setState(() => _dropping = false),
         onDragDone: (details) {
-          setState(() {
-            _dropping = false;
-            _tab = 0;
-          });
+          _dropping = false;
+          _open(Destination.send);
           unawaited(
             model.addDropped([for (final file in details.files) file.path]),
           );
@@ -74,223 +152,230 @@ class _HomeShellState extends State<HomeShell> {
         child: body,
       );
     }
-    return PromptLayer(
-      child: ScaffoldMessenger(key: _scaffold, child: body),
+    // The back button of a phone leaves the settings before the app.
+    return PopScope(
+      canPop: !_inSettings,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped) _toggleSettings();
+      },
+      child: PromptLayer(
+        child: ScaffoldMessenger(key: _scaffold, child: body),
+      ),
     );
   }
 }
 
-class _Wide extends StatelessWidget {
-  const _Wide({required this.dropping});
+/// The same on every device and every screen.
+class _TopBar extends StatelessWidget {
+  const _TopBar({required this.inSettings, required this.onSettings});
 
-  final bool dropping;
+  final bool inSettings;
+  final VoidCallback onSettings;
 
   @override
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
     final text = Theme.of(context).textTheme;
-    final width = MediaQuery.sizeOf(context).width;
-    // Larger text needs more width for the three modes side by side.
-    final roomy = width >= MediaQuery.textScalerOf(context).scale(1000);
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 16, 16, 16),
-              child: Row(
-                children: [
-                  Text('Starlink', style: text.titleMedium),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      model.settings.deviceName,
-                      style: text.bodySmall,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (roomy)
-                    const ModeSwitcher(wide: true)
-                  else
-                    const SizedBox(
-                      width: 280,
-                      child: ModeSwitcher(wide: false),
-                    ),
-                  const SizedBox(width: 8),
-                  IconButton(
-                    tooltip: 'Settings',
-                    onPressed: () => _openSettings(context, model),
-                    icon: const Icon(Icons.settings_outlined),
-                  ),
-                ],
-              ),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 10, 12, 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'STARLINK',
+                  semanticsLabel: 'Starlink',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: text.titleMedium?.copyWith(letterSpacing: 2.4),
+                ),
+                Text(
+                  model.settings.deviceName,
+                  style: text.bodySmall,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
             ),
-            const Divider(),
-            Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 380,
-                    child: _Scroll(
-                      padding: const EdgeInsets.fromLTRB(24, 20, 12, 24),
-                      children: [
-                        SendPanel(dropping: dropping),
-                        const SizedBox(height: 12),
-                        const ConnectPanel(),
-                        const SizedBox(height: 12),
-                        const ClipboardPanel(),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: _Scroll(
-                      padding: const EdgeInsets.fromLTRB(12, 20, 24, 24),
-                      children: [
-                        Text('Transfers', style: text.titleMedium),
-                        const SizedBox(height: 12),
-                        const TransferList(),
-                        const SizedBox(height: 4),
-                        const DiagnosticsPanel(),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  static void _openSettings(BuildContext context, AppModel model) {
-    showDialog<void>(
-      context: context,
-      builder: (_) => AppScope(
-        model: model,
-        child: Dialog(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: const SingleChildScrollView(child: SettingsPanel()),
           ),
-        ),
+          IconButton(
+            tooltip: inSettings ? 'Close settings' : 'Settings',
+            onPressed: onSettings,
+            icon: Icon(inSettings ? Icons.close : Icons.settings_outlined),
+          ),
+        ],
       ),
     );
   }
 }
 
-class _Narrow extends StatelessWidget {
-  const _Narrow({
-    required this.tab,
-    required this.dropping,
-    required this.onTab,
+class _SideBar extends StatelessWidget {
+  const _SideBar({
+    required this.current,
+    required this.running,
+    required this.onOpen,
   });
 
-  final int tab;
-  final bool dropping;
-  final ValueChanged<int> onTab;
+  /// `null` while the settings are open.
+  final Destination? current;
+  final int running;
+  final ValueChanged<Destination> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      key: const Key('destinations'),
+      width: 196,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(12, 8, 8, 12),
+        children: [
+          for (final destination in Destination.values)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: ListTile(
+                selected: destination == current,
+                selectedTileColor: scheme.secondary,
+                selectedColor: scheme.onSecondary,
+                iconColor: scheme.onSurfaceVariant,
+                textColor: scheme.onSurface,
+                shape: const StadiumBorder(),
+                leading: _RunningBadge(
+                  destination: destination,
+                  running: running,
+                ),
+                title: Text(
+                  destination.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                onTap: () => onOpen(destination),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Counts what runs, next to "Transfers".
+class _RunningBadge extends StatelessWidget {
+  const _RunningBadge({required this.destination, required this.running});
+
+  final Destination destination;
+  final int running;
+
+  @override
+  Widget build(BuildContext context) => Badge.count(
+    count: running,
+    isLabelVisible: running > 0 && destination == Destination.transfers,
+    backgroundColor: Theme.of(context).colorScheme.primary,
+    textColor: Theme.of(context).colorScheme.onPrimary,
+    child: Icon(destination.icon),
+  );
+}
+
+/// What moves right now, on the screens that do not show it.
+class _RunningHint extends StatelessWidget {
+  const _RunningHint({required this.onTap});
+
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
-    final running = model.transfers.where((each) => !each.isEnded).length;
-    const gap = SizedBox(height: 12);
-    final (title, children) = switch (tab) {
-      0 => (
-        'Starlink',
-        [
-          if (running > 0) ...[
-            _RunningHint(count: running, onTap: () => onTab(1)),
-            gap,
-          ],
-          SendPanel(dropping: dropping),
-          gap,
-          const ConnectPanel(),
-          gap,
-          const ModeSwitcher(wide: false),
-        ],
-      ),
-      1 => ('Transfers', const [TransferList()]),
-      2 => ('Clipboard', const [ClipboardPanel()]),
-      _ => ('More', const [DiagnosticsPanel(), gap, SettingsPanel()]),
-    };
-    return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: _Scroll(
-          key: ValueKey(tab),
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-          children: [
-            Text(title, style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 16),
-            ...children,
-          ],
+    final text = Theme.of(context).textTheme;
+    final running = model.transfers.where((each) => !each.isEnded).toList();
+    final speed = running.fold(0, (sum, each) => sum + each.bytesPerSec);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Panel(
+        padding: EdgeInsets.zero,
+        child: ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+          onTap: onTap,
+          title: Text(
+            running.length == 1
+                ? '1 transfer running'
+                : '${running.length} transfers running',
+            style: text.titleSmall,
+          ),
+          subtitle: speed > 0 ? Text(formatBits(speed)) : null,
+          trailing: const Icon(Icons.arrow_forward, size: 20),
         ),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: tab,
-        onDestinationSelected: onTab,
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.send_outlined),
-            selectedIcon: Icon(Icons.send),
-            label: 'Send',
-          ),
-          NavigationDestination(
-            icon: Badge.count(
-              count: running,
-              isLabelVisible: running > 0,
-              child: const Icon(Icons.swap_vert),
-            ),
-            label: 'Transfers',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.content_paste),
-            label: 'Clipboard',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.more_horiz),
-            label: 'More',
-          ),
-        ],
       ),
     );
   }
 }
 
-class _RunningHint extends StatelessWidget {
-  const _RunningHint({required this.count, required this.onTap});
-
-  final int count;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Panel(
-    padding: EdgeInsets.zero,
-    child: ListTile(
-      onTap: onTap,
-      title: Text(
-        count == 1 ? '1 transfer running' : '$count transfers running',
-      ),
-      trailing: const Icon(Icons.chevron_right),
-    ),
-  );
-}
-
 class _Scroll extends StatelessWidget {
-  const _Scroll({super.key, required this.padding, required this.children});
+  const _Scroll({super.key, required this.wide, required this.children});
 
-  final EdgeInsets padding;
+  final bool wide;
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
-    padding: padding,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: children,
+    padding: wide
+        ? const EdgeInsets.fromLTRB(16, 8, 28, 32)
+        : const EdgeInsets.fromLTRB(16, 8, 16, 24),
+    child: Align(
+      alignment: Alignment.topLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1120),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
+        ),
+      ),
     ),
   );
+}
+
+/// The large words at the top of a page.
+class PageTitle extends StatelessWidget {
+  const PageTitle(this.title, {super.key});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 8, bottom: 16),
+    child: Semantics(
+      header: true,
+      child: Text(title, style: Theme.of(context).textTheme.headlineMedium),
+    ),
+  );
+}
+
+/// Two columns where there is room, otherwise one below the other.
+class SideBySide extends StatelessWidget {
+  const SideBySide({super.key, required this.first, required this.second});
+
+  final List<Widget> first;
+  final List<Widget> second;
+
+  @override
+  Widget build(BuildContext context) {
+    final room = MediaQuery.sizeOf(context).width;
+    // Larger text needs more room.
+    final wide = room >= MediaQuery.textScalerOf(context).scale(880);
+    Widget column(List<Widget> children) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 16,
+      children: children,
+    );
+    if (!wide) return column([...first, ...second]);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: column(first)),
+        const SizedBox(width: 16),
+        Expanded(child: column(second)),
+      ],
+    );
+  }
 }

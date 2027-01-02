@@ -11,12 +11,33 @@ import 'types.dart';
 
 // These functions are ignored because they are not marked as `pub`: `on_runtime`, `runtime`, `with`
 
+/// The relay that this build uses unless told otherwise. `None` stands for the
+/// public relays.
+String? defaultRelayUrl() =>
+    RustLib.instance.api.crateApiEngineDefaultRelayUrl();
+
+/// This computer's Wi-Fi. Phones ask their own system instead.
+Future<WifiView?> wifiLink() => RustLib.instance.api.crateApiEngineWifiLink();
+
+/// Completes and checks the address of a relay as typed by a person.
+String checkRelayUrl({required String text}) =>
+    RustLib.instance.api.crateApiEngineCheckRelayUrl(text: text);
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Engine>>
 abstract class Engine implements RustOpaqueInterface {
   void accept({required String transferId});
 
+  /// Lets a computer use a second way into the internet, such as a tethered
+  /// phone next to Wi-Fi, whenever it has one.
+  void bondInternet({required bool wanted});
+
   /// Ends the transfer at once. Partial files are removed in the background.
   void cancel({required String transferId});
+
+  void closeInbox();
+
+  /// From where a code of this device can be found right now.
+  CodeReach? codeReach({required String code});
 
   void confirmSas({required String transferId, required bool codesMatch});
 
@@ -25,10 +46,24 @@ abstract class Engine implements RustOpaqueInterface {
   /// Checks network, relay and disk. Takes up to about ten seconds.
   Future<DoctorView> doctor();
 
+  /// Finds the device that shows `code`, without connecting. Fails after a
+  /// few seconds with the reason.
+  Future<CodeOwner> findCode({required String code});
+
   /// Removes an ended transfer from the list.
   void forget({required String transferId});
 
+  /// The networks this device is on right now, such as `Wi-Fi` and `USB`.
+  Future<List<String>> links();
+
+  /// Writes `mebibytes` into the save folder and removes them again.
+  Future<DiskSpeed> measureDisk({required int mebibytes});
+
   MemoryView memory();
+
+  /// Shows a code under which others can send files to this device. Calling
+  /// it again returns the same code.
+  Future<InboxOffer> openInbox();
 
   void pause({required String transferId});
 
@@ -40,6 +75,13 @@ abstract class Engine implements RustOpaqueInterface {
 
   void reject({required String transferId});
 
+  /// Changes what a waiting share offers; its ticket and code stay. Returns
+  /// the id of the new transfer.
+  Future<String> replaceShare({
+    required String transferId,
+    required List<Payload> payloads,
+  });
+
   void resume({required String transferId});
 
   void retry({required String transferId});
@@ -50,7 +92,14 @@ abstract class Engine implements RustOpaqueInterface {
     required Target target,
   });
 
+  /// Whether Wi-Fi and a cable may carry a transfer together.
+  void setBonding({required bool wanted});
+
   void setDownloadDir({required String dir});
+
+  /// A network to use next to Wi-Fi for transfers across the internet:
+  /// `Network.getNetworkHandle()` of mobile data on Android. `None` ends it.
+  void setMobileNetwork({PlatformInt64? handle});
 
   void setMode({required Mode mode});
 
@@ -59,6 +108,10 @@ abstract class Engine implements RustOpaqueInterface {
 
   /// Saves checkpoints and closes all connections.
   Future<void> shutdown();
+
+  /// Sends 256 MiB from memory to memory, to measure the connection without
+  /// either disk. Returns the id of the new transfer.
+  Future<String> speedTest({required Target target});
 
   static Future<Engine> start({required EngineConfig config}) =>
       RustLib.instance.api.crateApiEngineEngineStart(config: config);
@@ -75,13 +128,17 @@ abstract class Engine implements RustOpaqueInterface {
 
   Future<void> untrustPeer({required String deviceId});
 
+  /// Tells how far the codes of this device reach, and how the search for an
+  /// entered code goes.
+  Stream<CodeNotice> watchCodes();
+
   /// Sends the list of nearby devices whenever it changes.
   Stream<List<Device>> watchNearby();
 
   /// Tells the moment a connection moves, for example from a relay to direct.
   Stream<RouteChange> watchRoutes();
 
-  /// Sends all transfers whenever one changes state, and every 200 ms while
+  /// Sends all transfers whenever one changes state, and every 250 ms while
   /// data moves. Never once per packet.
   Stream<List<TransferView>> watchTransfers();
 }

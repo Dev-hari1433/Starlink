@@ -8,7 +8,7 @@ import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `signed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum AdapterClass { physical, loopback, linkLocal, virtual, vpn, cellular }
 
@@ -40,6 +40,74 @@ class AdapterView {
           usable == other.usable;
 }
 
+/// News about a shown code (`reach`) or an entered one (`stage`).
+class CodeNotice {
+  final String code;
+  final CodeReach? reach;
+  final CodeStage? stage;
+
+  const CodeNotice({required this.code, this.reach, this.stage});
+
+  @override
+  int get hashCode => code.hashCode ^ reach.hashCode ^ stage.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CodeNotice &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          reach == other.reach &&
+          stage == other.stage;
+}
+
+/// The device that shows a code.
+class CodeOwner {
+  final String deviceId;
+  final String deviceName;
+
+  /// It waits for files. Otherwise it offers some.
+  final bool wantsFiles;
+
+  /// Found over the internet, not on the local network.
+  final bool online;
+
+  const CodeOwner({
+    required this.deviceId,
+    required this.deviceName,
+    required this.wantsFiles,
+    required this.online,
+  });
+
+  @override
+  int get hashCode =>
+      deviceId.hashCode ^
+      deviceName.hashCode ^
+      wantsFiles.hashCode ^
+      online.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CodeOwner &&
+          runtimeType == other.runtimeType &&
+          deviceId == other.deviceId &&
+          deviceName == other.deviceName &&
+          wantsFiles == other.wantsFiles &&
+          online == other.online;
+}
+
+/// From where a code of this device can be found.
+enum CodeReach {
+  /// Nearby; the internet follows in a moment.
+  publishing,
+  localNetwork,
+  anywhere,
+}
+
+/// Where an entered code is being looked up.
+enum CodeStage { localNetwork, internet }
+
 class Device {
   final String id;
   final String name;
@@ -56,6 +124,27 @@ class Device {
           runtimeType == other.runtimeType &&
           id == other.id &&
           name == other.name;
+}
+
+/// Speed of writing to the save folder, in MB/s.
+class DiskSpeed {
+  final double usual;
+
+  /// Below the slow layer of Android's shared storage, where that works.
+  final double? direct;
+
+  const DiskSpeed({required this.usual, this.direct});
+
+  @override
+  int get hashCode => usual.hashCode ^ direct.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DiskSpeed &&
+          runtimeType == other.runtimeType &&
+          usual == other.usual &&
+          direct == other.direct;
 }
 
 class DoctorView {
@@ -151,8 +240,11 @@ class EngineConfig {
   final String downloadDir;
   final Mode mode;
 
-  /// Use the public relays, so that devices find each other over the internet.
+  /// Use a relay, so that devices find each other over the internet.
   final bool internet;
+
+  /// Your own relay. `None` uses the default of this build.
+  final String? relayUrl;
 
   /// Announce this device and look for others on the local network.
   final bool discovery;
@@ -163,6 +255,7 @@ class EngineConfig {
     required this.downloadDir,
     required this.mode,
     required this.internet,
+    this.relayUrl,
     required this.discovery,
   });
 
@@ -173,6 +266,7 @@ class EngineConfig {
       downloadDir.hashCode ^
       mode.hashCode ^
       internet.hashCode ^
+      relayUrl.hashCode ^
       discovery.hashCode;
 
   @override
@@ -185,6 +279,7 @@ class EngineConfig {
           downloadDir == other.downloadDir &&
           mode == other.mode &&
           internet == other.internet &&
+          relayUrl == other.relayUrl &&
           discovery == other.discovery;
 }
 
@@ -204,6 +299,25 @@ class FileView {
           runtimeType == other.runtimeType &&
           path == other.path &&
           size == other.size;
+}
+
+/// Lets others send files to this device.
+class InboxOffer {
+  final String? code;
+  final String ticket;
+
+  const InboxOffer({this.code, required this.ticket});
+
+  @override
+  int get hashCode => code.hashCode ^ ticket.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InboxOffer &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          ticket == other.ticket;
 }
 
 class MemoryView {
@@ -239,6 +353,27 @@ enum Mode {
 }
 
 enum NatKind { unknown, open, consistent, perPeer, udpBlocked }
+
+/// One of the networks that carry a transfer.
+class NetworkView {
+  /// `Wi-Fi`, `USB`, `USB Direct`, `Ethernet`, `Mobile data`, `Second
+  /// internet` or `Internet`.
+  final String name;
+  final PlatformInt64 bytesPerSec;
+
+  const NetworkView({required this.name, required this.bytesPerSec});
+
+  @override
+  int get hashCode => name.hashCode ^ bytesPerSec.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NetworkView &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          bytesPerSec == other.bytesPerSec;
+}
 
 /// Something to send.
 class Payload {
@@ -351,7 +486,7 @@ class Target {
 enum TargetKind {
   ticket,
 
-  /// 6 characters, same network only.
+  /// 6 characters, nearby or from anywhere.
   code,
 
   /// Device id from the nearby list.
@@ -371,8 +506,15 @@ class TransferView {
   final String? peerName;
   final RouteKind? route;
 
-  /// For example `LAN Kernel TCP (4 lanes)`.
+  /// For example `LAN Kernel TCP · 4 lanes`.
   final String path;
+
+  /// What carries it right now, the main network first. Once it has ended, all
+  /// that carried it.
+  final List<NetworkView> networks;
+
+  /// One device is on the Wi-Fi of the other, without a router between them.
+  final bool directWifi;
   final bool fromClipboard;
   final int fileCount;
 
@@ -387,6 +529,33 @@ class TransferView {
   final double? rttMs;
   final int lanes;
   final double verifyMs;
+
+  /// Measures the connection without reading or writing any file.
+  final bool speedTest;
+
+  /// The sender's disk, in Mbit/s like the next two. Zero when not measured.
+  final double diskReadMbps;
+  final double wireMbps;
+
+  /// The receiver's disk.
+  final double diskWriteMbps;
+
+  /// Time spent flushing files to the device, in the last second.
+  final int fsyncMs;
+
+  /// Share of time that incoming data waited for a free buffer.
+  final int poolWaitPct;
+  final PlatformInt64 congestionEvents;
+
+  /// Share of the data that the network lost, where it is known.
+  final double? lossPct;
+  final int retransmittedBlocks;
+
+  /// Both devices share a network, but a firewall blocks the direct way.
+  final bool lanBlocked;
+
+  /// What limits the speed right now, in plain words. May be empty.
+  final String bottleneckHint;
   final String? sasCode;
   final bool awaitingSas;
   final bool awaitingAccept;
@@ -401,6 +570,8 @@ class TransferView {
     this.peerName,
     this.route,
     required this.path,
+    required this.networks,
+    required this.directWifi,
     required this.fromClipboard,
     required this.fileCount,
     required this.preview,
@@ -413,6 +584,17 @@ class TransferView {
     this.rttMs,
     required this.lanes,
     required this.verifyMs,
+    required this.speedTest,
+    required this.diskReadMbps,
+    required this.wireMbps,
+    required this.diskWriteMbps,
+    required this.fsyncMs,
+    required this.poolWaitPct,
+    required this.congestionEvents,
+    this.lossPct,
+    required this.retransmittedBlocks,
+    required this.lanBlocked,
+    required this.bottleneckHint,
     this.sasCode,
     required this.awaitingSas,
     required this.awaitingAccept,
@@ -429,6 +611,8 @@ class TransferView {
       peerName.hashCode ^
       route.hashCode ^
       path.hashCode ^
+      networks.hashCode ^
+      directWifi.hashCode ^
       fromClipboard.hashCode ^
       fileCount.hashCode ^
       preview.hashCode ^
@@ -441,6 +625,17 @@ class TransferView {
       rttMs.hashCode ^
       lanes.hashCode ^
       verifyMs.hashCode ^
+      speedTest.hashCode ^
+      diskReadMbps.hashCode ^
+      wireMbps.hashCode ^
+      diskWriteMbps.hashCode ^
+      fsyncMs.hashCode ^
+      poolWaitPct.hashCode ^
+      congestionEvents.hashCode ^
+      lossPct.hashCode ^
+      retransmittedBlocks.hashCode ^
+      lanBlocked.hashCode ^
+      bottleneckHint.hashCode ^
       sasCode.hashCode ^
       awaitingSas.hashCode ^
       awaitingAccept.hashCode;
@@ -459,6 +654,8 @@ class TransferView {
           peerName == other.peerName &&
           route == other.route &&
           path == other.path &&
+          networks == other.networks &&
+          directWifi == other.directWifi &&
           fromClipboard == other.fromClipboard &&
           fileCount == other.fileCount &&
           preview == other.preview &&
@@ -471,7 +668,37 @@ class TransferView {
           rttMs == other.rttMs &&
           lanes == other.lanes &&
           verifyMs == other.verifyMs &&
+          speedTest == other.speedTest &&
+          diskReadMbps == other.diskReadMbps &&
+          wireMbps == other.wireMbps &&
+          diskWriteMbps == other.diskWriteMbps &&
+          fsyncMs == other.fsyncMs &&
+          poolWaitPct == other.poolWaitPct &&
+          congestionEvents == other.congestionEvents &&
+          lossPct == other.lossPct &&
+          retransmittedBlocks == other.retransmittedBlocks &&
+          lanBlocked == other.lanBlocked &&
+          bottleneckHint == other.bottleneckHint &&
           sasCode == other.sasCode &&
           awaitingSas == other.awaitingSas &&
           awaitingAccept == other.awaitingAccept;
+}
+
+/// What a Wi-Fi radio agreed on with the router.
+class WifiView {
+  final int? frequencyMhz;
+  final int? megabits;
+
+  const WifiView({this.frequencyMhz, this.megabits});
+
+  @override
+  int get hashCode => frequencyMhz.hashCode ^ megabits.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WifiView &&
+          runtimeType == other.runtimeType &&
+          frequencyMhz == other.frequencyMhz &&
+          megabits == other.megabits;
 }

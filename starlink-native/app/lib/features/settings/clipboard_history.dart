@@ -4,11 +4,10 @@ import '../../core/app_model.dart';
 import '../../core/phase.dart';
 import '../../core/theme.dart';
 import '../../src/rust/api/types.dart';
-import '../home/send_panel.dart';
 
-/// Sends the clipboard with one tap and shows what others sent.
-class ClipboardPanel extends StatelessWidget {
-  const ClipboardPanel({super.key});
+/// Text, links and screenshots that other devices sent.
+class ClipboardHistory extends StatelessWidget {
+  const ClipboardHistory({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -26,26 +25,15 @@ class ClipboardPanel extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('Clipboard', style: text.titleMedium),
-          const SizedBox(height: 4),
-          Text(
-            'Text, links and screenshots you copied.',
-            style: text.bodySmall,
-          ),
-          const SizedBox(height: 12),
-          NearbyList(
-            hint: 'Tap a device to send your clipboard',
-            onTap: model.beamClipboard,
-          ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: OutlinedButton.icon(
-              onPressed: model.addClipboard,
-              icon: const Icon(Icons.content_paste, size: 18),
-              label: const Text('Add to files to send'),
+          Text('Clipboard History', style: text.titleMedium),
+          if (received.isEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              'Text, links and screenshots that other devices send you from '
+              'their clipboard appear here.',
+              style: text.bodySmall,
             ),
-          ),
+          ],
           for (final transfer in received) ...[
             const SizedBox(height: 12),
             ReceivedNote(key: ValueKey(transfer.id), transfer: transfer),
@@ -83,7 +71,7 @@ class _ReceivedNoteState extends State<ReceivedNote> {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(16),
       ),
       child: Padding(
         padding: const EdgeInsets.all(12),

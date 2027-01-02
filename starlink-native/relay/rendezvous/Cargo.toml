@@ -1,0 +1,18 @@
+[package]
+name = "starlink-rendezvous"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Finds the device behind a 6-character code, without learning the code"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap = { workspace = true, features = ["env"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

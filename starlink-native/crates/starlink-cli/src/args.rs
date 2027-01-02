@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use starlink_core::{RelayPolicy, RuntimeProfile, TransportMode};
+use starlink_core::{RelayPolicy, RuntimeProfile, TransportMode, parse_relay_url};
 
 /// Fast, encrypted, resumable file transfer between your devices.
 #[derive(Debug, Parser)]
@@ -22,11 +22,20 @@ pub struct DeviceArgs {
     #[arg(long, global = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
     /// Relay for networks without a direct path: `public`, `none`, or a URL
-    #[arg(long, global = true, default_value = "public", value_parser = parse_relay)]
-    pub relay: RelayPolicy,
+    #[arg(long, global = true, value_parser = parse_relay)]
+    pub relay: Option<RelayPolicy>,
+    /// Service that finds codes over the internet [default: beside your own relay]
+    #[arg(long, global = true, value_name = "URL")]
+    pub rendezvous: Option<String>,
     /// How much memory and how many threads to use
     #[arg(long, global = true, value_enum, default_value = "desktop")]
     pub profile: Profile,
+    /// Use one network only, even if several join the two devices
+    #[arg(long, global = true)]
+    pub no_bond: bool,
+    /// Adapter to use next to the default one, for tests
+    #[arg(long, global = true, hide = true)]
+    pub extra_adapter: Option<String>,
     /// Also put 127.0.0.1 into tickets, for tests on one machine
     #[arg(long, global = true, hide = true)]
     pub loopback: bool,
@@ -35,7 +44,7 @@ pub struct DeviceArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Profile {
     Desktop,
-    /// What phones use: 24 MiB of buffers and 2 threads
+    /// What phones use: 32 MiB of buffers, 2 threads, files written in order
     Mobile,
 }
 
@@ -60,6 +69,17 @@ pub enum Command {
     Doctor,
     /// Measure encrypted end-to-end throughput on this machine
     Bench(BenchArgs),
+    /// Measure the real connection to another device, without either disk
+    BenchLive(BenchLiveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BenchLiveArgs {
+    /// Ticket, 6-character code, or device id from `starlink discover`
+    #[arg(long, value_name = "TICKET-OR-CODE")]
+    pub to: String,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub mode: Mode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -85,14 +105,14 @@ pub struct SendArgs {
     pub paths: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "auto")]
     pub mode: Mode,
-    /// Parallel data lanes [default: 4, or 2 with --profile mobile]
+    /// Most parallel data lanes [default: 6, or 4 with --profile mobile]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub lanes: Option<u32>,
     /// Print a ticket and wait for the receiver (the default without --to)
     #[arg(long, conflicts_with = "to")]
     pub ticket: bool,
-    /// Ticket, or device id from `starlink discover`
-    #[arg(long, value_name = "PEER-OR-TICKET")]
+    /// Ticket, 6-character code, or device id from `starlink discover`
+    #[arg(long, value_name = "TICKET-OR-CODE")]
     pub to: Option<String>,
 }
 
@@ -130,7 +150,7 @@ pub struct BenchArgs {
     /// Also measure real files, disk to disk
     #[arg(long)]
     pub disk: bool,
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=8))]
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub lanes: u32,
 }
 
@@ -138,10 +158,9 @@ fn parse_relay(text: &str) -> Result<RelayPolicy, String> {
     match text {
         "public" => Ok(RelayPolicy::Public),
         "none" => Ok(RelayPolicy::Disabled),
-        url if url.starts_with("https://") || url.starts_with("http://") => {
-            Ok(RelayPolicy::Custom(vec![url.to_owned()]))
-        }
-        _ => Err("expected `public`, `none` or a relay URL".to_owned()),
+        url => parse_relay_url(url)
+            .map(|url| RelayPolicy::Custom(vec![url]))
+            .map_err(|_| "expected `public`, `none` or a relay URL".to_owned()),
     }
 }
 

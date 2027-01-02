@@ -22,9 +22,17 @@ pub use plan::{BlockDesc, BlockLayout, TransferPlan};
 
 /// Application protocol identifier used by both transports.
 pub const ALPN: &[u8] = b"/starlink/1";
+/// The same for a second connection that a device makes through another network
+/// under a temporary name. Who it is, the handshake on top proves.
+pub const BOND_ALPN: &[u8] = b"/starlink-bond/1";
 /// Protocol version carried in `Hello`.
-pub const PROTOCOL_VERSION: u16 = 1;
-/// Logical block and slab size: 4 MiB.
+pub const PROTOCOL_VERSION: u16 = 3;
+/// Largest logical block: 4 MiB, used between computers.
 pub const BLOCK_SIZE: usize = 4 * 1024 * 1024;
-/// Files strictly smaller than this are packed into bundle slabs.
-pub const BUNDLE_THRESHOLD: u64 = 2 * 1024 * 1024;
+/// Smallest logical block: 1 MiB, used whenever a phone takes part.
+pub const MIN_BLOCK_SIZE: usize = 1024 * 1024;
+
+/// Whether both peers may agree on this block size.
+pub fn is_block_size(size: u32) -> bool {
+    size.is_power_of_two() && (MIN_BLOCK_SIZE..=BLOCK_SIZE).contains(&(size as usize))
+}

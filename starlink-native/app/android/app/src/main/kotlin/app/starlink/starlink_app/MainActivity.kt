@@ -45,6 +45,16 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (!StarlinkChannel.onPermission(requestCode)) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        }
+    }
+
     @Deprecated("The replacement needs an androidx activity, which FlutterActivity is not")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (!StarlinkChannel.onPicked(requestCode, resultCode, data)) {

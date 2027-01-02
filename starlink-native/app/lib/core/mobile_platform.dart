@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart' as selector;
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../src/rust/api/types.dart';
 import 'platform.dart';
 import 'shared_platform.dart';
 
@@ -24,6 +26,10 @@ class MobilePlatform extends SharedPlatform {
   bool get canScan => true;
   @override
   bool get hasExplorerMenu => false;
+  @override
+  bool get canBoost => Platform.isAndroid;
+  @override
+  bool get hasMobileData => Platform.isAndroid;
   @override
   bool get isInForeground =>
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -50,13 +56,44 @@ class MobilePlatform extends SharedPlatform {
         eventSink.add(const ResumeRequested());
       case 'cancel':
         eventSink.add(const CancelRequested());
+      case 'boostEnded':
+        eventSink.add(const BoostEnded());
+      case 'mobileNetwork':
+        eventSink.add(MobileNetworkChanged(call.arguments as int?));
     }
     return null;
   }
 
   Future<List<StagedItem>> _items(String method) async {
-    final paths = await _channel.invokeListMethod<String>(method);
-    return describe(paths ?? const []);
+    final found = await _channel.invokeListMethod<Object>(method) ?? const [];
+    final items = <StagedItem>[];
+    for (final item in found) {
+      switch (item) {
+        // iOS: a file the app can read.
+        case final String path:
+          items.addAll(await describe([path]));
+        case {'text': final String text}:
+          final label = text.trim().split('\n').first;
+          items.add(StagedItem.text(utf8.encode(text), label: label));
+        case {
+          'path': final String path,
+          'label': final String label,
+          'size': final int? size,
+          'copy': final bool isCopy,
+        }:
+          items.add(
+            StagedItem.path(path, label: label, size: size, isCopy: isCopy),
+          );
+      }
+    }
+    return items;
+  }
+
+  @override
+  Future<void> releaseCopy(String path) async {
+    if (Platform.isAndroid) {
+      await _channel.invokeMethod<void>('releaseFile', path);
+    }
   }
 
   @override
@@ -69,14 +106,35 @@ class MobilePlatform extends SharedPlatform {
   @override
   Future<List<StagedItem>> pickFolder() => _items('pickFolder');
 
-  /// Phones save to one fixed, visible place.
   @override
-  Future<String?> pickSaveFolder() async => null;
+  bool get canPickSaveFolder => Platform.isAndroid;
+
+  @override
+  Future<String?> pickSaveFolder() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('pickSaveFolder');
+    } on PlatformException catch (error) {
+      throw Exception(error.message ?? 'Android gave no reason.');
+    }
+  }
+
+  /// Hands over the received files themselves, not copies of them.
+  @override
+  Future<void> shareFiles(List<String> paths) async {
+    if (Platform.isAndroid &&
+        await _channel.invokeMethod<bool>('shareFiles', paths) == true) {
+      return;
+    }
+    await super.shareFiles(paths);
+  }
 
   @override
   Future<void> openFolder(String path) async {
     if (Platform.isAndroid) {
-      await _channel.invokeMethod<void>('openDownloads');
+      final isFolder = await FileSystemEntity.isDirectory(path);
+      final folder = isFolder ? path : File(path).parent.path;
+      await _channel.invokeMethod<void>('openFolder', folder);
     } else {
       final dir = File(path).parent.path;
       await launchUrl(Uri(scheme: 'shareddocuments', path: dir));
@@ -95,4 +153,42 @@ class MobilePlatform extends SharedPlatform {
 
   @override
   Future<void> setExplorerMenu(bool enabled) async {}
+
+  @override
+  Future<BoostNetwork> startBoost() async {
+    try {
+      final network = await _channel.invokeMapMethod<String, Object>(
+        'startBoost',
+      );
+      return BoostNetwork(
+        name: network!['name']! as String,
+        password: network['password']! as String,
+        frequencyMhz: network['frequency']! as int,
+      );
+    } on PlatformException catch (error) {
+      throw Exception(error.message ?? 'Android gave no reason.');
+    }
+  }
+
+  @override
+  Future<void> stopBoost() => _channel.invokeMethod<void>('stopBoost');
+
+  @override
+  Future<void> useMobileData(bool wanted) async {
+    if (!Platform.isAndroid) return;
+    await _channel.invokeMethod<void>('useMobileData', wanted);
+  }
+
+  @override
+  Future<WifiView?> wifiLink() async {
+    if (!Platform.isAndroid) return null;
+    final link = await _channel.invokeMapMethod<String, int>('wifiLink');
+    final megabits = link?['megabits'] ?? 0;
+    return link == null
+        ? null
+        : WifiView(
+            frequencyMhz: link['frequency'],
+            megabits: megabits > 0 ? megabits : null,
+          );
+  }
 }

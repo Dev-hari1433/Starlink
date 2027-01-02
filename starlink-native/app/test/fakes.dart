@@ -26,16 +26,27 @@ TransferView transfer({
   List<String> savedPaths = const [],
   int fileCount = 1,
   int bytesPerSec = 154000000,
+  bool speedTest = false,
+  bool lanBlocked = false,
+  String hint = '',
+  RouteKind route = RouteKind.lanTcp,
+  String path = 'LAN Kernel TCP · 4 lanes',
+  List<NetworkView> networks = const [
+    NetworkView(name: 'Wi-Fi', bytesPerSec: 154000000),
+  ],
+  bool directWifi = false,
 }) => TransferView(
   id: id,
   sending: sending,
   phase: phase,
   error: error,
   canRetry: canRetry,
-  peerId: 'peer-1',
+  peerId: phase == Phase.pairing ? null : 'peer-1',
   peerName: peerName,
-  route: RouteKind.lanTcp,
-  path: 'LAN Kernel TCP (4 lanes)',
+  route: route,
+  path: path,
+  networks: networks,
+  directWifi: directWifi,
   fromClipboard: fromClipboard,
   fileCount: fileCount,
   preview: preview,
@@ -48,6 +59,17 @@ TransferView transfer({
   rttMs: 0.4,
   lanes: 4,
   verifyMs: 0.03,
+  speedTest: speedTest,
+  diskReadMbps: 3200,
+  wireMbps: 1240,
+  diskWriteMbps: 900,
+  fsyncMs: 35,
+  poolWaitPct: 62,
+  congestionEvents: 3,
+  lossPct: 0.25,
+  retransmittedBlocks: 1,
+  lanBlocked: lanBlocked,
+  bottleneckHint: hint,
   sasCode: awaitingSas ? '4821' : null,
   awaitingSas: awaitingSas,
   awaitingAccept: awaitingAccept,
@@ -59,6 +81,7 @@ class FakeEngine implements Engine {
   final _transfers = StreamController<List<TransferView>>.broadcast();
   final _nearby = StreamController<List<Device>>.broadcast();
   final _routes = StreamController<RouteChange>.broadcast();
+  final _codes = StreamController<CodeNotice>.broadcast();
   final trusted = <Device>[];
   List<TransferView> current = const [];
 
@@ -175,6 +198,54 @@ class FakeEngine implements Engine {
   }
 
   @override
+  Future<String> replaceShare({
+    required String transferId,
+    required List<Payload> payloads,
+  }) async {
+    calls.add('replaceShare $transferId ${payloads.length}');
+    final id = '$transferId+';
+    emit([
+      for (final each in current)
+        if (each.id != transferId) each,
+      transfer(id: id, phase: Phase.pairing),
+    ]);
+    return id;
+  }
+
+  /// What entered codes lead to. Others do not exist.
+  final owners = <String, CodeOwner>{};
+  Completer<void>? searching;
+  CodeReach reach = CodeReach.anywhere;
+
+  void emitCode(CodeNotice notice) => _codes.add(notice);
+
+  @override
+  Future<CodeOwner> findCode({required String code}) async {
+    calls.add('findCode $code');
+    await searching?.future;
+    return owners[code] ?? (throw Exception('no device shows this code'));
+  }
+
+  @override
+  Future<InboxOffer> openInbox() async {
+    calls.add('openInbox');
+    return InboxOffer(code: 'HJ4K9P', ticket: 'starlink1:${'B' * 200}');
+  }
+
+  @override
+  void closeInbox() => calls.add('closeInbox');
+  @override
+  CodeReach? codeReach({required String code}) => reach;
+  @override
+  Stream<CodeNotice> watchCodes() => _codes.stream;
+
+  @override
+  Future<String> speedTest({required Target target}) async {
+    calls.add('speedTest ${target.kind.name} ${target.value}');
+    return 'p1';
+  }
+
+  @override
   Future<String> receiveFrom({required Target target}) async {
     calls.add('receiveFrom ${target.kind.name} ${target.value}');
     return 'r1';
@@ -185,6 +256,20 @@ class FakeEngine implements Engine {
   @override
   void setDownloadDir({required String dir}) =>
       calls.add('setDownloadDir $dir');
+  @override
+  void setMobileNetwork({PlatformInt64? handle}) =>
+      calls.add('setMobileNetwork $handle');
+  @override
+  void bondInternet({required bool wanted}) => switches['internet'] = wanted;
+  @override
+  void setBonding({required bool wanted}) => switches['cable'] = wanted;
+  final switches = <String, bool>{};
+  List<String> networks = const ['Wi-Fi'];
+  @override
+  Future<List<String>> links() async => networks;
+  @override
+  Future<DiskSpeed> measureDisk({required int mebibytes}) async =>
+      const DiskSpeed(usual: 300, direct: 900);
   @override
   void setMode({required Mode mode}) => calls.add('setMode ${mode.name}');
   @override
@@ -243,6 +328,10 @@ class FakePlatform implements PlatformServices {
   @override
   Future<List<StagedItem>> pickFolder() async => picked;
   @override
+  Future<void> releaseCopy(String path) async => calls.add('release $path');
+  @override
+  bool get canPickSaveFolder => true;
+  @override
   Future<String?> pickSaveFolder() async => '/new/folder';
   @override
   Future<List<StagedItem>> describe(List<String> paths) async => [
@@ -277,6 +366,35 @@ class FakePlatform implements PlatformServices {
   @override
   Future<void> setExplorerMenu(bool enabled) async =>
       calls.add('setExplorerMenu $enabled');
+
+  @override
+  bool get canBoost => !isDesktop;
+  @override
+  bool get hasMobileData => !isDesktop;
+
+  /// What goes wrong when a direct network is asked for.
+  String? boostProblem;
+  @override
+  Future<BoostNetwork> startBoost() async {
+    calls.add('startBoost');
+    final problem = boostProblem;
+    if (problem != null) throw Exception(problem);
+    return const BoostNetwork(
+      name: 'DIRECT-k7-Starlink',
+      password: 'mq7x2abcde',
+      frequencyMhz: 5180,
+    );
+  }
+
+  @override
+  Future<void> stopBoost() async => calls.add('stopBoost');
+  @override
+  Future<void> useMobileData(bool wanted) async =>
+      calls.add('useMobileData $wanted');
+
+  WifiView? wifi = const WifiView(frequencyMhz: 5180, megabits: 433);
+  @override
+  Future<WifiView?> wifiLink() async => wifi;
 }
 
 const phone = Size(360, 640);
@@ -315,6 +433,9 @@ class Harness {
       engine: engine,
       platform: platform,
       settings: settings,
+      checkRelay: (text) => text.contains('.')
+          ? 'https://$text'
+          : throw const FormatException('no relay'),
     );
     addTearDown(model.dispose);
     await tester.pumpWidget(StarlinkApp(model: model));
@@ -341,6 +462,9 @@ class Harness {
   }
 
   Future<void> openTab(String label) => tap(
-    find.descendant(of: find.byType(NavigationBar), matching: find.text(label)),
+    find.descendant(
+      of: find.byKey(const Key('destinations')),
+      matching: find.text(label),
+    ),
   );
 }

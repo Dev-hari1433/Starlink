@@ -17,7 +17,7 @@ class PromptLayer extends StatelessWidget {
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
     final question = model.question;
-    final share = model.openShare;
+    final share = model.showingQr ? model.share?.offer : null;
     final Widget? prompt;
     if (question != null) {
       prompt = question.awaitingSas
@@ -100,15 +100,16 @@ class SasPrompt extends StatelessWidget {
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: scheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(16),
                     ),
                     child: Text(
                       key: const Key('sas-digit'),
                       digit,
                       textScaler: TextScaler.noScaling,
                       style: TextStyle(
+                        fontFamily: monoFont,
                         fontSize: 34,
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                         color: scheme.onPrimaryContainer,
                       ),
                     ),
@@ -214,7 +215,7 @@ class SharePrompt extends StatelessWidget {
         Text('Ready to send', style: text.headlineSmall),
         const SizedBox(height: 8),
         Text(
-          'On the other device, open Receive and scan this. It works from '
+          'Scan this with Starlink on the other device. It works from '
           'anywhere.',
           style: muted,
         ),
@@ -222,15 +223,15 @@ class SharePrompt extends StatelessWidget {
         Center(child: TicketQr(data: share.ticket)),
         if (code != null) ...[
           const SizedBox(height: 20),
-          Text('On the same Wi-Fi, type this code instead', style: muted),
+          Text('Or enter this code there', style: muted),
           const SizedBox(height: 4),
           SelectableText(
-            '${code.substring(0, 3)} ${code.substring(3)}',
-            key: const Key('share-code'),
+            formatCode(code),
             style: const TextStyle(
-              fontSize: 32,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 4,
+              fontFamily: monoFont,
+              fontSize: 36,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 2,
             ),
           ),
         ],
@@ -245,12 +246,8 @@ class SharePrompt extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         OutlinedButton(
-          onPressed: () {
-            model
-              ..hideShare()
-              ..say('Still waiting. You find it in your transfers.');
-          },
-          child: const Text('Hide'),
+          onPressed: () => model.showQr(visible: false),
+          child: const Text('Close'),
         ),
       ],
     );
@@ -267,7 +264,7 @@ class TicketQr extends StatelessWidget {
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
       color: Colors.white,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(16),
     ),
     child: QrImageView(
       data: data,

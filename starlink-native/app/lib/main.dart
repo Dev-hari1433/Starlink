@@ -1,17 +1,22 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences_platform_interface/types.dart';
 
 import 'app.dart';
 import 'core/app_model.dart';
 import 'core/desktop_platform.dart';
+import 'core/explorer_menu.dart';
 import 'core/mobile_platform.dart';
 import 'core/settings.dart';
 import 'core/shared_platform.dart';
 import 'core/single_instance.dart';
 import 'core/theme.dart';
+import 'core/windows_state.dart';
 import 'src/rust/api/engine.dart';
 import 'src/rust/api/types.dart';
 import 'src/rust/frb_generated.dart';
@@ -27,8 +32,12 @@ Future<void> main(List<String> arguments) async {
 }
 
 Future<AppModel?> _start(List<String> arguments) async {
-  final support = await getApplicationSupportDirectory();
-  final stateDir = Directory('${support.path}/engine');
+  final roaming = await getApplicationSupportDirectory();
+  final windows = Platform.isWindows
+      ? WindowsState.locate(Platform.environment)
+      : null;
+  final support = windows?.dir ?? roaming;
+  final stateDir = windows?.engine ?? Directory('${support.path}/engine');
   final isDesktop = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
   final SharedPlatform platform;
@@ -45,6 +54,7 @@ Future<AppModel?> _start(List<String> arguments) async {
     ];
     instance = await SingleInstance.claim(support, paths);
     if (instance == null) exit(0);
+    await windows?.adopt(roaming);
     platform = desktop = DesktopPlatform();
     name = Platform.localHostname;
     final folder = await getDownloadsDirectory();
@@ -62,11 +72,17 @@ Future<AppModel?> _start(List<String> arguments) async {
     downloads = info.downloadDir;
   }
 
+  LicenseRegistry.addLicense(_fontLicenses);
   await RustLib.init();
   final settings = await AppSettings.load(
     defaultName: name,
     defaultDir: downloads,
+    storage: windows?.preferences ?? const SharedPreferencesOptions(),
   );
+  if (platform.hasExplorerMenu) {
+    // The installer or its removal may have changed it.
+    await settings.setExplorerMenu(await ExplorerMenu.isRegistered());
+  }
   final engine = await Engine.start(
     config: EngineConfig(
       deviceName: settings.deviceName,
@@ -74,6 +90,7 @@ Future<AppModel?> _start(List<String> arguments) async {
       downloadDir: settings.downloadDir,
       mode: settings.mode,
       internet: true,
+      relayUrl: settings.relayUrl,
       discovery: true,
     ),
   );
@@ -81,6 +98,8 @@ Future<AppModel?> _start(List<String> arguments) async {
     engine: engine,
     platform: platform,
     settings: settings,
+    defaultRelay: defaultRelayUrl(),
+    checkRelay: (text) => checkRelayUrl(text: text),
   );
 
   if (desktop != null) {
@@ -135,4 +154,11 @@ class _StartFailed extends StatelessWidget {
       ),
     ),
   );
+}
+
+Stream<LicenseEntry> _fontLicenses() async* {
+  for (final font in ['MonaSans', 'GeistMono']) {
+    final text = await rootBundle.loadString('assets/fonts/$font-OFL.txt');
+    yield LicenseEntryWithLineBreaks([font], text);
+  }
 }

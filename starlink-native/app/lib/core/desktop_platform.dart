@@ -6,6 +6,8 @@ import 'package:file_selector/file_selector.dart' as selector;
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../src/rust/api/engine.dart' as engine;
+import '../src/rust/api/types.dart';
 import 'explorer_menu.dart';
 import 'platform.dart';
 import 'shared_platform.dart';
@@ -27,7 +29,9 @@ class DesktopPlatform extends SharedPlatform {
   @override
   bool get canScan => Platform.isMacOS;
   @override
-  bool get hasExplorerMenu => Platform.isWindows;
+  bool get hasExplorerMenu =>
+      Platform.isWindows &&
+      !ExplorerMenu.isPackaged(Platform.resolvedExecutable);
   @override
   bool get isInForeground =>
       (_window?.isVisible ?? false) && (_window?.isFocused ?? false);
@@ -97,6 +101,9 @@ class DesktopPlatform extends SharedPlatform {
   }
 
   @override
+  bool get canPickSaveFolder => true;
+
+  @override
   Future<String?> pickSaveFolder() =>
       selector.getDirectoryPath(confirmButtonText: 'Save here');
 
@@ -118,6 +125,20 @@ class DesktopPlatform extends SharedPlatform {
       _tray?.setTooltip(
         summary.active ? '${summary.title}, ${summary.percent}%' : 'Starlink',
       );
+
+  @override
+  Future<WifiView?> wifiLink() => engine.wifiLink();
+
+  @override
+  bool get canBoost => false;
+  @override
+  bool get hasMobileData => false;
+  @override
+  Future<BoostNetwork> startBoost() => throw UnsupportedError('phones only');
+  @override
+  Future<void> stopBoost() async {}
+  @override
+  Future<void> useMobileData(bool wanted) async {}
 
   @override
   Future<void> setExplorerMenu(bool enabled) => enabled

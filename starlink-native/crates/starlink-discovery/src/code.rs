@@ -1,5 +1,6 @@
 use std::{fmt, str::FromStr};
 
+use serde::{Deserialize, Serialize};
 use starlink_protocol::identity::random_bytes;
 
 use crate::DiscoveryError;
@@ -8,7 +9,36 @@ use crate::DiscoveryError;
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LENGTH: usize = 6;
 
-/// Six characters that let a nearby device find a share.
+/// What a device does for whoever enters its code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CodeKind {
+    /// It sends files.
+    Share,
+    /// It receives files.
+    Inbox,
+}
+
+impl CodeKind {
+    const ALL: [Self; 2] = [Self::Share, Self::Inbox];
+
+    /// Value announced on the local network, so the code itself never is.
+    pub fn announce(self, code: &PairingCode) -> String {
+        let prefix = match self {
+            Self::Share => 's',
+            Self::Inbox => 'i',
+        };
+        format!("{prefix}{}", code.tag())
+    }
+
+    /// The kind under which `announced` contains `code`.
+    pub fn of(code: &PairingCode, announced: &[String]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| announced.contains(&kind.announce(code)))
+    }
+}
+
+/// Six characters that let devices find each other.
 ///
 /// A code only *locates* a device; it is far too short to be a secret. Whoever
 /// uses one must still compare the 4-digit verification code.
@@ -26,8 +56,7 @@ impl PairingCode {
         ))
     }
 
-    /// Value announced over mDNS, so the code itself is never broadcast.
-    pub fn tag(&self) -> String {
+    fn tag(&self) -> String {
         let digest = blake3::derive_key("starlink pairing code tag v1", self.0.as_bytes());
         data_encoding::HEXLOWER.encode(&digest[..8])
     }

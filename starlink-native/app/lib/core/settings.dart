@@ -18,8 +18,10 @@ class AppSettings {
   static Future<AppSettings> load({
     required String defaultName,
     required String defaultDir,
+    SharedPreferencesOptions storage = const SharedPreferencesOptions(),
   }) async => AppSettings(
     await SharedPreferencesWithCache.create(
+      sharedPreferencesOptions: storage,
       cacheOptions: const SharedPreferencesWithCacheOptions(),
     ),
     defaultName: defaultName,
@@ -29,7 +31,20 @@ class AppSettings {
   String get deviceName => _store.getString('deviceName') ?? defaultName;
   String get downloadDir => _store.getString('downloadDir') ?? defaultDir;
   bool get explorerMenu => _store.getBool('explorerMenu') ?? false;
-  Mode get mode => _named(Mode.values, 'mode') ?? Mode.auto;
+
+  /// Costs mobile data, so nobody gets it without asking.
+  bool get bondMobileData => _store.getBool('bondMobileData') ?? false;
+
+  /// Address of the person's own relay. Without one, the default is used.
+  String? get relayUrl => _store.getString('relayUrl');
+
+  /// Lets Wi-Fi and a cable carry a transfer together.
+  bool get bondCable => _store.getBool('bondCable') ?? true;
+
+  /// Automatic unless somebody chose otherwise under "Advanced". What older
+  /// versions kept under `mode` came from a switch on the main screen that was
+  /// easy to forget, so it no longer counts.
+  Mode get mode => _named(Mode.values, 'modeOverride') ?? Mode.auto;
   ThemeMode get themeMode =>
       _named(ThemeMode.values, 'themeMode') ?? ThemeMode.system;
 
@@ -39,7 +54,14 @@ class AppSettings {
       _store.setString('downloadDir', value);
   Future<void> setExplorerMenu(bool value) =>
       _store.setBool('explorerMenu', value);
-  Future<void> setMode(Mode value) => _store.setString('mode', value.name);
+  Future<void> setBondMobileData(bool value) =>
+      _store.setBool('bondMobileData', value);
+  Future<void> setRelayUrl(String? value) => value == null
+      ? _store.remove('relayUrl')
+      : _store.setString('relayUrl', value);
+  Future<void> setBondCable(bool value) => _store.setBool('bondCable', value);
+  Future<void> setMode(Mode value) =>
+      _store.setString('modeOverride', value.name);
   Future<void> setThemeMode(ThemeMode value) =>
       _store.setString('themeMode', value.name);
 

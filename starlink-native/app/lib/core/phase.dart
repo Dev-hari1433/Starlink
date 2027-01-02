@@ -2,7 +2,6 @@ import '../src/rust/api/types.dart';
 
 /// What a person can do with a transfer.
 enum TransferAction {
-  showCode,
   pause,
   resume,
   retry,
@@ -29,6 +28,31 @@ extension PhaseView on TransferView {
       phase == Phase.cancelled ||
       phase == Phase.failed;
 
+  /// Files that nobody has asked for yet.
+  bool get isWaitingShare =>
+      sending && phase == Phase.pairing && !awaitingSas && peerId == null;
+
+  /// Files go over, or did.
+  bool get isMoving => switch (phase) {
+    Phase.transferring ||
+    Phase.paused ||
+    Phase.reconnecting ||
+    Phase.verifying ||
+    Phase.completed => true,
+    _ => false,
+  };
+
+  /// Both devices have agreed to talk to each other.
+  bool get isAuthorized => switch (phase) {
+    Phase.offering ||
+    Phase.transferring ||
+    Phase.paused ||
+    Phase.reconnecting ||
+    Phase.verifying ||
+    Phase.completed => true,
+    _ => false,
+  };
+
   bool get needsAnswer => awaitingSas || awaitingAccept;
 
   double get progress {
@@ -45,10 +69,12 @@ extension PhaseView on TransferView {
     Phase.ready => 'Connected',
     Phase.offering when awaitingAccept => 'Waiting for your answer',
     Phase.offering => sending ? 'Waiting for approval' : 'Reading file list',
+    Phase.transferring when speedTest => 'Testing',
     Phase.transferring => sending ? 'Sending' : 'Receiving',
     Phase.paused => 'Paused',
     Phase.reconnecting => 'Reconnecting',
     Phase.verifying => 'Verifying',
+    Phase.completed when speedTest => 'Tested',
     Phase.completed => sending ? 'Sent' : 'Received',
     Phase.cancelled => 'Cancelled',
     Phase.failed => 'Failed',
@@ -67,13 +93,9 @@ extension PhaseView on TransferView {
     Phase.failed => PhaseTone.bad,
   };
 
-  List<TransferAction> actions({required bool trusted, bool shared = false}) {
+  List<TransferAction> actions({required bool trusted}) {
     final canTrust = peerId != null && !trusted;
     return switch (phase) {
-      Phase.pairing when shared && !awaitingSas => const [
-        TransferAction.showCode,
-        TransferAction.cancel,
-      ],
       Phase.idle ||
       Phase.pairing ||
       Phase.connecting ||
@@ -92,7 +114,7 @@ extension PhaseView on TransferView {
         if (!canRetry) TransferAction.remove,
       ],
       Phase.completed => [
-        if (!sending) ...[
+        if (!sending && !speedTest) ...[
           if (fromClipboard) TransferAction.copy,
           TransferAction.openFolder,
           TransferAction.share,
@@ -106,6 +128,7 @@ extension PhaseView on TransferView {
 
   /// A short name for everything in the transfer.
   String get title {
+    if (speedTest) return 'Link speed test';
     if (preview.isEmpty) return sending ? 'Outgoing files' : 'Incoming files';
     final roots = {for (final path in preview) path.split('/').first};
     if (roots.length == 1) {

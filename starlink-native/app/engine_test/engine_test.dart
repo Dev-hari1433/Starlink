@@ -60,7 +60,13 @@ class _Device {
     }
     final views = await _changes.stream
         .firstWhere((views) => views.any(test))
-        .timeout(_wait);
+        .timeout(
+          _wait,
+          onTimeout: () => fail(
+            'It never came to that. Transfers: '
+            '${[for (final view in latest) (view.phase, view.verifiedBytes)]}',
+          ),
+        );
     return views.firstWhere(test);
   }
 
@@ -144,12 +150,16 @@ void main() {
     );
     expect(done.verifiedBytes, 64 * _mib);
     expect(done.peerName, 'alice');
-    // Some cloud machines have no private address; LAN TCP needs one.
+    // Without a private address, LAN TCP works once the devices hear each
+    // other's broadcasts, which may be too late for this transfer.
     final doctor = await alice.engine.doctor();
     final hasLan = doctor.adapters.any(
       (adapter) => adapter.usable && _isPrivate(adapter.address),
     );
-    expect(done.route, hasLan ? RouteKind.lanTcp : RouteKind.quicDirect);
+    expect(
+      done.route,
+      hasLan ? RouteKind.lanTcp : anyOf(RouteKind.lanTcp, RouteKind.quicDirect),
+    );
     final saved = File(done.savedPaths.single);
     expect(saved.parent.absolute.path, bob.downloads.absolute.path);
     expect(await _same(saved, file), isTrue, reason: 'the bytes differ');
@@ -173,8 +183,15 @@ void main() {
   });
 
   test('pause, resume and cancel answer at once', () async {
+    // Progress is reported four times a second. In that time a fast computer
+    // moves half a gigabyte, so there must be more to interrupt: 4 GiB, of
+    // which only a little is ever written.
     final file = await _randomFile(root, 512);
-    final (sent, received) = await connect([_path(file)]);
+    final files = [
+      for (var i = 0; i < 8; i++)
+        Payload(path: file.path, name: 'holiday $i.bin', data: Uint8List(0)),
+    ];
+    final (sent, received) = await connect(files);
     await alice.until((view) => view.id == sent && view.verifiedBytes > 0);
     alice.engine.pause(transferId: sent);
     await bob.until(
@@ -200,7 +217,7 @@ void main() {
         (view) => view.id == received && view.phase == Phase.cancelled,
       );
       if (latencies.length == 7) break;
-      transfer = await connect([_path(file)]);
+      transfer = await connect(files);
       await alice.until(
         (view) => view.id == transfer.$1 && view.verifiedBytes > 0,
       );
@@ -209,6 +226,30 @@ void main() {
     // ignore: avoid_print, the numbers belong in the report.
     print('cancel reached the app after $latencies ms');
     expect(latencies[latencies.length ~/ 2], lessThan(50));
+  });
+
+  test('a speed test measures the link and saves nothing', () async {
+    final ticket = await bob.engine.receiveTicket();
+    await alice.engine.speedTest(
+      target: Target(kind: TargetKind.ticket, value: ticket),
+    );
+    final done = await bob.until((view) => view.phase == Phase.completed);
+    expect(done.speedTest, isTrue);
+    expect(done.totalBytes, 256 * _mib);
+    expect(done.savedPaths, isEmpty);
+    expect(
+      !bob.downloads.existsSync() || bob.downloads.listSync().isEmpty,
+      isTrue,
+    );
+  });
+
+  test('relay addresses are completed or refused', () {
+    expect(defaultRelayUrl(), isNull);
+    expect(
+      checkRelayUrl(text: 'relay.example.com'),
+      'https://relay.example.com',
+    );
+    expect(() => checkRelayUrl(text: 'nonsense'), throwsA(isNotNull));
   });
 
   test('the doctor answers without internet', () async {

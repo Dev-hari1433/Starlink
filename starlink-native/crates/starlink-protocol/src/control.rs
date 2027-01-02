@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, net::SocketAddr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -51,20 +51,60 @@ impl FromStr for TransferId {
 /// Why a peer opened a session. Sent only after both devices are authenticated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Intent {
-    /// The dialing device wants to send. The token proves it holds our ticket.
+    /// The dialing device wants to send. The token says how it found us.
     Push {
         transfer_id: TransferId,
-        token: Option<[u8; 16]>,
+        token: Option<AccessToken>,
     },
     /// The dialing device wants to receive what the ticket or code refers to.
-    Pull { token: PullToken },
+    Pull { token: AccessToken },
+    /// Answers [`ControlFrame::DialMe`]: this connection is the one you asked for.
+    Reverse { nonce: [u8; 16] },
+    /// Adds QUIC lanes to a transfer, on the network it already uses.
+    Assist { transfer_id: TransferId },
+    /// Adds another network to a running transfer.
+    Bond {
+        transfer_id: TransferId,
+        network: BondNetwork,
+    },
 }
 
-/// How a pulling device names the share it wants.
+/// What kind of network a [`Intent::Bond`] adds, where only one side can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BondNetwork {
+    /// Another adapter on both devices.
+    Lan,
+    /// A cable that forwards a port to the phone.
+    Cable,
+    MobileData,
+    /// A second way into the internet of a computer.
+    SecondInternet,
+}
+
+/// What the dialing device was given: the secret of a ticket, or a code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PullToken {
+pub enum AccessToken {
     Ticket([u8; 16]),
     Code(String),
+}
+
+/// Largest number of addresses in one [`ControlFrame::DialMe`].
+pub const MAX_DIAL_ADDRS: usize = 8;
+/// Most QUIC addresses in one message.
+pub const MAX_QUIC_ADDRS: usize = 16;
+
+/// Live measurements of one device, about one transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Gauges {
+    /// Speed of the disk while it was busy, in Mbit/s. Zero when unknown.
+    pub disk_mbps: u32,
+    /// Share of the time the disk was busy, in percent.
+    pub disk_busy_pct: u8,
+    /// Share of the time network lanes waited for a free slab, in percent.
+    pub pool_wait_pct: u8,
+    /// Time spent in `fsync` during the last second, in milliseconds.
+    pub fsync_ms: u32,
+    pub is_phone: bool,
 }
 
 /// `postcard`-encoded messages on the control stream.
@@ -89,9 +129,13 @@ pub enum ControlFrame {
     TransferOffer {
         transfer_id: TransferId,
         manifest: Manifest,
+        /// Largest block the sender can hold, in bytes.
+        max_block_size: u32,
     },
     TransferAccept {
         transfer_id: TransferId,
+        /// What both sides use from here on; never above `max_block_size`.
+        block_size: u32,
     },
     TransferReject {
         transfer_id: TransferId,
@@ -100,8 +144,11 @@ pub enum ControlFrame {
     BitSetSync {
         received: BlockBitSet,
     },
-    Pause,
-    Resume,
+    /// `change` counts up, because two connections may swap the order.
+    SetPaused {
+        paused: bool,
+        change: u32,
+    },
     Cancel,
     BlockAck {
         indices: Vec<u32>,
@@ -121,6 +168,35 @@ pub enum ControlFrame {
     Pong {
         seq: u64,
     },
+    /// Our connection attempts to you were blocked; please try ours. Sent
+    /// before `Open`.
+    DialMe {
+        #[serde(deserialize_with = "bounded::vec::<_, _, MAX_DIAL_ADDRS>")]
+        addrs: Vec<SocketAddr>,
+        nonce: [u8; 16],
+    },
+    /// None of the addresses in `DialMe` could be reached either.
+    DialFailed,
+    /// The sender would like extra lanes, but only the other side knows an
+    /// address to dial.
+    WantAssist,
+    /// Where the sending device can be reached. Sent when a transfer starts and
+    /// whenever it changes.
+    Networks(Networks),
+    /// What one side measured, so that both can explain the speed.
+    Gauges(Gauges),
+}
+
+/// Every way to a device.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Networks {
+    /// LAN addresses, one list for each adapter.
+    #[serde(deserialize_with = "bounded::vec::<_, _, MAX_DIAL_ADDRS>")]
+    pub lan: Vec<Vec<SocketAddr>>,
+    /// Addresses for QUIC, which may also work across the internet.
+    #[serde(deserialize_with = "bounded::vec::<_, _, MAX_QUIC_ADDRS>")]
+    pub quic: Vec<SocketAddr>,
+    pub relay_url: Option<String>,
 }
 
 impl ControlFrame {
@@ -159,7 +235,10 @@ mod tests {
         let mut received = BlockBitSet::new(9);
         received.insert(3);
         for frame in [
-            ControlFrame::Pause,
+            ControlFrame::SetPaused {
+                paused: true,
+                change: 1,
+            },
             ControlFrame::BlockAck {
                 indices: vec![1, 2, 300],
             },
@@ -167,6 +246,7 @@ mod tests {
             ControlFrame::TransferOffer {
                 transfer_id: id,
                 manifest: Manifest::default(),
+                max_block_size: 1024 * 1024,
             },
         ] {
             let bytes = frame.encode()?;
