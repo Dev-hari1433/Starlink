@@ -8,12 +8,12 @@ use std::{
 };
 
 use starlink_discovery::{
-    Advertisement, Discovery, DiscoveryError, DiscoveryEvent, NearbyPeer, PairingCode, Publication,
-    Rendezvous, Ticket,
+    CodeKind, Discovery, DiscoveryEvent, DiscoveryOptions, NearbyPeer, PairingCode, Rendezvous,
+    Ticket,
 };
 use starlink_protocol::{
     BlockBitSet, ControlFrame, DeviceId, DeviceIdentity, Digest, Intent, TransferId,
-    control::{MAX_DIAL_ADDRS, PullToken},
+    control::{AccessToken, MAX_DIAL_ADDRS},
     derive_sas,
 };
 use starlink_storage::{
@@ -21,15 +21,17 @@ use starlink_storage::{
     TrustedPeer,
 };
 use starlink_transport::{
-    AuthenticatedSession, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RelayPolicy, RouterConfig,
+    AuthenticatedSession, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RouterConfig,
     TransportError, TransportKind, TransportMode, TransportRouter,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    CoreError, Direction, DoctorReport, NearbyDevice, NodeConfig, NodeEvent, PeerTarget, ShareInfo,
-    TelemetryEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
+    CodeReach, CoreError, Direction, DoctorReport, FoundCode, InboxInfo, NearbyDevice, NodeConfig,
+    NodeEvent, PeerTarget, ShareInfo, TelemetryEvent, TransferError, TransferFile,
+    TransferSnapshot, TransferState,
+    codes::{self, Found, Shown},
     compress::Compressor,
     doctor,
     link::Link,
@@ -48,8 +50,6 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const REVERSE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// How long to wait for a nearby device to show up in mDNS.
 const NEARBY_WAIT: Duration = Duration::from_secs(5);
-/// A billion codes exist, so even the second attempt is hardly ever needed.
-const CODE_ATTEMPTS: u32 = 3;
 const FIRST_CONNECT_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -72,12 +72,12 @@ pub(crate) struct Inner {
     pub identity: Arc<DeviceIdentity>,
     pub router: TransportRouter,
     settings: Mutex<Settings>,
-    discovery: Option<Discovery>,
-    rendezvous: Option<Rendezvous>,
-    events: broadcast::Sender<NodeEvent>,
+    pub discovery: Option<Discovery>,
+    pub rendezvous: Option<Rendezvous>,
+    pub events: broadcast::Sender<NodeEvent>,
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
-    shares: Mutex<Shares>,
-    tasks: TaskTracker,
+    pub shares: Mutex<Shares>,
+    pub tasks: TaskTracker,
     #[cfg(feature = "fault-injection")]
     corrupted: std::sync::atomic::AtomicBool,
 }
@@ -88,14 +88,17 @@ struct Settings {
     download_dir: PathBuf,
 }
 
-/// Secrets this device handed out.
+/// Secrets this device handed out, and codes that it looked up.
 #[derive(Default)]
-struct Shares {
+pub(crate) struct Shares {
     /// Tickets of our own `share` calls, by transfer.
     pull_tokens: HashMap<[u8; 16], String>,
-    codes: HashMap<PairingCode, String>,
+    /// Codes on this screen, oldest first.
+    pub shown: Vec<Shown>,
+    /// Devices behind codes that were entered here.
+    pub found: HashMap<PairingCode, Found>,
     /// Tickets that allow others to send to us.
-    push_tokens: HashSet<[u8; 16]>,
+    pub push_tokens: HashSet<[u8; 16]>,
     /// Connections that we asked a device to open towards us.
     reverse: HashMap<[u8; 16], (DeviceId, oneshot::Sender<Link>)>,
 }
@@ -147,7 +150,12 @@ impl StarlinkNode {
         let (router, incoming) = TransportRouter::bind(identity.clone(), router_config).await?;
         let discovery = if config.discovery {
             // Some networks and platforms forbid multicast; tickets still work.
-            Discovery::start(identity.id())
+            let options = DiscoveryOptions {
+                mdns: config.mdns,
+                beacon_port: config.beacon_port,
+                loopback: config.advertise_loopback,
+            };
+            Discovery::start(identity.id(), options)
                 .inspect_err(|error| tracing::warn!(%error, "nearby discovery unavailable"))
                 .ok()
         } else {
@@ -166,7 +174,7 @@ impl StarlinkNode {
             telemetry: broadcast::Sender::new(EVENT_BACKLOG),
             identity,
             router,
-            rendezvous: rendezvous(&config),
+            rendezvous: codes::rendezvous(&config),
             discovery,
             events: broadcast::Sender::new(EVENT_BACKLOG),
             transfers: Mutex::default(),
@@ -176,7 +184,7 @@ impl StarlinkNode {
             corrupted: std::sync::atomic::AtomicBool::new(false),
             config,
         });
-        inner.advertise(None);
+        inner.advertise();
         inner.tasks.spawn(telemetry::run(inner.clone()));
         inner.tasks.spawn(accept_loop(inner.clone(), incoming));
         if let Some(discovery) = &inner.discovery {
@@ -254,8 +262,6 @@ impl StarlinkNode {
     pub async fn share(&self, sources: Vec<PayloadSource>) -> Result<ShareInfo, CoreError> {
         let work = self.inner.scan(sources).await?;
         let token = Ticket::new_token()?;
-        let ticket = self.inner.ticket(token).await;
-        let (code, publication) = self.inner.pairing_code(&ticket).await?;
         let transfer = self.inner.register(
             TransferId::random()?.to_string(),
             Direction::Send,
@@ -264,26 +270,46 @@ impl StarlinkNode {
             work,
         );
         transfer.advance(TransferState::Pairing)?;
-        {
-            let mut shares = lock(&self.inner.shares);
-            shares.pull_tokens.insert(token, transfer.id.clone());
-            if let Some(code) = &code {
-                shares.codes.insert(code.clone(), transfer.id.clone());
-            }
-        }
-        self.inner.advertise(code.clone());
-        let code_works_online = publication.is_some();
-        if let Some(publication) = publication {
-            let keeper = keep_published(self.inner.clone(), transfer.clone(), publication);
-            self.inner.tasks.spawn(keeper);
-        }
+        lock(&self.inner.shares)
+            .pull_tokens
+            .insert(token, transfer.id.clone());
+        // Nearby devices find the code from here on, whatever the internet does.
+        let code = self.inner.show_code(Some(transfer.id.clone()))?;
         self.inner.spawn_drive(transfer.clone(), None);
         Ok(ShareInfo {
             transfer_id: transfer.id.clone(),
-            ticket: ticket.to_string(),
+            ticket: self.inner.ticket(token).await.to_string(),
             code: code.map(|code| code.to_string()),
-            code_works_online,
         })
+    }
+
+    /// Lets others send files here. Shows one code until
+    /// [`close_inbox`](Self::close_inbox); every sender still has to compare
+    /// the 4-digit code, and is not asked about again after that.
+    pub async fn open_inbox(&self) -> Result<InboxInfo, CoreError> {
+        self.inner.inbox_info().await
+    }
+
+    /// Stops showing the code of [`open_inbox`](Self::open_inbox). Running
+    /// transfers are not affected.
+    pub fn close_inbox(&self) {
+        self.inner.hide_codes(|shown| shown.transfer.is_none());
+    }
+
+    /// From where a code of this device can be found right now.
+    pub fn code_reach(&self, code: &str) -> Option<CodeReach> {
+        let code: PairingCode = code.parse().ok()?;
+        let shares = lock(&self.inner.shares);
+        let shown = shares.shown.iter().find(|shown| shown.code == code);
+        shown.map(|shown| shown.reach)
+    }
+
+    /// Finds the device that shows `code` and what the code is for, without
+    /// connecting. Later calls with the same code are instant, so people may
+    /// choose files in between.
+    pub async fn find_code(&self, code: &str) -> Result<FoundCode, CoreError> {
+        let code: PairingCode = code.parse()?;
+        Ok(self.inner.find_code(&code).await?.describe(&code))
     }
 
     /// Connects to `target` and offers `sources`. Returns the transfer id.
@@ -292,7 +318,7 @@ impl StarlinkNode {
         sources: Vec<PayloadSource>,
         target: PeerTarget,
     ) -> Result<String, CoreError> {
-        let (peer, credential) = self.inner.resolve(&target).await?;
+        let (peer, credential) = self.inner.resolve(&target, CodeKind::Inbox).await?;
         let device_id = peer
             .device_id
             .ok_or_else(|| CoreError::PeerNotFound(format!("{target:?}")))?;
@@ -302,8 +328,9 @@ impl StarlinkNode {
         };
         let wire_id = self.inner.wire_id(state.fingerprint, device_id).await?;
         let token = match credential {
-            Credential::Ticket(token) => Some(token),
-            Credential::Code(_) | Credential::None => None,
+            Credential::Ticket(token) => Some(AccessToken::Ticket(token)),
+            Credential::Code(code) => Some(AccessToken::Code(code.to_string())),
+            Credential::None => None,
         };
         let transfer = self.inner.register(
             TransferId::random()?.to_string(),
@@ -312,7 +339,7 @@ impl StarlinkNode {
                 peer,
                 mode: self.inner.mode(),
                 lanes: self.inner.lanes(),
-                verified: token.is_some(),
+                verified: matches!(token, Some(AccessToken::Ticket(_))),
                 intent: Intent::Push {
                     transfer_id: wire_id,
                     token,
@@ -337,10 +364,10 @@ impl StarlinkNode {
     /// Connects to a sharing device and receives its files. Returns the
     /// transfer id.
     pub async fn receive_from(&self, target: PeerTarget) -> Result<String, CoreError> {
-        let (peer, credential) = self.inner.resolve(&target).await?;
+        let (peer, credential) = self.inner.resolve(&target, CodeKind::Share).await?;
         let (token, verified) = match credential {
-            Credential::Ticket(token) => (PullToken::Ticket(token), true),
-            Credential::Code(code) => (PullToken::Code(code.to_string()), false),
+            Credential::Ticket(token) => (AccessToken::Ticket(token), true),
+            Credential::Code(code) => (AccessToken::Code(code.to_string()), false),
             Credential::None => return Err(CoreError::NotApplicable("receiving without a code")),
         };
         let transfer = self.inner.register(
@@ -508,7 +535,7 @@ enum Credential {
     None,
 }
 
-fn ticket_addr(ticket: Ticket) -> PeerAddr {
+pub(crate) fn ticket_addr(ticket: Ticket) -> PeerAddr {
     PeerAddr {
         device_id: Some(ticket.endpoint_id),
         lan_addrs: ticket.lan_addrs,
@@ -517,49 +544,7 @@ fn ticket_addr(ticket: Ticket) -> PeerAddr {
     }
 }
 
-fn rendezvous(config: &NodeConfig) -> Option<Rendezvous> {
-    let base = match (&config.rendezvous, &config.relays) {
-        (Some(base), _) => base.clone(),
-        (None, RelayPolicy::Custom(urls) | RelayPolicy::Only(urls)) => {
-            Rendezvous::beside_relay(urls.first()?)?
-        }
-        (None, RelayPolicy::Public | RelayPolicy::Disabled) => return None,
-    };
-    Rendezvous::new(&base)
-        .inspect_err(|error| tracing::warn!(%error, "codes work on the local network only"))
-        .ok()
-}
-
-/// Lets a code be found until somebody has used it.
-async fn keep_published(node: Arc<Inner>, transfer: Arc<Transfer>, publication: Publication) {
-    let Some(rendezvous) = &node.rendezvous else {
-        return;
-    };
-    let mut renewal = tokio::time::interval(Rendezvous::RENEW_EVERY);
-    renewal.tick().await;
-    let mut events = node.events.subscribe();
-    while transfer.state() == TransferState::Pairing {
-        tokio::select! {
-            () = node.shutdown.cancelled() => break,
-            event = events.recv() => {
-                if matches!(event, Err(broadcast::error::RecvError::Closed)) {
-                    break;
-                }
-            }
-            _ = renewal.tick() => {
-                let ticket = node.ticket([0; 16]).await;
-                if let Err(error) = rendezvous.renew(&publication, &ticket).await {
-                    tracing::warn!(%error, "cannot renew the code");
-                }
-            }
-        }
-    }
-    if let Err(error) = rendezvous.withdraw(&publication).await {
-        tracing::debug!(%error, "the code stays until it expires");
-    }
-}
-
-fn peer_addr(peer: &NearbyPeer) -> PeerAddr {
+pub(crate) fn peer_addr(peer: &NearbyPeer) -> PeerAddr {
     PeerAddr {
         device_id: Some(peer.device_id),
         lan_addrs: peer.lan_addrs.clone(),
@@ -611,7 +596,7 @@ impl Inner {
         lock(&self.transfers).values().cloned().collect()
     }
 
-    fn transfer(&self, id: &str) -> Result<Arc<Transfer>, CoreError> {
+    pub fn transfer(&self, id: &str) -> Result<Arc<Transfer>, CoreError> {
         lock(&self.transfers)
             .get(id)
             .cloned()
@@ -671,7 +656,7 @@ impl Inner {
         Ok(Work::Send(state))
     }
 
-    async fn ticket(&self, session_token: [u8; 16]) -> Ticket {
+    pub async fn ticket(&self, session_token: [u8; 16]) -> Ticket {
         let (quic_addrs, relay_url) = self.router.quic_route().await;
         Ticket {
             endpoint_id: self.identity.id(),
@@ -682,23 +667,12 @@ impl Inner {
         }
     }
 
-    fn advertise(&self, code: Option<PairingCode>) {
-        let Some(discovery) = &self.discovery else {
-            return;
-        };
-        let advertisement = Advertisement {
-            device_id: self.identity.id(),
-            device_name: self.config.device_name.clone(),
-            lan_port: self.router.lan_port(),
-            quic_port: self.router.quic_port(),
-            code,
-        };
-        if let Err(error) = discovery.advertise(&advertisement) {
-            tracing::warn!(%error, "cannot announce this device");
-        }
-    }
-
-    async fn resolve(&self, target: &PeerTarget) -> Result<(PeerAddr, Credential), CoreError> {
+    /// `wanted` is what a code must be for.
+    async fn resolve(
+        &self,
+        target: &PeerTarget,
+        wanted: CodeKind,
+    ) -> Result<(PeerAddr, Credential), CoreError> {
         match target {
             PeerTarget::Ticket(text) => {
                 let ticket: Ticket = text.parse()?;
@@ -707,7 +681,14 @@ impl Inner {
             }
             PeerTarget::Code(text) => {
                 let code: PairingCode = text.parse()?;
-                Ok((self.find_by_code(&code).await?, Credential::Code(code)))
+                let found = self.find_code(&code).await?;
+                // The next attempt with this code looks for the device anew.
+                lock(&self.shares).found.remove(&code);
+                match found.kind {
+                    kind if kind == wanted => Ok((found.addr, Credential::Code(code))),
+                    CodeKind::Share => Err(CoreError::CodeIsForReceiving),
+                    CodeKind::Inbox => Err(CoreError::CodeIsForSending),
+                }
             }
             PeerTarget::Nearby(text) => {
                 let id: DeviceId = text.parse()?;
@@ -724,61 +705,6 @@ impl Inner {
         }
     }
 
-    /// A code for a new share, and its publication if it works online.
-    async fn pairing_code(
-        &self,
-        ticket: &Ticket,
-    ) -> Result<(Option<PairingCode>, Option<Publication>), CoreError> {
-        let Some(rendezvous) = &self.rendezvous else {
-            let code = self.discovery.as_ref().map(|_| PairingCode::random());
-            return Ok((code.transpose()?, None));
-        };
-        let mut attempts = 0..CODE_ATTEMPTS;
-        loop {
-            let code = PairingCode::random()?;
-            match rendezvous.publish(&code, ticket).await {
-                Ok(publication) => return Ok((Some(code), Some(publication))),
-                Err(DiscoveryError::CodeTaken) if attempts.next().is_some() => {}
-                Err(error) => {
-                    tracing::warn!(%error, "the code works on the local network only");
-                    return Ok((self.discovery.is_some().then_some(code), None));
-                }
-            }
-        }
-    }
-
-    /// Asks the local network and the rendezvous service at the same time.
-    async fn find_by_code(&self, code: &PairingCode) -> Result<PeerAddr, CoreError> {
-        let nearby = async {
-            self.find_nearby(code.as_str(), |discovery| discovery.find_by_code(code))
-                .await
-                .map(|peer| peer_addr(&peer))
-        };
-        let Some(rendezvous) = &self.rendezvous else {
-            return nearby.await;
-        };
-        let online = async {
-            match rendezvous.find(code).await {
-                Ok(ticket) => ticket.map(ticket_addr),
-                Err(error) => {
-                    tracing::warn!(%error, "cannot look up the code");
-                    None
-                }
-            }
-        };
-        tokio::pin!(nearby, online);
-        tokio::select! {
-            found = &mut nearby => match found {
-                Ok(peer) => Ok(peer),
-                Err(error) => online.await.ok_or(error),
-            },
-            found = &mut online => match found {
-                Some(peer) => Ok(peer),
-                None => nearby.await,
-            },
-        }
-    }
-
     async fn find_nearby(
         &self,
         label: &str,
@@ -789,6 +715,7 @@ impl Inner {
             .as_ref()
             .ok_or(CoreError::DiscoveryDisabled)?;
         let mut changes = discovery.subscribe();
+        let _search = discovery.search();
         let search = async {
             loop {
                 if let Some(peer) = find(discovery) {
@@ -874,16 +801,10 @@ impl Inner {
             }
         }
         if discard || matches!(end, SessionEnd::Completed) {
-            let code_expired = {
-                let mut shares = lock(&self.shares);
-                shares.pull_tokens.retain(|_, id| *id != transfer.id);
-                let before = shares.codes.len();
-                shares.codes.retain(|_, id| *id != transfer.id);
-                before != shares.codes.len()
-            };
-            if code_expired && !self.shutdown.is_cancelled() {
-                self.advertise(None);
-            }
+            lock(&self.shares)
+                .pull_tokens
+                .retain(|_, id| *id != transfer.id);
+            self.hide_codes(|shown| shown.transfer.as_ref() == Some(&transfer.id));
         }
     }
 
@@ -1363,8 +1284,22 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
     let peer = link.peer.device_id;
     let transfer = match intent {
         Intent::Push { transfer_id, token } => {
-            link.verified =
-                token.is_some_and(|token| lock(&node.shares).push_tokens.contains(&token));
+            let mut invited = false;
+            match token {
+                Some(AccessToken::Ticket(token)) => {
+                    link.verified = lock(&node.shares).push_tokens.contains(&token);
+                }
+                Some(AccessToken::Code(code)) => {
+                    let code = code.parse::<PairingCode>().ok();
+                    invited = lock(&node.shares).shown.iter().any(|shown| {
+                        shown.transfer.is_none() && Some(&shown.code) == code.as_ref()
+                    });
+                    if !invited && node.by_wire_id(transfer_id, Direction::Receive).is_none() {
+                        return refuse(link, "this code is no longer shown").await;
+                    }
+                }
+                None => {}
+            }
             match node.by_wire_id(transfer_id, Direction::Receive) {
                 Some(known) => known,
                 None => {
@@ -1384,6 +1319,7 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
                         Some(transfer_id),
                         Work::Receive(None),
                     );
+                    transfer.invited.store(invited, Ordering::Relaxed);
                     node.spawn_drive(transfer, Some(link));
                     return;
                 }
@@ -1393,14 +1329,14 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
             let id = {
                 let shares = lock(&node.shares);
                 match token {
-                    PullToken::Ticket(token) => {
+                    AccessToken::Ticket(token) => {
                         link.verified = true;
                         shares.pull_tokens.get(&token).cloned()
                     }
-                    PullToken::Code(code) => code
-                        .parse::<PairingCode>()
-                        .ok()
-                        .and_then(|code| shares.codes.get(&code).cloned()),
+                    AccessToken::Code(code) => code.parse::<PairingCode>().ok().and_then(|code| {
+                        let shown = shares.shown.iter().find(|shown| shown.code == code);
+                        shown.and_then(|shown| shown.transfer.clone())
+                    }),
                 }
             };
             match id.and_then(|id| node.transfer(&id).ok()) {

@@ -80,6 +80,18 @@ pub enum CoreError {
     PeerNotFound(String),
     #[error("not the address of a relay: {0}")]
     InvalidRelay(String),
+    /// Every way to look for it was tried.
+    #[error("no device shows this code right now: check the 6 characters, or ask for a new code")]
+    CodeNotFound,
+    /// The internet could not be asked.
+    #[error("no device on this network shows this code, and there is no internet to look further")]
+    CodeNotNearby,
+    #[error("this is the code of this device: enter it on the other one")]
+    OwnCode,
+    #[error("the other device wants to send files with this code, not to receive any")]
+    CodeIsForReceiving,
+    #[error("the other device waits for files with this code: choose what to send")]
+    CodeIsForSending,
     #[error("nearby discovery is turned off")]
     DiscoveryDisabled,
     #[error(transparent)]

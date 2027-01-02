@@ -4,7 +4,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicI32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -37,7 +37,8 @@ const JUMBO_MTU: u16 = 8_952;
 const IP_UDP_HEADERS: u32 = 28;
 const MAX_PENDING: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a new ticket waits for a relay assignment.
+/// How long tickets wait for a relay assignment, counted from the start. A
+/// device without internet must not wait again for every ticket.
 const RELAY_WAIT: Duration = Duration::from_secs(5);
 /// How long it waits for the endpoint's own addresses, which usually takes
 /// a few milliseconds.
@@ -194,6 +195,7 @@ pub struct IrohQuicTransport {
     identity: Arc<DeviceIdentity>,
     device_name: String,
     relays_enabled: bool,
+    started: Instant,
 }
 
 /// Largest payload worth probing for. Looking for jumbo frames that no adapter
@@ -270,13 +272,15 @@ impl IrohQuicTransport {
             identity,
             device_name,
             relays_enabled: *relays != RelayPolicy::Disabled,
+            started: Instant::now(),
         })
     }
 
-    /// Direct addresses and relay to advertise. Waits briefly for a relay.
+    /// Direct addresses and relay to advertise. Waits for a relay only during
+    /// the first seconds after the start.
     pub async fn advertised(&self) -> (Vec<SocketAddr>, Option<String>) {
         if self.relays_enabled
-            && tokio::time::timeout(RELAY_WAIT, self.endpoint.online())
+            && tokio::time::timeout_at((self.started + RELAY_WAIT).into(), self.endpoint.online())
                 .await
                 .is_err()
         {

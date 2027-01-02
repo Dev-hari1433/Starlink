@@ -51,22 +51,22 @@ impl FromStr for TransferId {
 /// Why a peer opened a session. Sent only after both devices are authenticated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Intent {
-    /// The dialing device wants to send. The token proves it holds our ticket.
+    /// The dialing device wants to send. The token says how it found us.
     Push {
         transfer_id: TransferId,
-        token: Option<[u8; 16]>,
+        token: Option<AccessToken>,
     },
     /// The dialing device wants to receive what the ticket or code refers to.
-    Pull { token: PullToken },
+    Pull { token: AccessToken },
     /// Answers [`ControlFrame::DialMe`]: this connection is the one you asked for.
     Reverse { nonce: [u8; 16] },
     /// Adds lanes to a transfer that already runs over another connection.
     Assist { transfer_id: TransferId },
 }
 
-/// How a pulling device names the share it wants.
+/// What the dialing device was given: the secret of a ticket, or a code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PullToken {
+pub enum AccessToken {
     Ticket([u8; 16]),
     Code(String),
 }

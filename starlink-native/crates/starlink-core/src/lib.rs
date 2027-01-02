@@ -5,6 +5,7 @@
 //! foreign-function layer can expose it without adapters.
 
 pub mod api;
+mod codes;
 mod compress;
 mod doctor;
 pub mod error;
@@ -22,8 +23,9 @@ mod telemetry;
 mod transfer;
 
 pub use api::{
-    AcceptPolicy, Direction, NearbyDevice, NodeConfig, NodeEvent, PeerTarget, ShareInfo,
-    TransferFile, TransferSnapshot, default_relays, parse_relay_url,
+    AcceptPolicy, CodeReach, CodeSearchStage, Direction, FoundCode, InboxInfo, NearbyDevice,
+    NodeConfig, NodeEvent, PeerTarget, ShareInfo, TransferFile, TransferSnapshot, default_relays,
+    parse_relay_url,
 };
 pub use doctor::{AdapterReport, DoctorReport};
 pub use error::{CoreError, TransferError};
@@ -31,7 +33,7 @@ pub use fsm::TransferState;
 pub use node::{SPEED_TEST_BYTES, StarlinkNode};
 pub use profile::RuntimeProfile;
 pub use profiler::LAN_BLOCKED_HINT;
-pub use starlink_discovery::{WifiLink, nic::AdapterKind, wifi_link};
+pub use starlink_discovery::{CodeKind, WifiLink, nic::AdapterKind, wifi_link};
 pub use starlink_protocol::ContentKind;
 pub use starlink_storage::{PayloadSource, SlabPoolStats, TrustedPeer};
 pub use starlink_transport::{NatMapping, RelayPolicy, TransportKind, TransportMode};

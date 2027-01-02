@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use starlink_core::{
-    AcceptPolicy, Direction, NodeConfig, NodeEvent, PayloadSource, PeerTarget, StarlinkNode,
-    TransferState,
+    AcceptPolicy, CodeReach, Direction, NodeConfig, NodeEvent, PayloadSource, PeerTarget,
+    StarlinkNode, TransferState,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -76,23 +76,12 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
     let sources = args.paths.into_iter().map(PayloadSource::Path).collect();
     let outcome = async {
         let id = match args.to {
-            Some(to) => {
-                let target = peer_target(&to);
-                if matches!(target, PeerTarget::Code(_)) {
-                    return Err(CliError::Usage("--to needs a ticket or a device id"));
-                }
-                node.send(sources, target).await?
-            }
+            Some(to) => node.send(sources, peer_target(&to)).await?,
             None => {
                 let share = node.share(sources).await?;
                 println!("Ticket: {}", share.ticket);
                 if let Some(code) = &share.code {
-                    let reach = if share.code_works_online {
-                        "from anywhere with the same --relay"
-                    } else {
-                        "same network"
-                    };
-                    println!("Code:   {code} ({reach})");
+                    println!("Code:   {code}");
                 }
                 println!("On the other device: starlink receive --ticket <TICKET or CODE>");
                 share.transfer_id
@@ -108,9 +97,6 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
 /// `starlink bench-live`
 pub async fn bench_live(device: &DeviceArgs, args: BenchLiveArgs) -> Result<(), CliError> {
     let target = peer_target(&args.to);
-    if matches!(target, PeerTarget::Code(_)) {
-        return Err(CliError::Usage("--to needs a ticket or a device id"));
-    }
     let mut config = node_config(device, PathBuf::from("."))?;
     config.mode = args.mode.into();
     config.lanes = config.profile.default_lanes();
@@ -141,8 +127,13 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
                 follow(&node, Some(&id)).await
             }
             None => {
+                let inbox = node.open_inbox().await?;
                 println!("Device: {}", node.device_id());
-                println!("Ticket: {}", node.receive_ticket().await?);
+                println!("Ticket: {}", inbox.ticket);
+                if let Some(code) = &inbox.code {
+                    println!("Code:   {code}");
+                }
+                println!("On the other device: starlink send --to <TICKET or CODE> <FILES>");
                 println!("Waiting for files. Press Ctrl+C to stop.");
                 follow(&node, None).await
             }
@@ -271,6 +262,13 @@ async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError>
                     if concerns(&transfer_id) =>
                 {
                     eprintln!("\nPath changed: {previous} -> {current}");
+                }
+                Ok(NodeEvent::CodeReachChanged { code, reach }) => {
+                    let place = match reach {
+                        CodeReach::Anywhere => "from anywhere",
+                        CodeReach::Publishing | CodeReach::LocalNetwork => "on this network only",
+                    };
+                    eprintln!("Code {code} works {place}.");
                 }
                 Err(RecvError::Closed) => return Ok(()),
                 Err(RecvError::Lagged(_)) => if let Some(id) = only {

@@ -325,6 +325,7 @@ async fn prepare(
     let asks = match node.config.accept {
         // Whoever entered the ticket or code already asked for these files.
         _ if matches!(transfer.route, Route::Dial { .. }) => false,
+        _ if transfer.invited.load(Ordering::Relaxed) => false,
         // Nothing is stored, and both devices know each other by now.
         _ if speed_test => false,
         AcceptPolicy::Ask => true,

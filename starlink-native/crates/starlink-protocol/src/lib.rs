@@ -23,7 +23,7 @@ pub use plan::{BlockDesc, BlockLayout, TransferPlan};
 /// Application protocol identifier used by both transports.
 pub const ALPN: &[u8] = b"/starlink/1";
 /// Protocol version carried in `Hello`.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Largest logical block: 4 MiB, used between computers.
 pub const BLOCK_SIZE: usize = 4 * 1024 * 1024;
 /// Smallest logical block: 1 MiB, used whenever a phone takes part.

@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -201,6 +201,9 @@ pub(crate) struct Transfer {
     pub route: Route,
     /// Identifier used on the wire; known up front for pushes.
     pub wire_id: Mutex<Option<TransferId>>,
+    /// The sender used the code that this device shows for receiving, so the
+    /// person here already asked for the files.
+    pub invited: AtomicBool,
     pub cancel: CancellationToken,
     pub paused: watch::Sender<bool>,
     pub offer_decision: watch::Sender<Option<bool>>,
@@ -233,6 +236,7 @@ impl Transfer {
             direction,
             route,
             wire_id: Mutex::new(wire_id),
+            invited: AtomicBool::new(false),
             cancel: CancellationToken::new(),
             paused: watch::Sender::new(false),
             offer_decision: watch::Sender::new(None),

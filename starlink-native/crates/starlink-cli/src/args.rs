@@ -69,8 +69,8 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct BenchLiveArgs {
-    /// Ticket, or device id from `starlink discover`
-    #[arg(long, value_name = "PEER-OR-TICKET")]
+    /// Ticket, 6-character code, or device id from `starlink discover`
+    #[arg(long, value_name = "TICKET-OR-CODE")]
     pub to: String,
     #[arg(long, value_enum, default_value = "auto")]
     pub mode: Mode,
@@ -105,8 +105,8 @@ pub struct SendArgs {
     /// Print a ticket and wait for the receiver (the default without --to)
     #[arg(long, conflicts_with = "to")]
     pub ticket: bool,
-    /// Ticket, or device id from `starlink discover`
-    #[arg(long, value_name = "PEER-OR-TICKET")]
+    /// Ticket, 6-character code, or device id from `starlink discover`
+    #[arg(long, value_name = "TICKET-OR-CODE")]
     pub to: Option<String>,
 }
 
