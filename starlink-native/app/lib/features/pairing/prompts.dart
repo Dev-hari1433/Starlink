@@ -100,15 +100,16 @@ class SasPrompt extends StatelessWidget {
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: scheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(16),
                     ),
                     child: Text(
                       key: const Key('sas-digit'),
                       digit,
                       textScaler: TextScaler.noScaling,
                       style: TextStyle(
+                        fontFamily: monoFont,
                         fontSize: 34,
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                         color: scheme.onPrimaryContainer,
                       ),
                     ),
@@ -227,9 +228,10 @@ class SharePrompt extends StatelessWidget {
           SelectableText(
             formatCode(code),
             style: const TextStyle(
-              fontSize: 32,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 4,
+              fontFamily: monoFont,
+              fontSize: 36,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 2,
             ),
           ),
         ],
@@ -262,7 +264,7 @@ class TicketQr extends StatelessWidget {
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
       color: Colors.white,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(16),
     ),
     child: QrImageView(
       data: data,

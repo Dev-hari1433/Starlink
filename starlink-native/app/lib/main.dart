@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences_platform_interface/types.dart';
@@ -70,6 +72,7 @@ Future<AppModel?> _start(List<String> arguments) async {
     downloads = info.downloadDir;
   }
 
+  LicenseRegistry.addLicense(_fontLicenses);
   await RustLib.init();
   final settings = await AppSettings.load(
     defaultName: name,
@@ -151,4 +154,11 @@ class _StartFailed extends StatelessWidget {
       ),
     ),
   );
+}
+
+Stream<LicenseEntry> _fontLicenses() async* {
+  for (final font in ['MonaSans', 'GeistMono']) {
+    final text = await rootBundle.loadString('assets/fonts/$font-OFL.txt');
+    yield LicenseEntryWithLineBreaks([font], text);
+  }
 }

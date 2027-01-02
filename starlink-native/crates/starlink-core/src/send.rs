@@ -43,6 +43,8 @@ pub(crate) const GAUGES_INTERVAL: Duration = Duration::from_secs(1);
 const LARGE_BLOCK: u32 = BLOCK_SIZE as u32;
 /// How often the lane controller looks at the speed.
 const RAMP_INTERVAL: Duration = Duration::from_millis(50);
+/// A lane remembers this many of its blocks, more than can be under way.
+const LANE_MEMORY: usize = 32;
 /// Pause of a lane whose network is too slow to help with what is left.
 const UNWANTED: Duration = Duration::from_millis(20);
 
@@ -179,7 +181,11 @@ impl Carrier {
             pipeline.node.lanes()
         };
         let may_assist = alone && pipeline.node.mode() == TransportMode::Auto;
-        let ramp = (over_tcp && !assist).then(|| Ramp::new(Instant::now(), max, may_assist));
+        let ramp = (over_tcp && !assist)
+            .then(|| Ramp::new(Instant::now(), max, may_assist, link.round_trip()));
+        if let Some(ramp) = &ramp {
+            tracing::debug!(id, rtt = ?link.round_trip(), lanes = ramp.lanes(), "TCP lanes at the start");
+        }
         let path = Arc::new(Path {
             id,
             assist,
@@ -424,10 +430,14 @@ async fn session(
                 {
                     let mut scheduler = lock(&pipeline.scheduler);
                     scheduler.measure(now);
-                    if bundle.is_bonded() && !*transfer.paused.borrow() {
-                        let mut again = scheduler.overdue(now);
+                    if !*transfer.paused.borrow() {
+                        let mut again = Vec::new();
+                        if bundle.is_bonded() {
+                            again = scheduler.overdue(now);
+                        }
                         if pipeline.all_under_way() {
                             again.extend(scheduler.stragglers());
+                            again.extend(scheduler.stalled(now));
                         }
                         drop(scheduler);
                         pipeline.send_again(again, &acked);
@@ -750,8 +760,9 @@ impl Pipeline {
 
     /// Whether no block is left that a lane could take.
     fn all_under_way(&self) -> bool {
+        // An idle lane holds the lock while it waits for a block, so there is none.
         lock(&self.queue.jobs).is_empty()
-            && self.ready.try_lock().is_ok_and(|ready| ready.is_empty())
+            && self.ready.try_lock().map_or(true, |ready| ready.is_empty())
     }
 
     /// Lets other lanes send blocks that are stuck or lost.
@@ -855,6 +866,7 @@ async fn drive_lane(
     let paused = pipeline.transfer.paused.subscribe();
     let stats = &pipeline.transfer.stats;
     let block_size = u64::from(pipeline.plan.block_size());
+    let mut mine: VecDeque<u32> = VecDeque::new();
     loop {
         if allowed.wait_for(|count| position < *count).await.is_err() {
             return;
@@ -892,9 +904,25 @@ async fn drive_lane(
                 });
                 continue;
             }
+            if mine.contains(&block.index) && !block.retransmit && *allowed.borrow() > 1 {
+                // The first copy is stuck in this very lane. Another must help.
+                lock(&pipeline.scheduler).give_back(path.id, block.index);
+                pipeline.queue.push_front(Job::Send {
+                    index: block.index,
+                    retransmit: false,
+                });
+                tokio::time::sleep(UNWANTED).await;
+                continue;
+            }
+            mine.push_back(block.index);
+            if mine.len() > LANE_MEMORY {
+                mine.pop_front();
+            }
             let Ok(desc) = pipeline.plan.block(block.index) else {
                 return;
             };
+            #[cfg(feature = "fault-injection")]
+            pipeline.node.maybe_stall(block.index).await;
             let mut header = DataHeader::for_block(&desc, block.retransmit);
             if block.compressed {
                 header = header.compressed();

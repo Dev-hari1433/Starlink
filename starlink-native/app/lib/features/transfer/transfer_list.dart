@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_model.dart';
 import '../../core/theme.dart';
+import '../home/home_shell.dart';
 import 'transfer_card.dart';
 
 /// All transfers, the newest first.
@@ -11,17 +12,15 @@ class TransferList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final transfers = AppScope.of(context).transfers;
-    if (transfers.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 24),
-        child: Text(
-          'Transfers you send and receive appear here.',
-          style: TextStyle(color: Tones.of(context).muted),
-        ),
-      );
-    }
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const PageTitle('Transfers'),
+        if (transfers.isEmpty)
+          Text(
+            'Nothing yet. What you send and receive appears here.',
+            style: TextStyle(color: Tones.of(context).muted),
+          ),
         for (final transfer in transfers)
           Padding(
             key: ValueKey(transfer.id),

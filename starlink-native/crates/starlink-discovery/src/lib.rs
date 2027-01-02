@@ -6,6 +6,7 @@ mod board;
 pub mod code;
 pub mod error;
 pub mod mdns;
+mod names;
 pub mod nic;
 mod registry;
 pub mod rendezvous;
@@ -13,7 +14,7 @@ pub mod ticket;
 mod wifi;
 
 pub use beacon::BEACON_PORT;
-pub use board::PUBLIC_BOARD;
+pub use board::PUBLIC_BOARDS;
 pub use code::{CodeKind, PairingCode};
 pub use error::DiscoveryError;
 pub use mdns::{
@@ -21,4 +22,4 @@ pub use mdns::{
 };
 pub use rendezvous::{Listing, Publication, Rendezvous};
 pub use ticket::Ticket;
-pub use wifi::{WifiLink, wifi_link};
+pub use wifi::{SteadyWifi, WifiLink, steady_wifi, wifi_link};

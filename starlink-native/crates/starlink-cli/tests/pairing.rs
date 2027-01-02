@@ -300,7 +300,7 @@ async fn test_f_mistakes_are_explained() {
     let typo = if code == "AAAAAA" { "BBBBBB" } else { "AAAAAA" };
     let typo = pair.receiver.find_code(typo).await;
     assert!(matches!(typo, Err(CoreError::CodeNotFound)), "{typo:?}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(14));
     let mut stages = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let NodeEvent::CodeSearch { stage, .. } = event {

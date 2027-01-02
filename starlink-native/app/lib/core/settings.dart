@@ -37,7 +37,14 @@ class AppSettings {
 
   /// Address of the person's own relay. Without one, the default is used.
   String? get relayUrl => _store.getString('relayUrl');
-  Mode get mode => _named(Mode.values, 'mode') ?? Mode.auto;
+
+  /// Lets Wi-Fi and a cable carry a transfer together.
+  bool get bondCable => _store.getBool('bondCable') ?? true;
+
+  /// Automatic unless somebody chose otherwise under "Advanced". What older
+  /// versions kept under `mode` came from a switch on the main screen that was
+  /// easy to forget, so it no longer counts.
+  Mode get mode => _named(Mode.values, 'modeOverride') ?? Mode.auto;
   ThemeMode get themeMode =>
       _named(ThemeMode.values, 'themeMode') ?? ThemeMode.system;
 
@@ -52,7 +59,9 @@ class AppSettings {
   Future<void> setRelayUrl(String? value) => value == null
       ? _store.remove('relayUrl')
       : _store.setString('relayUrl', value);
-  Future<void> setMode(Mode value) => _store.setString('mode', value.name);
+  Future<void> setBondCable(bool value) => _store.setBool('bondCable', value);
+  Future<void> setMode(Mode value) =>
+      _store.setString('modeOverride', value.name);
   Future<void> setThemeMode(ThemeMode value) =>
       _store.setString('themeMode', value.name);
 

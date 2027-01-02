@@ -94,6 +94,10 @@ pub struct NodeConfig {
     /// Flips one bit of this block, once, after it was hashed.
     #[cfg(feature = "fault-injection")]
     pub corrupt_block_once: Option<u32>,
+    /// The lane that sends this block hangs for some seconds, as after losses
+    /// on a bad Wi-Fi.
+    #[cfg(feature = "fault-injection")]
+    pub stall_block_once: Option<u32>,
 }
 
 impl NodeConfig {
@@ -124,6 +128,8 @@ impl NodeConfig {
             checkpoint_ttl_hours: 24 * 7,
             #[cfg(feature = "fault-injection")]
             corrupt_block_once: None,
+            #[cfg(feature = "fault-injection")]
+            stall_block_once: None,
         }
     }
 }

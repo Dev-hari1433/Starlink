@@ -3,7 +3,7 @@
 //! The sharing device derives a tag and a key from the code, encrypts its
 //! ticket with the key, and publishes the result under the tag. This service
 //! sees neither the code nor the ticket, and nothing about files. It writes
-//! nothing to disk; a card vanishes after five minutes without renewal.
+//! nothing to disk; a card vanishes after ten minutes without renewal.
 //!
 //! | Request | Answer |
 //! |---|---|

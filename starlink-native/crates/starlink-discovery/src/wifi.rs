@@ -53,6 +53,24 @@ pub fn wifi_link() -> Option<WifiLink> {
     })
 }
 
+/// Keeps the Wi-Fi of a computer on its channel. Windows leaves it about once a
+/// minute to look for other networks, and every transfer pauses meanwhile.
+#[must_use]
+#[derive(Debug)]
+pub struct SteadyWifi(
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    Option<system::Steady>,
+);
+
+/// Lasts until the answer is dropped. Does nothing on other systems.
+pub fn steady_wifi() -> SteadyWifi {
+    SteadyWifi(
+        #[cfg(windows)]
+        system::Steady::start(),
+    )
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod system {
@@ -62,8 +80,9 @@ mod system {
         Win32::{
             Foundation::{FreeLibrary, HANDLE, HMODULE},
             NetworkManagement::WiFi::{
-                WLAN_INTERFACE_INFO_LIST, wlan_interface_state_connected,
-                wlan_intf_opcode_channel_number,
+                WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, wlan_interface_state_connected,
+                wlan_intf_opcode_background_scan_enabled, wlan_intf_opcode_channel_number,
+                wlan_intf_opcode_media_streaming_mode,
             },
             System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         },
@@ -84,7 +103,109 @@ mod system {
         *mut *mut c_void,
         *mut i32,
     ) -> u32;
+    type Set = unsafe extern "system" fn(
+        HANDLE,
+        *const GUID,
+        i32,
+        u32,
+        *const c_void,
+        *const c_void,
+    ) -> u32;
     type Free = unsafe extern "system" fn(*const c_void);
+
+    /// An open connection to the Wi-Fi service. The settings of a program end
+    /// with its connection.
+    #[derive(Debug)]
+    pub struct Steady {
+        library: HMODULE,
+        client: HANDLE,
+        close: Close,
+    }
+
+    // SAFETY: both handles may be used from any thread.
+    unsafe impl Send for Steady {}
+    // SAFETY: nothing but `drop` uses them.
+    unsafe impl Sync for Steady {}
+
+    impl Drop for Steady {
+        fn drop(&mut self) {
+            // SAFETY: both were opened by `start` and are closed only here.
+            unsafe {
+                (self.close)(self.client, ptr::null());
+                FreeLibrary(self.library);
+            }
+        }
+    }
+
+    impl Steady {
+        pub fn start() -> Option<Self> {
+            // SAFETY: a constant, terminated name, looked up in System32 only.
+            let library = unsafe {
+                LoadLibraryExW(
+                    w!("wlanapi.dll"),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if library.is_null() {
+                return None;
+            }
+            // SAFETY: loaded above; it stays loaded while the answer lives.
+            let steady = unsafe { Self::apply(library) };
+            if steady.is_none() {
+                // SAFETY: nothing of the library is in use.
+                unsafe { FreeLibrary(library) };
+            }
+            steady
+        }
+
+        /// # Safety
+        /// `library` must be a loaded `wlanapi.dll`.
+        unsafe fn apply(library: HMODULE) -> Option<Self> {
+            // SAFETY: as in `ask`. Both settings take a 32-bit BOOL.
+            unsafe {
+                let open: Open = mem::transmute(GetProcAddress(library, s!("WlanOpenHandle"))?);
+                let close: Close = mem::transmute(GetProcAddress(library, s!("WlanCloseHandle"))?);
+                let enumerate: Enumerate =
+                    mem::transmute(GetProcAddress(library, s!("WlanEnumInterfaces"))?);
+                let set: Set = mem::transmute(GetProcAddress(library, s!("WlanSetInterface"))?);
+                let free: Free = mem::transmute(GetProcAddress(library, s!("WlanFreeMemory"))?);
+                let (mut version, mut client) = (0, ptr::null_mut());
+                if open(2, ptr::null(), &mut version, &mut client) != 0 {
+                    return None;
+                }
+                let mut list: *mut WLAN_INTERFACE_INFO_LIST = ptr::null_mut();
+                if enumerate(client, ptr::null(), &mut list) == 0 && !list.is_null() {
+                    let first = (&raw const (*list).InterfaceInfo).cast();
+                    let adapters: &[WLAN_INTERFACE_INFO] =
+                        std::slice::from_raw_parts(first, (*list).dwNumberOfItems as usize);
+                    for adapter in adapters {
+                        let settings = [
+                            (wlan_intf_opcode_background_scan_enabled, 0i32),
+                            (wlan_intf_opcode_media_streaming_mode, 1i32),
+                        ];
+                        for (setting, value) in settings {
+                            let result = set(
+                                client,
+                                &adapter.InterfaceGuid,
+                                setting,
+                                mem::size_of::<i32>() as u32,
+                                (&raw const value).cast(),
+                                ptr::null(),
+                            );
+                            tracing::debug!(setting, result, "steady Wi-Fi");
+                        }
+                    }
+                    free(list.cast());
+                }
+                Some(Self {
+                    library,
+                    client,
+                    close,
+                })
+            }
+        }
+    }
 
     /// Channel of the connected Wi-Fi. Loaded at run time, because Windows
     /// Server and some other editions come without this library.
@@ -129,7 +250,7 @@ mod system {
             let mut channel = None;
             if enumerate(client, ptr::null(), &mut list) == 0 && !list.is_null() {
                 let first = (&raw const (*list).InterfaceInfo).cast();
-                let adapters: &[windows_sys::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO] =
+                let adapters: &[WLAN_INTERFACE_INFO] =
                     std::slice::from_raw_parts(first, (*list).dwNumberOfItems as usize);
                 for adapter in adapters {
                     if adapter.isState != wlan_interface_state_connected {
@@ -173,5 +294,6 @@ mod tests {
         assert_eq!(band(5, Some(2402)), None);
         assert_eq!(band(0, None), None);
         let _ = wifi_link();
+        drop(steady_wifi());
     }
 }

@@ -77,6 +77,8 @@ pub enum BondNetwork {
     /// A cable that forwards a port to the phone.
     Cable,
     MobileData,
+    /// A second way into the internet of a computer.
+    SecondInternet,
 }
 
 /// What the dialing device was given: the secret of a ticket, or a code.

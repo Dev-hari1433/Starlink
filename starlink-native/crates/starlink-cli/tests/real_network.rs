@@ -471,7 +471,7 @@ fn prefers_a_usb_cable() {
     }
 }
 
-/// Wi-Fi with 200 Mbit/s and a cable with 300 Mbit/s carry one transfer
+/// Wi-Fi with 260 Mbit/s and a cable with 300 Mbit/s carry one transfer
 /// together, and nearly reach their sum.
 #[test]
 #[ignore = "needs root"]
@@ -488,7 +488,7 @@ fn bonds_wifi_and_usb() {
     let (megabits, printed) = measure(BOND_WIFI, trouble, "auto", size, &source);
     assert!(printed.contains("Wi-Fi"), "{printed}");
     assert!(printed.contains("USB"), "{printed}");
-    assert!(megabits >= 430.0, "{megabits:.0} Mbit/s");
+    assert!(megabits >= 495.0, "{megabits:.0} Mbit/s");
     assert!(megabits > BOND_USB.megabits.max(BOND_WIFI.megabits));
 }
 
@@ -589,5 +589,5 @@ fn wifi_quic() {
 #[test]
 #[ignore = "needs root"]
 fn mobile_wan_quic() {
-    assert!(case_of(MOBILE_WAN, "quic", 512) >= 0.80);
+    assert!(case_of(MOBILE_WAN, "quic", 768) >= 0.85);
 }

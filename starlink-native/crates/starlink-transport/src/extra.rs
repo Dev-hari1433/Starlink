@@ -1,14 +1,17 @@
 //! Sends a second QUIC connection through a certain network, such as mobile
-//! data while Wi-Fi is the default. Only Linux and Android can do that for a
-//! single socket.
+//! data while Wi-Fi is the default. Linux and Android can do that for a single
+//! socket, and Windows follows the address a socket is bound to.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// A network that the system would not choose by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtraNetwork {
     /// `Network.getNetworkHandle()` on Android.
     Android(u64),
+    /// An address of this device. Windows sends what comes from an address
+    /// through the adapter that has it.
+    Address(IpAddr),
     /// Name of an adapter on Linux, for tests. Needs root.
     Adapter(String),
 }
@@ -17,6 +20,9 @@ pub enum ExtraNetwork {
 /// Returns how many there were.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn tie(network: &ExtraNetwork, bound: &[SocketAddr]) -> std::io::Result<usize> {
+    if let ExtraNetwork::Address(address) = network {
+        return Ok(on_address(*address, bound));
+    }
     let ports: Vec<u16> = bound.iter().map(SocketAddr::port).collect();
     let mut tied = 0;
     for entry in std::fs::read_dir("/proc/self/fd")? {
@@ -33,8 +39,16 @@ pub(crate) fn tie(network: &ExtraNetwork, bound: &[SocketAddr]) -> std::io::Resu
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) fn tie(_: &ExtraNetwork, _: &[SocketAddr]) -> std::io::Result<usize> {
-    Err(std::io::ErrorKind::Unsupported.into())
+pub(crate) fn tie(network: &ExtraNetwork, bound: &[SocketAddr]) -> std::io::Result<usize> {
+    match network {
+        ExtraNetwork::Address(address) => Ok(on_address(*address, bound)),
+        _ => Err(std::io::ErrorKind::Unsupported.into()),
+    }
+}
+
+/// These sockets were bound to the address from the start.
+fn on_address(address: IpAddr, bound: &[SocketAddr]) -> usize {
+    bound.iter().filter(|socket| socket.ip() == address).count()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -79,6 +93,7 @@ mod os {
                     _ => Err(io::Error::last_os_error()),
                 }
             }
+            ExtraNetwork::Address(_) => Ok(()),
             #[cfg(not(target_os = "android"))]
             ExtraNetwork::Android(_) => Err(io::ErrorKind::Unsupported.into()),
         }

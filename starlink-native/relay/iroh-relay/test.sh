@@ -1,10 +1,12 @@
 #!/bin/sh
-# Builds and starts the whole server on this machine, with a certificate of its
-# own making, and checks every part from the outside. Needs Docker and root.
+# Sets the whole server up on this machine with deploy-india-relay.sh and a
+# certificate of its own making, and checks every part from the outside. Needs
+# Docker and root.
 set -eu
 cd "$(dirname "$0")"
 
 export RELAY_DOMAIN=relay.starlink.test CERTIFICATE_ISSUER=local
+export TRUST_ANY_CERTIFICATE=yes
 export COMPOSE_PROJECT_NAME=starlink-relay-test
 # Ports that nobody uses right now, so that other programs on this machine are
 # never in the way.
@@ -27,6 +29,9 @@ export CADDYFILE="$work/Caddyfile"
 # No public name here, so Caddy signs the certificate itself.
 sed '/cert_issuer acme {/,/}/c\	local_certs\n	skip_install_trust' Caddyfile > "$CADDYFILE"
 
+# Somebody who tests on a real server keeps their settings.
+[ ! -e .env ] || cp .env "$work/env"
+
 finish() {
     status=$?
     if [ "$status" -ne 0 ]; then
@@ -34,12 +39,18 @@ finish() {
         ss -ltnp || true
     fi
     docker compose down --volumes --timeout 5 || true
+    if [ -e "$work/env" ]; then cp "$work/env" .env; else rm -f .env; fi
     rm -rf "$work"
     exit "$status"
 }
 trap finish EXIT
 
-docker compose up --build --detach
+if ./deploy-india-relay.sh 'not a name' 2> /dev/null; then
+    echo "FAILED: a wrong name was accepted" >&2
+    exit 1
+fi
+./deploy-india-relay.sh "$RELAY_DOMAIN"
+grep -qx "RELAY_DOMAIN=$RELAY_DOMAIN" .env
 
 ask() { # status or body of a request to the server
     curl --silent --max-time 5 --noproxy "$RELAY_DOMAIN" \

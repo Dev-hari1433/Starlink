@@ -3789,6 +3789,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
+ "serde_json",
  "socket2",
  "starlink-protocol",
  "starlink-rendezvous",

@@ -2,6 +2,7 @@ package app.starlink.starlink_app
 
 import android.app.Activity
 import android.app.DownloadManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -22,6 +23,8 @@ import java.util.concurrent.Executors
 object StarlinkChannel : MethodChannel.MethodCallHandler {
     private const val PICK_FILES = 4711
     private const val PICK_FOLDER = 4712
+    private const val PICK_SAVE_FOLDER = 4713
+    private const val SAVE_ACCESS = 4714
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -32,8 +35,10 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
     private var channel: MethodChannel? = null
     private var picking: MethodChannel.Result? = null
 
-    /** Copies of shared content that Dart has not taken yet. */
-    private val shared = mutableListOf<String>()
+    private var saveFolder: File? = null
+
+    /** Shared content that Dart has not taken yet. */
+    private val shared = mutableListOf<Map<String, Any?>>()
 
     /** Needed to open the system's file picker. */
     var activity: Activity? = null
@@ -65,7 +70,11 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
     fun attach(context: Context, messenger: BinaryMessenger) {
         this.context = context
         files = OutgoingFiles(context)
-        worker.execute { files.clear() }
+        worker.execute {
+            files.clear()
+            // Earlier versions shared received files as copies.
+            File(context.cacheDir, "share_plus").deleteRecursively()
+        }
         hotspot = DirectHotspot(context.applicationContext)
         hotspot.onEnded = { send("boostEnded") }
         mobileData = MobileData(context.applicationContext) { handle ->
@@ -119,11 +128,28 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
                 mobileData.request(call.arguments == true)
                 result.success(null)
             }
-            "openDownloads" -> {
-                context.startActivity(
-                    Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+            "pickSaveFolder" ->
+                pick(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_SAVE_FOLDER, result)
+            // What the system's picker would answer for a received file.
+            "mediaAddress" -> result.success(
+                NativeBridge.mediaUri(context.contentResolver, call.arguments as String)
+                    ?.let(files::prepare),
+            )
+            "releaseFile" -> {
+                val path = call.arguments as String
+                worker.execute { files.release(path) }
+                result.success(null)
+            }
+            "shareFiles" -> {
+                result.success(shareFiles(call.arguments<List<String>>().orEmpty()))
+            }
+            "openFolder" -> {
+                if (!SaveFolder.open(context, File(call.arguments as String))) {
+                    context.startActivity(
+                        Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }
                 result.success(null)
             }
             "updateActivity" -> {
@@ -193,24 +219,84 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
 
     /** Returns `false` for results of other plugins. */
     fun onPicked(request: Int, code: Int, data: Intent?): Boolean {
-        if (request != PICK_FILES && request != PICK_FOLDER) return false
+        if (request !in PICK_FILES..SAVE_ACCESS) return false
         val result = picking ?: return true
+        if (request == PICK_SAVE_FOLDER || request == SAVE_ACCESS) {
+            onSaveFolder(request, code, data, result)
+            return true
+        }
         picking = null
         if (code != Activity.RESULT_OK || data == null) {
             result.success(emptyList<String>())
             return true
         }
-        copy(
+        prepare(
             work = {
-                if (request == PICK_FOLDER) {
-                    listOfNotNull(data.data?.let(files::copyTree))
-                } else {
-                    addresses(data).map(files::copy)
-                }
+                val picked =
+                    if (request == PICK_FOLDER) listOfNotNull(data.data) else addresses(data)
+                picked.map(files::prepare)
             },
-            done = { paths -> result.success(paths) },
+            done = { items -> result.success(items) },
             failed = { error -> result.error("copy", "The files could not be read: $error", null) },
         )
+        return true
+    }
+
+    /** Answers with the path, or asks for the access that the folder needs. */
+    private fun onSaveFolder(
+        request: Int,
+        code: Int,
+        data: Intent?,
+        result: MethodChannel.Result,
+    ) {
+        if (request == PICK_SAVE_FOLDER) {
+            saveFolder = data?.data?.takeIf { code == Activity.RESULT_OK }?.let(SaveFolder::pathOf)
+            if (saveFolder == null && code == Activity.RESULT_OK) {
+                picking = null
+                result.error("folder", "Choose a folder on this phone or its memory card.", null)
+                return
+            }
+        }
+        val folder = saveFolder
+        val access = SaveFolder.accessRequest(context)
+        if (folder != null && request == PICK_SAVE_FOLDER && access != null &&
+            !SaveFolder.isWritable(folder)
+        ) {
+            val asked = runCatching { activity?.startActivityForResult(access, SAVE_ACCESS) }
+            if (asked.getOrNull() != null) return
+        }
+        picking = null
+        saveFolder = null
+        when {
+            folder == null -> result.success(null)
+            SaveFolder.isWritable(folder) -> result.success(folder.path)
+            else -> result.error(
+                "folder",
+                "Android does not let Starlink save there. Allow access to all files, " +
+                    "or choose a folder inside Download or Documents.",
+                null,
+            )
+        }
+    }
+
+    /** Lets another app read received files where they are. */
+    private fun shareFiles(paths: List<String>): Boolean {
+        val uris = paths.mapNotNull { NativeBridge.mediaUri(context.contentResolver, it) }
+        val host = activity
+        if (uris.isEmpty() || uris.size != paths.size || host == null) return false
+        val types = uris.map { context.contentResolver.getType(it) ?: "*/*" }.distinct()
+        val intent = Intent(
+            if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE,
+        ).setType(types.singleOrNull() ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (uris.size == 1) {
+            intent.putExtra(Intent.EXTRA_STREAM, uris.first())
+        } else {
+            intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        }
+        intent.clipData = ClipData.newRawUri(null, uris.first()).also { clip ->
+            uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+        }
+        host.startActivity(Intent.createChooser(intent, null))
         return true
     }
 
@@ -220,13 +306,13 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
             return
         }
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-        copy(
+        prepare(
             work = {
-                val streams = addresses(intent).map(files::copy)
-                if (streams.isEmpty() && text != null) listOf(files.text(text)) else streams
+                val streams = addresses(intent).map(files::prepare)
+                if (streams.isEmpty() && text != null) listOf(mapOf("text" to text)) else streams
             },
-            done = { paths ->
-                shared += paths
+            done = { items ->
+                shared += items
                 send("shared")
             },
             failed = {},
@@ -246,9 +332,9 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
         return found.filter { it.scheme == "content" }
     }
 
-    private fun copy(
-        work: () -> List<String>,
-        done: (List<String>) -> Unit,
+    private fun prepare(
+        work: () -> List<Map<String, Any?>>,
+        done: (List<Map<String, Any?>>) -> Unit,
         failed: (String) -> Unit,
     ) = worker.execute {
         val result = runCatching(work)

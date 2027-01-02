@@ -27,6 +27,10 @@ String checkRelayUrl({required String text}) =>
 abstract class Engine implements RustOpaqueInterface {
   void accept({required String transferId});
 
+  /// Lets a computer use a second way into the internet, such as a tethered
+  /// phone next to Wi-Fi, whenever it has one.
+  void bondInternet({required bool wanted});
+
   /// Ends the transfer at once. Partial files are removed in the background.
   void cancel({required String transferId});
 
@@ -48,6 +52,9 @@ abstract class Engine implements RustOpaqueInterface {
 
   /// Removes an ended transfer from the list.
   void forget({required String transferId});
+
+  /// The networks this device is on right now, such as `Wi-Fi` and `USB`.
+  Future<List<String>> links();
 
   /// Writes `mebibytes` into the save folder and removes them again.
   Future<DiskSpeed> measureDisk({required int mebibytes});
@@ -84,6 +91,9 @@ abstract class Engine implements RustOpaqueInterface {
     required List<Payload> payloads,
     required Target target,
   });
+
+  /// Whether Wi-Fi and a cable may carry a transfer together.
+  void setBonding({required bool wanted});
 
   void setDownloadDir({required String dir});
 

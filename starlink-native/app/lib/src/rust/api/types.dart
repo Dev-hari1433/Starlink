@@ -8,7 +8,7 @@ import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `signed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum AdapterClass { physical, loopback, linkLocal, virtual, vpn, cellular }
 
@@ -354,6 +354,27 @@ enum Mode {
 
 enum NatKind { unknown, open, consistent, perPeer, udpBlocked }
 
+/// One of the networks that carry a transfer.
+class NetworkView {
+  /// `Wi-Fi`, `USB`, `USB Direct`, `Ethernet`, `Mobile data`, `Second
+  /// internet` or `Internet`.
+  final String name;
+  final PlatformInt64 bytesPerSec;
+
+  const NetworkView({required this.name, required this.bytesPerSec});
+
+  @override
+  int get hashCode => name.hashCode ^ bytesPerSec.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NetworkView &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          bytesPerSec == other.bytesPerSec;
+}
+
 /// Something to send.
 class Payload {
   /// A file or folder. Wins over `data`.
@@ -487,6 +508,13 @@ class TransferView {
 
   /// For example `LAN Kernel TCP · 4 lanes`.
   final String path;
+
+  /// What carries it right now, the main network first. Once it has ended, all
+  /// that carried it.
+  final List<NetworkView> networks;
+
+  /// One device is on the Wi-Fi of the other, without a router between them.
+  final bool directWifi;
   final bool fromClipboard;
   final int fileCount;
 
@@ -542,6 +570,8 @@ class TransferView {
     this.peerName,
     this.route,
     required this.path,
+    required this.networks,
+    required this.directWifi,
     required this.fromClipboard,
     required this.fileCount,
     required this.preview,
@@ -581,6 +611,8 @@ class TransferView {
       peerName.hashCode ^
       route.hashCode ^
       path.hashCode ^
+      networks.hashCode ^
+      directWifi.hashCode ^
       fromClipboard.hashCode ^
       fileCount.hashCode ^
       preview.hashCode ^
@@ -622,6 +654,8 @@ class TransferView {
           peerName == other.peerName &&
           route == other.route &&
           path == other.path &&
+          networks == other.networks &&
+          directWifi == other.directWifi &&
           fromClipboard == other.fromClipboard &&
           fileCount == other.fileCount &&
           preview == other.preview &&

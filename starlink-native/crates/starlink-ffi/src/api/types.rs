@@ -153,6 +153,15 @@ pub struct WifiView {
     pub megabits: Option<u32>,
 }
 
+/// One of the networks that carry a transfer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkView {
+    /// `Wi-Fi`, `USB`, `USB Direct`, `Ethernet`, `Mobile data`, `Second
+    /// internet` or `Internet`.
+    pub name: String,
+    pub bytes_per_sec: i64,
+}
+
 /// One transfer with its latest measurements.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferView {
@@ -167,6 +176,11 @@ pub struct TransferView {
     pub route: Option<RouteKind>,
     /// For example `LAN Kernel TCP · 4 lanes`.
     pub path: String,
+    /// What carries it right now, the main network first. Once it has ended, all
+    /// that carried it.
+    pub networks: Vec<NetworkView>,
+    /// One device is on the Wi-Fi of the other, without a router between them.
+    pub direct_wifi: bool,
     pub from_clipboard: bool,
     pub file_count: u32,
     /// The first ten names.
@@ -381,7 +395,33 @@ impl TransferView {
         // Speeds belong to the moment they were measured in.
         let moving = snapshot.state == core::TransferState::Transferring;
         let current = live.filter(|_| moving);
+        let live_paths = live
+            .map(|live| &live.paths)
+            .filter(|paths| !paths.is_empty());
+        let networks = match live_paths {
+            Some(paths) => paths
+                .iter()
+                .map(|path| NetworkView {
+                    name: path.network.clone(),
+                    bytes_per_sec: if moving {
+                        signed(path.bytes_per_sec)
+                    } else {
+                        0
+                    },
+                })
+                .collect(),
+            None => snapshot
+                .networks
+                .into_iter()
+                .map(|name| NetworkView {
+                    name,
+                    bytes_per_sec: 0,
+                })
+                .collect(),
+        };
         Self {
+            networks,
+            direct_wifi: live.is_some_and(|live| live.direct_wifi),
             phase: Phase::from(&snapshot.state),
             can_retry: error.is_some_and(core::TransferError::is_retryable),
             error: error.map(ToString::to_string),

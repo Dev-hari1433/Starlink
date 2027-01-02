@@ -5,16 +5,22 @@ import '../src/rust/api/types.dart';
 
 /// Something the user chose to send.
 class StagedItem {
-  const StagedItem.path(String this.path, {required this.label, this.size})
-    : data = null,
-      isImage = false;
+  const StagedItem.path(
+    String this.path, {
+    required this.label,
+    this.size,
+    this.isCopy = false,
+  }) : data = null,
+       isImage = false;
   const StagedItem.text(Uint8List this.data, {required this.label})
     : path = null,
       size = null,
+      isCopy = false,
       isImage = false;
   const StagedItem.image(Uint8List this.data, {required this.label})
     : path = null,
       size = null,
+      isCopy = false,
       isImage = true;
 
   final String? path;
@@ -22,6 +28,9 @@ class StagedItem {
   final String label;
   final int? size;
   final bool isImage;
+
+  /// The app had to copy it into its own storage. Goes away once it is sent.
+  final bool isCopy;
 
   Payload toPayload() => Payload(
     path: path,
@@ -135,6 +144,12 @@ abstract class PlatformServices {
   Future<List<StagedItem>> pickFiles();
   Future<List<StagedItem>> pickFolder();
   Future<String?> pickSaveFolder();
+
+  /// Whether the folder for received files can be changed.
+  bool get canPickSaveFolder;
+
+  /// Deletes the copy behind an item with [StagedItem.isCopy].
+  Future<void> releaseCopy(String path);
   Future<List<StagedItem>> describe(List<String> paths);
 
   /// The clipboard as something to send. `null` when it is empty.

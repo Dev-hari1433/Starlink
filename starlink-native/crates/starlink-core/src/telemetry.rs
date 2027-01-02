@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use starlink_discovery::nic::{describe, is_private_address};
+use starlink_discovery::nic::{describe, is_gateway, is_private_address};
 use starlink_protocol::control::Gauges;
 use starlink_transport::{RelayPolicy, TransportKind};
 
@@ -21,6 +21,7 @@ use crate::{
 pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Names of networks that addresses do not tell.
 pub(crate) const MOBILE_DATA: &str = "Mobile data";
+pub(crate) const SECOND_INTERNET: &str = "Second internet";
 pub(crate) const USB_CABLE: &str = "USB Direct";
 /// Shortest span that a speed is measured over.
 pub(crate) const WINDOW: Duration = Duration::from_secs(1);
@@ -49,6 +50,8 @@ pub struct TelemetryEvent {
     pub active_path: String,
     /// Every network in use right now, the main one first.
     pub paths: Vec<PathTelemetry>,
+    /// One device is on the Wi-Fi of the other, without a router between them.
+    pub direct_wifi: bool,
     pub remote_address: Option<String>,
     pub lanes: u32,
     pub rtt_ms: Option<f64>,
@@ -98,10 +101,23 @@ pub struct PathTelemetry {
 #[derive(Default)]
 struct PathMeters {
     names: HashMap<IpAddr, &'static str>,
+    routers: HashMap<IpAddr, bool>,
     rates: HashMap<PathId, SlidingRate>,
 }
 
 impl PathMeters {
+    /// Asks the system only once for each address.
+    fn is_direct_wifi(&mut self, paths: &[PathTelemetry]) -> bool {
+        paths
+            .iter()
+            .filter(|path| path.network == "Wi-Fi" && path.transport != TransportKind::QuicRelay)
+            .filter_map(|path| path.remote.parse::<SocketAddr>().ok())
+            .any(|remote| {
+                let ip = remote.ip();
+                *self.routers.entry(ip).or_insert_with(|| is_gateway(ip))
+            })
+    }
+
     fn update(&mut self, now: Instant, transfer: &Transfer) -> Vec<PathTelemetry> {
         let paths = transfer.paths();
         self.rates
@@ -173,6 +189,7 @@ pub(crate) fn relay_region(url: &str) -> String {
         .unwrap_or(url)
         .trim_end_matches('.');
     let region = match host.split(['-', '.']).next().unwrap_or(host) {
+        "in" | "india" | "mumbai" => "India",
         "use1" => "US East",
         "usw1" => "US West",
         "euc1" | "euw1" => "Europe",
@@ -366,11 +383,13 @@ pub(crate) async fn run(node: Arc<Inner>) {
             } else {
                 String::new()
             };
-            let paths = if ended {
-                Vec::new()
+            let (paths, direct_wifi) = if ended {
+                (Vec::new(), false)
             } else {
                 let meters = meters.entry(transfer.id.clone()).or_default();
-                meters.update(now, &transfer)
+                let paths = meters.update(now, &transfer);
+                let direct = meters.is_direct_wifi(&paths);
+                (paths, direct)
             };
             let active_path = if paths.len() > 1 {
                 describe_bond(&paths)
@@ -395,6 +414,7 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 transport: snapshot.transport,
                 active_path,
                 paths,
+                direct_wifi,
                 remote_address: route.as_ref().map(|route| route.remote.clone()),
                 lanes: transfer.active_lanes(),
                 rtt_ms,

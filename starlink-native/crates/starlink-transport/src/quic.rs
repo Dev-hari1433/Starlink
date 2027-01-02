@@ -424,13 +424,17 @@ impl IrohQuicTransport {
             ),
             RelayPolicy::Only(_) => return Err(TransportError::Disabled("direct QUIC")),
         };
-        let endpoint = Endpoint::builder(presets::Minimal)
+        let mut builder = Endpoint::builder(presets::Minimal)
             .relay_mode(relay_mode)
             .secret_key(SecretKey::generate())
-            .transport_config(transport_config(self.windows, false)?)
-            .bind()
-            .await
-            .map_err(TransportError::quic)?;
+            .transport_config(transport_config(self.windows, false)?);
+        if let ExtraNetwork::Address(address) = network {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::new(address, 0))
+                .map_err(TransportError::quic)?;
+        }
+        let endpoint = builder.bind().await.map_err(TransportError::quic)?;
         let extra = ExtraEndpoint { endpoint, network };
         extra.tie()?;
         Ok(extra)

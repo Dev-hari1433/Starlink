@@ -4,7 +4,11 @@ import 'dart:math';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:starlink_app/core/app_model.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
+import 'package:shared_preferences_platform_interface/types.dart';
 import 'package:starlink_app/core/platform.dart';
+import 'package:starlink_app/core/settings.dart';
+import 'package:starlink_app/core/theme.dart';
 import 'package:starlink_app/features/pairing/prompts.dart';
 import 'package:starlink_app/src/rust/api/types.dart';
 
@@ -17,6 +21,28 @@ Finder statusLine(String text) => find.byWidgetPredicate(
       widget.textSpan!.toPlainText().startsWith(text),
 );
 
+/// Everything that can be tapped lies between the left and the right edge.
+void expectNothingCutOff(WidgetTester tester, Size size) {
+  final controls = find.byWidgetPredicate(
+    (widget) =>
+        widget is ButtonStyleButton ||
+        widget is IconButton ||
+        widget is ListTile ||
+        widget is TextField,
+  );
+  expect(controls, findsWidgets);
+  for (final element in controls.evaluate()) {
+    final box = element.renderObject! as RenderBox;
+    final rect = box.localToGlobal(Offset.zero) & box.size;
+    expect(rect.left, greaterThanOrEqualTo(0), reason: '${element.widget}');
+    expect(
+      rect.right,
+      lessThanOrEqualTo(size.width),
+      reason: '${element.widget}',
+    );
+  }
+}
+
 void main() {
   testWidgets('pause, resume, retry and cancel follow the engine', (
     tester,
@@ -24,10 +50,12 @@ void main() {
     final app = await Harness.start(tester);
     await app.show([transfer()]);
     expect(statusLine('Sending'), findsOneWidget);
-    expect(find.textContaining('1.23 Gbps'), findsOneWidget);
+    expect(find.text('1.23 Gbps'), findsOneWidget);
+    expect(find.text('154 MB/s'), findsOneWidget);
+    expect(statusLine('Sending  420 MB of 1.0 GB · 4 s left'), findsOneWidget);
 
     await app.tap(find.text('Pause'));
-    expect(statusLine('Paused  0 B/s'), findsOneWidget);
+    expect(statusLine('Paused'), findsOneWidget);
     expect(find.text('Pause'), findsNothing);
 
     await app.tap(find.text('Resume'));
@@ -127,7 +155,7 @@ void main() {
     await app.tap(find.text('Accept'));
     expect(app.engine.calls, containsAll(['trustPeer t1', 'accept t1']));
     expect(app.model.isTrusted('peer-1'), true);
-    expect(find.text('Trust device'), findsNothing);
+    expect(find.text('Trust Device'), findsNothing);
 
     await app.show([offer]);
     await app.tap(find.text('Decline'));
@@ -154,15 +182,15 @@ void main() {
     final app = await Harness.start(tester, size: phone);
     await app.tap(find.text('Files'));
     expect(find.byKey(const Key('share-code')), findsOneWidget);
-    expect(find.text('Works from anywhere'), findsOneWidget);
+    expect(find.text('Ready on Same Wi-Fi & Anywhere'), findsOneWidget);
     app.engine.reach = CodeReach.localNetwork;
     app.engine.emitCode(
       const CodeNotice(code: 'K7M2QX', reach: CodeReach.localNetwork),
     );
     await app.settle();
-    expect(find.text('Works on the same network only'), findsOneWidget);
+    expect(find.text('Same Wi-Fi only (offline)'), findsOneWidget);
 
-    await app.tap(find.text('QR code'));
+    await app.tap(find.text('QR Code'));
     expect(find.byType(TicketQr), findsOneWidget);
     await app.tap(find.text('Close'));
     expect(find.byType(SharePrompt), findsNothing);
@@ -209,9 +237,16 @@ void main() {
     online: true,
   );
 
+  /// Six characters are enough; anything else needs the arrow.
   Future<void> enter(Harness app, String code) async {
+    if (find.byKey(const Key('code-field')).evaluate().isEmpty) {
+      await app.openTab('Receive');
+    }
     await app.tester.enterText(find.byKey(const Key('code-field')), code);
-    await app.tap(find.byTooltip('Connect'));
+    await app.settle();
+    if (code.replaceAll(' ', '').length != 6) {
+      await app.tap(find.byTooltip('Connect'));
+    }
   }
 
   testWidgets('files first, then the code of a receiver', (tester) async {
@@ -232,7 +267,6 @@ void main() {
     await app.show([
       transfer(id: 't9', phase: Phase.failed, error: 'the codes differ'),
     ]);
-    expect(find.text('holiday.mp4'), findsWidgets);
     expect(app.model.staged, hasLength(1));
     expect(find.text('The codes differ'), findsOneWidget);
   });
@@ -242,6 +276,7 @@ void main() {
     app.engine.owners['HJ4K9P'] = wants;
     await enter(app, 'HJ4 K9P');
     expect(find.text('Pixel is ready. Choose what to send.'), findsOneWidget);
+    await app.openTab('Send');
     await app.tap(find.text('Files'));
     expect(app.engine.calls, ['findCode HJ4K9P', 'send 1 code HJ4K9P']);
     expect(app.model.staged, isEmpty);
@@ -254,6 +289,7 @@ void main() {
     await enter(app, 'HJ4K9P');
     expect(app.engine.calls.last, 'receiveFrom code HJ4K9P');
     expect(app.model.staged, hasLength(1));
+    await app.openTab('Send');
     expect(find.byKey(const Key('share-code')), findsOneWidget);
   });
 
@@ -268,12 +304,12 @@ void main() {
     app.engine.searching = Completer<void>();
     await enter(app, 'AAAAAA');
     expect(find.textContaining('Enter the 6-character code'), findsNothing);
-    expect(find.text('Searching local Wi-Fi…'), findsOneWidget);
+    expect(find.textContaining('Searching on this Wi-Fi'), findsOneWidget);
     app.engine.emitCode(
       const CodeNotice(code: 'AAAAAA', stage: CodeStage.internet),
     );
     await app.settle();
-    expect(find.text('Checking internet rendezvous…'), findsOneWidget);
+    expect(find.textContaining('Searching the internet'), findsOneWidget);
     expect(tester.widget<TextField>(field).enabled, isNot(false));
     app.engine.searching!.complete();
     await app.settle();
@@ -290,16 +326,17 @@ void main() {
     expect(find.text('Pixel is ready. Choose what to send.'), findsOneWidget);
   });
 
-  testWidgets('Receive shows a code right away', (tester) async {
+  testWidgets('Receive shows a code of this device', (tester) async {
     final app = await Harness.start(tester, size: phone);
     await app.openTab('Receive');
+    await app.tap(find.text('Show My Receive Code'));
     expect(app.engine.calls, ['openInbox']);
     expect(find.text('HJ4 K9P'), findsOneWidget);
     expect(app.platform.activities.last.title, 'Ready to receive');
     await app.openTab('Send');
     await app.openTab('Receive');
     expect(app.engine.calls, ['openInbox'], reason: 'the same code stays');
-    await app.tap(find.text('QR code'));
+    await app.tap(find.text('QR Code'));
     expect(
       tester.widget<TicketQr>(find.byType(TicketQr)).data,
       startsWith('to:starlink1:'),
@@ -307,7 +344,7 @@ void main() {
     await app.tap(find.text('Stop receiving'));
     expect(app.engine.calls.last, 'closeInbox');
     expect(app.platform.activities.last, ActivitySummary.idle);
-    await app.tap(find.text('Show my code'));
+    await app.tap(find.text('Show My Receive Code'));
     await tester.pump(inboxTime);
     await app.settle();
     expect(app.engine.calls.last, 'closeInbox', reason: 'forgotten codes end');
@@ -330,8 +367,10 @@ void main() {
         preview: ['clipboard.txt'],
       ),
     ]);
-    await app.tap(find.text('Open folder').first);
+    await app.openTab('Transfers');
+    await app.tap(find.text('Open Folder').first);
     await app.tap(find.text('Share').first);
+    await app.tap(find.byTooltip('Settings'));
     expect(find.text('https://example.com/page'), findsOneWidget);
     await app.tap(find.text('Open link'));
     await app.tap(find.text('Copy').first);
@@ -346,22 +385,29 @@ void main() {
     );
   });
 
-  testWidgets('diagnostics start closed and run the doctor', (tester) async {
+  testWidgets('speed details start closed and explain the speed', (
+    tester,
+  ) async {
     final app = await Harness.start(tester);
-    await app.show([transfer()]);
-    expect(find.text('Run Network Doctor'), findsNothing);
-    await app.tap(find.text('Diagnostics'));
+    await app.show([transfer(hint: 'The receiving disk is the limit.')]);
+    expect(find.byKey(const Key('bottleneck')), findsNothing);
+    await app.tap(find.text('Speed Details'));
+    expect(find.text('The receiving disk is the limit.'), findsOneWidget);
     expect(find.text('LAN Kernel TCP · 4 lanes'), findsOneWidget);
     expect(find.text('900 Mbps, flushing 35 ms'), findsOneWidget);
     expect(find.text('5 GHz, 433 Mbps link'), findsOneWidget);
-    expect(
-      find.text('0.25% lost, 3 slowdowns, 1 blocks repeated'),
-      findsOneWidget,
-    );
-    await app.tap(find.text('More details'));
+    expect(find.text('0.25% lost, 1 block sent again'), findsOneWidget);
     expect(find.text('3.20 Gbps'), findsOneWidget);
-    expect(find.text('62%'), findsOneWidget);
-    expect(find.text('32 of 64 MiB, peak 56 MiB'), findsOneWidget);
+    expect(find.byIcon(Icons.shield_outlined), findsNothing);
+
+    await app.show([transfer(hint: 'Allow Starlink.', lanBlocked: true)]);
+    expect(find.byIcon(Icons.shield_outlined), findsOneWidget);
+    expect(find.text('Allow Starlink.'), findsNWidgets(2));
+  });
+
+  testWidgets('the doctor is in the settings', (tester) async {
+    final app = await Harness.start(tester);
+    await app.tap(find.byTooltip('Settings'));
     await app.tap(find.text('Run Network Doctor'));
     expect(app.engine.calls, ['doctor']);
     expect(find.text('No problems found.'), findsOneWidget);
@@ -373,7 +419,10 @@ void main() {
     tester,
   ) async {
     final app = await Harness.start(tester);
-    await app.tap(find.text('Same Wi-Fi (LAN TCP)'));
+    await app.tap(find.byTooltip('Settings'));
+    await app.tap(find.text('Advanced'));
+    await app.tap(find.byKey(const Key('mode')));
+    await app.tap(find.text('Same network only (TCP)').last);
     await app.show([transfer()]);
     app.platform.sink.add(const PauseRequested());
     await app.settle();
@@ -390,7 +439,7 @@ void main() {
     expect(app.platform.activities.first.active, true);
     expect(app.platform.activities.last, ActivitySummary.idle);
     app.platform.sink.add(FilesArrived(app.platform.picked));
-    await app.settle();
+    await app.openTab('Send');
     expect(find.byKey(const Key('share-code')), findsOneWidget);
 
     app.engine.emitRoute(
@@ -406,7 +455,7 @@ void main() {
 
   testWidgets('one tap tests the speed of the link', (tester) async {
     final app = await Harness.start(tester);
-    await app.tap(find.text('Diagnostics'));
+    await app.tap(find.byTooltip('Settings'));
     const label = 'Link Speed Test (No Disk)';
     await app.tap(find.text(label));
     expect(app.engine.calls, isEmpty, reason: 'there is no other device');
@@ -417,52 +466,166 @@ void main() {
     expect(app.engine.calls, ['speedTest nearby abc']);
 
     await app.show([transfer(speedTest: true)]);
-    expect(find.text('Link speed test'), findsOneWidget);
-    expect(find.text(label), findsNothing);
+    expect(find.text('Link speed test'), findsOneWidget, reason: 'it opened');
     await app.show([
       transfer(speedTest: true, sending: false, phase: Phase.completed),
     ]);
     expect(statusLine('Tested  1.20 Gbps (150 MB/s)'), findsOneWidget);
-    expect(find.text('Open folder'), findsNothing, reason: 'nothing is saved');
+    expect(find.text('Open Folder'), findsNothing, reason: 'nothing is saved');
 
     app.engine.emitNearby([
       const Device(id: 'abc', name: 'Studio PC'),
       const Device(id: 'def', name: 'Tablet'),
     ]);
-    await app.settle();
+    await app.tap(find.byTooltip('Settings'));
     await app.tap(find.text(label));
     await app.tap(find.widgetWithText(MenuItemButton, 'Tablet'));
     expect(app.engine.calls.last, 'speedTest nearby def');
   });
 
-  testWidgets('a phone on the slow band is told what to do', (tester) async {
+  testWidgets('a device on the slow band is told what to do', (tester) async {
     final app = await Harness.start(tester);
     app.platform.wifi = const WifiView(frequencyMhz: 2437, megabits: 72);
-    await app.tap(find.text('Diagnostics'));
+    await app.show([transfer()]);
+    await app.tap(find.text('Speed Details'));
     expect(find.text('2.4 GHz, 72 Mbps link'), findsOneWidget);
     expect(find.textContaining('on 2.4 GHz Wi-Fi (~80 Mbps'), findsOneWidget);
-    await app.tap(find.text('Run Network Doctor'));
-    expect(find.text('No problems found.'), findsNothing);
-    expect(find.textContaining('USB Tethering'), findsNWidgets(2));
-
     app.platform.wifi = const WifiView(frequencyMhz: 5180, megabits: 866);
     await tester.pump(const Duration(seconds: 4));
     await app.settle();
     expect(find.textContaining('USB Tethering'), findsNothing);
+
+    app.platform.wifi = const WifiView(frequencyMhz: 2437, megabits: 72);
+    await app.tap(find.byTooltip('Settings'));
+    await app.tap(find.text('Run Network Doctor'));
+    expect(find.text('No problems found.'), findsNothing);
+    expect(find.textContaining('USB Tethering'), findsOneWidget);
   });
 
-  testWidgets('a blocked LAN and the slowest part are explained', (
+  testWidgets('each card names the way its files take', (tester) async {
+    final app = await Harness.start(tester);
+    Future<void> expectRoute(String text, TransferView view) async {
+      await app.show([view]);
+      await app.settle();
+      final pill = find.byKey(const Key('route'));
+      expect(tester.widget<Pill>(pill).text, text);
+    }
+
+    const internet = [NetworkView(name: 'Internet', bytesPerSec: 9000000)];
+    await expectRoute('Same Wi-Fi', transfer());
+    await expectRoute('Direct 5 GHz', transfer(directWifi: true));
+    await expectRoute(
+      'Bonded: Wi-Fi + USB (544 Mbps)',
+      transfer(
+        networks: const [
+          NetworkView(name: 'USB', bytesPerSec: 36000000),
+          NetworkView(name: 'Wi-Fi', bytesPerSec: 32000000),
+        ],
+      ),
+    );
+    await expectRoute(
+      'Direct Internet P2P',
+      transfer(route: RouteKind.quicDirect, networks: internet),
+    );
+    await expectRoute(
+      'India Relay',
+      transfer(
+        route: RouteKind.quicRelay,
+        path: 'QUIC Relay (India)',
+        networks: internet,
+      ),
+    );
+  });
+
+  testWidgets('a cable next to Wi-Fi shows that both will be used', (
     tester,
   ) async {
     final app = await Harness.start(tester);
-    await app.show([transfer(hint: 'The receiving disk is the limit.')]);
-    await app.tap(find.text('Diagnostics'));
-    expect(find.text('The receiving disk is the limit.'), findsOneWidget);
-    expect(find.byIcon(Icons.shield_outlined), findsNothing);
+    expect(app.engine.switches, {'cable': true, 'internet': false});
+    await app.settle();
+    expect(find.text('Bonded: Wi-Fi + USB active'), findsNothing);
+    // The model looks at real time, so this cannot wait for the timer.
+    app.model.links = const ['Wi-Fi', 'USB'];
+    await app.show(const []);
+    expect(find.text('Bonded: Wi-Fi + USB active'), findsOneWidget);
+    await app.tap(find.byKey(const Key('bond-cable')));
+    expect(app.engine.switches['cable'], false);
+    expect(find.text('Bonded: Wi-Fi + USB active'), findsNothing);
 
-    await app.show([transfer(hint: 'Allow Starlink.', lanBlocked: true)]);
-    expect(find.byIcon(Icons.shield_outlined), findsOneWidget);
-    expect(find.text('Allow Starlink.'), findsNWidgets(2));
+    await app.tap(find.byTooltip('Settings'));
+    await app.tap(find.byKey(const Key('bond-mobile-data')));
+    expect(app.engine.switches['internet'], true);
+  });
+
+  testWidgets('a copy the app had to make goes away once it is sent', (
+    tester,
+  ) async {
+    final app = await Harness.start(tester, size: phone);
+    app.platform.picked = const [
+      StagedItem.path('/cache/a', label: 'a', size: 1, isCopy: true),
+    ];
+    await app.tap(find.text('Files'));
+    await app.show([transfer(id: 's1')]);
+    expect(app.platform.calls, isNot(contains('release /cache/a')));
+    await app.show([transfer(id: 's1', phase: Phase.completed)]);
+    expect(app.platform.calls, contains('release /cache/a'));
+  });
+
+  testWidgets('a mode chosen in an older version no longer counts', (
+    tester,
+  ) async {
+    final app = await Harness.start(tester);
+    final store = SharedPreferencesAsyncPlatform.instance!;
+    await store.setString('mode', 'lan', const SharedPreferencesOptions());
+    final settings = await AppSettings.load(defaultName: 'x', defaultDir: 'y');
+    expect(settings.mode, Mode.auto);
+    expect(app.model.settings.mode, Mode.auto);
+  });
+
+  for (final size in [phone, desktop]) {
+    testWidgets('three places and the settings at ${size.width}', (
+      tester,
+    ) async {
+      final app = await Harness.start(tester, size: size);
+      final places = find.descendant(
+        of: find.byKey(const Key('destinations')),
+        matching: find.byType(Text),
+      );
+      final names = tester.widgetList<Text>(places).map((text) => text.data);
+      expect(names.toSet(), {'Send', 'Receive', 'Transfers'});
+      expect(find.byTooltip('Settings'), findsOneWidget);
+      // Send has no field for codes, and nowhere is a choice of protocols.
+      expect(find.byType(TextField), findsNothing);
+      for (final tab in ['Receive', 'Transfers', 'Send']) {
+        expect(find.textContaining('TCP'), findsNothing);
+        expect(find.textContaining('QUIC'), findsNothing);
+        expect(find.byType(SegmentedButton<Mode>), findsNothing);
+        expect(find.byType(DropdownButtonFormField<Mode>), findsNothing);
+        await app.openTab(tab);
+      }
+    });
+  }
+
+  testWidgets('codes are written the way they are shown', (tester) async {
+    final app = await Harness.start(tester, size: phone);
+    app.engine.owners['J97XRX'] = offers;
+    await app.openTab('Receive');
+    final field = find.byKey(const Key('code-field'));
+    for (final typed in ['j97xrx', 'J97 XRX', ' j97-xrx ']) {
+      await tester.enterText(field, typed);
+      await app.settle();
+      expect(tester.widget<TextField>(field).controller!.text, 'J97 XRX');
+      await tester.enterText(field, '');
+      await app.settle();
+    }
+    expect(app.engine.calls.where((call) => call == 'findCode J97XRX'), [
+      'findCode J97XRX',
+      'findCode J97XRX',
+      'findCode J97XRX',
+    ]);
+    const ticket = 'starlink1:abcDEF';
+    await tester.enterText(field, ticket);
+    expect(tester.widget<TextField>(field).controller!.text, ticket);
   });
 
   testWidgets('a phone offers a direct network', (tester) async {
@@ -481,7 +644,7 @@ void main() {
     await app.settle();
     expect(find.textContaining('Laptop is here'), findsOneWidget);
 
-    await app.tap(find.byKey(const Key('boost-stop')));
+    await app.tap(find.byKey(const Key('boost')));
     expect(app.platform.calls, contains('stopBoost'));
     expect(find.text('mq7x2abcde'), findsNothing);
   });
@@ -493,7 +656,7 @@ void main() {
     await app.show([transfer()]);
     expect(app.platform.calls, isNot(contains('useMobileData true')));
 
-    await app.openTab('More');
+    await app.tap(find.byTooltip('Settings'));
     await app.tap(find.byKey(const Key('bond-mobile-data')));
     expect(app.platform.calls, contains('useMobileData true'));
     app.platform.sink.add(const MobileNetworkChanged(432902426637));
@@ -508,7 +671,7 @@ void main() {
     final app = await Harness.start(tester);
     await app.tap(find.byTooltip('Settings'));
     await app.tap(find.byKey(const Key('relay-choice')));
-    await app.tap(find.text('Custom regional relay').last);
+    await app.tap(find.text('Custom Relay Server URL').last);
     final field = find.byKey(const Key('relay-url'));
     Future<void> enter(String text) async {
       await tester.enterText(field, text);
@@ -535,7 +698,10 @@ void main() {
       (phone, 1.0),
       (phone, 1.6),
       (const Size(320, 568), 1.0),
+      (const Size(360, 780), 1.0),
+      (const Size(390, 844), 1.0),
       (const Size(800, 600), 1.0),
+      (const Size(900, 700), 1.0),
       (const Size(900, 600), 1.3),
       (desktop, 1.0),
     ]) {
@@ -573,29 +739,23 @@ void main() {
         await app.show(all);
         app.model.stage(app.platform.picked);
         await app.settle();
-        if (size.width < 900) {
-          for (final tab in [
-            'Receive',
-            'Transfers',
-            'Clipboard',
-            'More',
-            'Send',
-          ]) {
-            await app.openTab(tab);
-            if (tab == 'Transfers') {
-              await app.tap(find.text('Show files').first);
-            }
-            if (tab == 'More') {
-              await app.tap(find.text('Diagnostics'));
-              await app.tap(find.text('Run Network Doctor'));
-            }
+        for (final tab in ['Receive', 'Transfers', 'Send']) {
+          await app.openTab(tab);
+          if (tab == 'Receive') {
+            await app.tap(find.text('Show My Receive Code'));
+            await app.tap(find.text('QR Code'));
           }
-        } else {
-          await app.tap(find.text('Diagnostics'));
-          await app.tap(find.byTooltip('Settings'));
-          await tester.tapAt(const Offset(4, 4));
-          await app.settle();
+          if (tab == 'Transfers') {
+            await app.tap(find.text('Show files').first);
+            await app.tap(find.text('Speed Details').first);
+          }
+          if (tab == 'Send') await app.tap(find.byKey(const Key('boost')));
+          expectNothingCutOff(tester, size);
         }
+        await app.tap(find.byTooltip('Settings'));
+        await app.tap(find.text('Advanced'));
+        await app.tap(find.text('Run Network Doctor'));
+        expectNothingCutOff(tester, size);
         for (final prompt in [
           transfer(phase: Phase.pairing, awaitingSas: true),
           transfer(phase: Phase.offering, awaitingAccept: true, fileCount: 40),

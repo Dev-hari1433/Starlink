@@ -29,6 +29,12 @@ TransferView transfer({
   bool speedTest = false,
   bool lanBlocked = false,
   String hint = '',
+  RouteKind route = RouteKind.lanTcp,
+  String path = 'LAN Kernel TCP · 4 lanes',
+  List<NetworkView> networks = const [
+    NetworkView(name: 'Wi-Fi', bytesPerSec: 154000000),
+  ],
+  bool directWifi = false,
 }) => TransferView(
   id: id,
   sending: sending,
@@ -37,8 +43,10 @@ TransferView transfer({
   canRetry: canRetry,
   peerId: phase == Phase.pairing ? null : 'peer-1',
   peerName: peerName,
-  route: RouteKind.lanTcp,
-  path: 'LAN Kernel TCP · 4 lanes',
+  route: route,
+  path: path,
+  networks: networks,
+  directWifi: directWifi,
   fromClipboard: fromClipboard,
   fileCount: fileCount,
   preview: preview,
@@ -252,6 +260,14 @@ class FakeEngine implements Engine {
   void setMobileNetwork({PlatformInt64? handle}) =>
       calls.add('setMobileNetwork $handle');
   @override
+  void bondInternet({required bool wanted}) => switches['internet'] = wanted;
+  @override
+  void setBonding({required bool wanted}) => switches['cable'] = wanted;
+  final switches = <String, bool>{};
+  List<String> networks = const ['Wi-Fi'];
+  @override
+  Future<List<String>> links() async => networks;
+  @override
   Future<DiskSpeed> measureDisk({required int mebibytes}) async =>
       const DiskSpeed(usual: 300, direct: 900);
   @override
@@ -311,6 +327,10 @@ class FakePlatform implements PlatformServices {
   Future<List<StagedItem>> pickFiles() async => picked;
   @override
   Future<List<StagedItem>> pickFolder() async => picked;
+  @override
+  Future<void> releaseCopy(String path) async => calls.add('release $path');
+  @override
+  bool get canPickSaveFolder => true;
   @override
   Future<String?> pickSaveFolder() async => '/new/folder';
   @override
@@ -442,6 +462,9 @@ class Harness {
   }
 
   Future<void> openTab(String label) => tap(
-    find.descendant(of: find.byType(NavigationBar), matching: find.text(label)),
+    find.descendant(
+      of: find.byKey(const Key('destinations')),
+      matching: find.text(label),
+    ),
   );
 }

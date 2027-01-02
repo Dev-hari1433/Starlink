@@ -14,8 +14,11 @@ import 'ticket.dart';
 /// People add several files in a row; the share follows when they pause.
 const shareDelay = Duration(milliseconds: 250);
 
+/// How often the networks are looked at while a screen shows them.
+const linkInterval = Duration(seconds: 3);
+
 /// How long this device waits for senders after the code was last asked for.
-const inboxTime = Duration(minutes: 15);
+const inboxTime = Duration(minutes: 10);
 
 /// How far the code that somebody entered here has led.
 enum CodeStep {
@@ -42,8 +45,8 @@ class CodeSearch {
       step == CodeStep.connecting;
 
   String get text => switch (step) {
-    CodeStep.searchNearby => 'Searching local Wi-Fi…',
-    CodeStep.searchInternet => 'Checking internet rendezvous…',
+    CodeStep.searchNearby => 'Searching on this Wi-Fi and the internet…',
+    CodeStep.searchInternet => 'Not on this Wi-Fi. Searching the internet…',
     CodeStep.connecting =>
       device == null ? 'Connecting…' : 'Found $device. Connecting…',
     CodeStep.compare => 'Connected. Verify the 4-digit code',
@@ -85,6 +88,7 @@ class AppModel extends ChangeNotifier {
       engine.watchCodes().listen(_onCodeNotice),
       platform.events.listen(_onPlatformEvent),
     ];
+    _applyBonding();
     unawaited(_loadTrusted());
   }
 
@@ -101,10 +105,15 @@ class AppModel extends ChangeNotifier {
 
   late final List<StreamSubscription<Object?>> _subscriptions;
   final _messages = StreamController<String>.broadcast();
+  final _started = StreamController<void>.broadcast();
   final _speeds = <String, List<int>>{};
 
   /// Files handed to a transfer that nobody has accepted yet.
   final _sent = <String, List<StagedItem>>{};
+
+  /// Copies the app had to make of files it cannot read in place, and the
+  /// transfers that still need each.
+  final _copies = <StagedItem, Set<String>>{};
 
   /// Shares that were replaced or taken back. They were never transfers.
   final _dropped = <String>{};
@@ -143,11 +152,23 @@ class AppModel extends ChangeNotifier {
   bool boosting = false;
   String? boostProblem;
   bool _mobileDataWanted = false;
+
+  /// The networks this device is on, such as `Wi-Fi` and `USB`.
+  List<String> links = const [];
+  WifiView? wifi;
+  Stopwatch? _sinceLinks;
   DoctorView? doctor;
   bool doctorRunning = false;
 
   /// Short notices for a snack bar.
   Stream<String> get messages => _messages.stream;
+
+  /// Files begin to move that nobody is choosing others next to.
+  Stream<void> get started => _started.stream;
+
+  /// A cable and Wi-Fi are both there to carry the next transfer together.
+  bool get hasBond =>
+      settings.bondCable && links.contains('USB') && links.contains('Wi-Fi');
 
   bool isTrusted(String? peerId) => trusted.any((peer) => peer.id == peerId);
   List<int> speedsOf(String id) => _speeds[id] ?? const [];
@@ -187,10 +208,53 @@ class AppModel extends ChangeNotifier {
         if (samples.length > speedSamples) samples.removeAt(0);
       }
       _announce(previous, transfer);
+      if (transfer.phase == Phase.transferring &&
+          !(previous?.isAuthorized ?? false) &&
+          staged.isEmpty) {
+        _started.add(null);
+      }
     }
+    if (next.any((transfer) => transfer.phase == Phase.transferring)) {
+      unawaited(refreshLinks());
+    }
+    _followCopies(reported);
     _updateMobileData();
     _updateActivity();
     notifyListeners();
+  }
+
+  void _useCopies(List<StagedItem> items, String transferId) {
+    for (final item in items) {
+      _copies[item]?.add(transferId);
+    }
+  }
+
+  void _followCopies(List<TransferView> reported) {
+    if (_copies.isEmpty) return;
+    for (final transfer in reported) {
+      if (transfer.phase == Phase.completed ||
+          transfer.phase == Phase.cancelled) {
+        _freeCopies(transfer.id);
+      }
+    }
+    _dropCopies();
+  }
+
+  void _freeCopies(String transferId) {
+    for (final users in _copies.values) {
+      users.remove(transferId);
+    }
+  }
+
+  /// Deletes every copy that nothing needs any more.
+  void _dropCopies() {
+    final open = share?.items ?? const <StagedItem>[];
+    _copies.removeWhere((item, users) {
+      final needed =
+          users.isNotEmpty || staged.contains(item) || open.contains(item);
+      if (!needed) unawaited(platform.releaseCopy(item.path!));
+      return !needed;
+    });
   }
 
   /// Once somebody has taken the share, its files are on their way.
@@ -329,11 +393,32 @@ class AppModel extends ChangeNotifier {
   /// Mobile data is kept awake only while files move.
   void _updateMobileData() {
     final wanted =
+        platform.hasMobileData &&
         settings.bondMobileData &&
         transfers.any((each) => each.isAuthorized && !each.isEnded);
     if (wanted == _mobileDataWanted) return;
     _mobileDataWanted = wanted;
     unawaited(platform.useMobileData(wanted));
+  }
+
+  /// Looks at the networks again, at most every [linkInterval].
+  Future<void> refreshLinks() async {
+    final since = _sinceLinks;
+    if (since != null && since.elapsed < linkInterval) return;
+    _sinceLinks = Stopwatch()..start();
+    final (names, link) = await (engine.links(), platform.wifiLink()).wait;
+    if (listEquals(names, links) && link == wifi) return;
+    links = names;
+    wifi = link;
+    notifyListeners();
+  }
+
+  /// Tells the engine what the switches say.
+  void _applyBonding() {
+    engine.setBonding(wanted: settings.bondCable);
+    if (platform.isDesktop) {
+      engine.bondInternet(wanted: settings.bondMobileData);
+    }
   }
 
   void _onPlatformEvent(PlatformEvent event) {
@@ -401,6 +486,7 @@ class AppModel extends ChangeNotifier {
       }
     } while (_shareAgain && !_disposed);
     _sharing = false;
+    _dropCopies();
     _updateActivity();
     notifyListeners();
   }
@@ -419,6 +505,8 @@ class AppModel extends ChangeNotifier {
           transferId: old,
           payloads: payloads,
         );
+        _freeCopies(old);
+        _useCopies(items, id);
         share = OpenShare(
           ShareOffer(
             transferId: id,
@@ -435,6 +523,7 @@ class AppModel extends ChangeNotifier {
       return;
     }
     share = OpenShare(await engine.share(payloads: payloads), items);
+    _useCopies(items, share!.offer.transferId);
   }
 
   void _dropShare() {
@@ -444,6 +533,7 @@ class AppModel extends ChangeNotifier {
     if (open == null) return;
     final id = open.offer.transferId;
     _dropped.add(id);
+    _freeCopies(id);
     try {
       engine
         ..cancel(transferId: id)
@@ -481,6 +571,9 @@ class AppModel extends ChangeNotifier {
   void stage(List<StagedItem> items) {
     if (items.isEmpty) return;
     staged = [...staged, ...items];
+    for (final item in items) {
+      if (item.isCopy) _copies.putIfAbsent(item, () => {});
+    }
     notifyListeners();
     final target = scannedTarget;
     target == null ? _shareSoon() : unawaited(_sendToFound(target));
@@ -528,16 +621,6 @@ class AppModel extends ChangeNotifier {
     item == null ? say('The clipboard is empty.') : stage([item]);
   });
 
-  /// Sends the clipboard to a device without any step in between.
-  Future<void> beamClipboard(Device device) => _guard(() async {
-    final item = await platform.readClipboard();
-    if (item == null) return say('The clipboard is empty.');
-    await engine.send(
-      payloads: [item.toPayload()],
-      target: Target(kind: TargetKind.nearby, value: device.id),
-    );
-  });
-
   Future<void> sendStaged(Target target) => _prepare(() async {
     if (staged.isEmpty) return say('Choose something to send first.');
     await _send(target);
@@ -551,6 +634,7 @@ class AppModel extends ChangeNotifier {
       target: target,
     );
     _sent[id] = items;
+    _useCopies(items, id);
     staged = [
       for (final item in staged)
         if (!items.any((sent) => identical(sent, item))) item,
@@ -638,6 +722,8 @@ class AppModel extends ChangeNotifier {
       case TransferAction.remove:
         _now(() {
           engine.forget(transferId: id);
+          _freeCopies(id);
+          _dropCopies();
           transfers = [
             for (final other in transfers)
               if (other.id != id) other,
@@ -698,7 +784,14 @@ class AppModel extends ChangeNotifier {
 
   Future<void> setBondMobileData(bool enabled) async {
     await settings.setBondMobileData(enabled);
+    _applyBonding();
     _updateMobileData();
+    notifyListeners();
+  }
+
+  Future<void> setBondCable(bool enabled) async {
+    await settings.setBondCable(enabled);
+    _applyBonding();
     notifyListeners();
   }
 
@@ -823,6 +916,7 @@ class AppModel extends ChangeNotifier {
       unawaited(subscription.cancel());
     }
     unawaited(_messages.close());
+    unawaited(_started.close());
     super.dispose();
   }
 }

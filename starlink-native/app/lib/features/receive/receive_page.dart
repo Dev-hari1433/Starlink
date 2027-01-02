@@ -1,26 +1,75 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_model.dart';
 import '../../core/theme.dart';
 import '../../core/ticket.dart';
-import 'code_card.dart';
-import 'prompts.dart';
-import 'scanner_page.dart';
+import '../home/home_shell.dart';
+import '../pairing/code_card.dart';
+import '../pairing/prompts.dart';
+import '../pairing/scanner_page.dart';
+
+/// The only place for codes of other devices, and this device's own code.
+class ReceivePage extends StatelessWidget {
+  const ReceivePage({super.key});
+
+  @override
+  Widget build(BuildContext context) => const Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      PageTitle('Receive'),
+      SideBySide(first: [_EnterCode()], second: [_MyCode()]),
+    ],
+  );
+}
+
+/// Writes codes the way they are shown: `j97xrx` → `J97 XRX`. Leaves a pasted
+/// ticket as it is.
+class CodeFormatter extends TextInputFormatter {
+  static final _code = RegExp(r'^[a-zA-Z0-9]{0,6}$');
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    String bare(String text) => text.replaceAll(RegExp(r'[\s-]'), '');
+    final typed = bare(newValue.text);
+    if (!_code.hasMatch(typed)) return newValue;
+    final code = typed.toUpperCase();
+    final text = code.length > 3
+        ? '${code.substring(0, 3)} ${code.substring(3)}'
+        : code;
+    final cursor = newValue.selection.end;
+    if (cursor < 0) return TextEditingValue(text: text);
+    // The cursor stays behind the same character.
+    final before = bare(newValue.text.substring(0, cursor)).length;
+    return TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(
+        offset: before > 3 ? before + 1 : before,
+      ),
+    );
+  }
+}
 
 /// Takes a code from another device, whether that device sends or receives,
 /// and whether files were chosen before or not.
-class ConnectPanel extends StatefulWidget {
-  const ConnectPanel({super.key});
+class _EnterCode extends StatefulWidget {
+  const _EnterCode();
 
   @override
-  State<ConnectPanel> createState() => _ConnectPanelState();
+  State<_EnterCode> createState() => _EnterCodeState();
 }
 
-class _ConnectPanelState extends State<ConnectPanel> {
+class _EnterCodeState extends State<_EnterCode> {
   final _input = TextEditingController();
   String? _error;
+
+  /// What the last search was for, so that six characters start only one.
+  String _searched = '';
 
   @override
   void dispose() {
@@ -28,9 +77,20 @@ class _ConnectPanelState extends State<ConnectPanel> {
     super.dispose();
   }
 
+  void _onChanged(String text) {
+    if (_error != null) setState(() => _error = null);
+    final code = text.replaceAll(' ', '');
+    if (code.length != 6) {
+      _searched = '';
+    } else if (code != _searched) {
+      unawaited(_connect(text));
+    }
+  }
+
   Future<void> _connect(String text) async {
     if (text.trim().isEmpty) return;
     final understood = ParsedTarget.parse(text) != null;
+    _searched = text.replaceAll(' ', '');
     setState(() {
       _error = understood
           ? null
@@ -49,55 +109,68 @@ class _ConnectPanelState extends State<ConnectPanel> {
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
     final text = Theme.of(context).textTheme;
+    final scheme = Theme.of(context).colorScheme;
     final search = model.search;
+    final staged = model.staged.length;
+    const mono = TextStyle(
+      fontFamily: monoFont,
+      fontSize: 32,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 2,
+    );
     return Panel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('Enter a code', style: text.titleMedium),
+          Text('Enter 6-Digit Code', style: text.titleMedium),
           const SizedBox(height: 4),
           Text(
-            model.staged.isEmpty
-                ? 'Receive files, or find a device to send to.'
-                : 'Send your chosen files, or receive others.',
+            staged == 0
+                ? 'The code on the other device. It works on the same Wi-Fi '
+                      'and from anywhere.'
+                : 'Your ${staged == 1 ? 'item goes' : '$staged items go'} to '
+                      'the device that shows this code, if it is waiting for '
+                      'files.',
             style: text.bodySmall,
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           TextField(
             key: const Key('code-field'),
             controller: _input,
             autocorrect: false,
             enableSuggestions: false,
+            textAlign: TextAlign.center,
             textCapitalization: TextCapitalization.characters,
             textInputAction: TextInputAction.go,
+            inputFormatters: [CodeFormatter()],
             onSubmitted: _connect,
-            onChanged: (_) {
-              if (_error != null) setState(() => _error = null);
-            },
+            onChanged: _onChanged,
+            style: mono,
             decoration: InputDecoration(
-              hintText: 'Code or ticket',
+              hintText: 'J97 XRX',
+              hintStyle: mono.copyWith(color: scheme.outline),
               errorText: _error,
               errorMaxLines: 2,
-              suffixIcon: IconButton(
-                tooltip: 'Connect',
-                onPressed: () => _connect(_input.text),
-                icon: const Icon(Icons.arrow_forward),
+              suffixIcon: Padding(
+                padding: const EdgeInsets.all(8),
+                child: IconButton.filled(
+                  tooltip: 'Connect',
+                  onPressed: () => _connect(_input.text),
+                  icon: Icon(Icons.arrow_forward, color: scheme.onPrimary),
+                ),
               ),
             ),
           ),
           if (search != null) ...[
-            const SizedBox(height: 8),
+            const SizedBox(height: 12),
             _SearchLine(search: search),
           ],
           if (model.platform.canScan) ...[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                onPressed: _scan,
-                icon: const Icon(Icons.qr_code_scanner, size: 18),
-                label: const Text('Scan a QR code'),
-              ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _scan,
+              icon: const Icon(Icons.qr_code_scanner, size: 18),
+              label: const Text('Scan QR'),
             ),
           ],
         ],
@@ -151,28 +224,15 @@ class _SearchLine extends StatelessWidget {
 }
 
 /// This device's own code, under which others send files to it.
-class ReceivePanel extends StatefulWidget {
-  const ReceivePanel({super.key, this.openAtOnce = false});
-
-  /// Shows the code without another tap.
-  final bool openAtOnce;
+class _MyCode extends StatefulWidget {
+  const _MyCode();
 
   @override
-  State<ReceivePanel> createState() => _ReceivePanelState();
+  State<_MyCode> createState() => _MyCodeState();
 }
 
-class _ReceivePanelState extends State<ReceivePanel> {
-  bool _started = false;
+class _MyCodeState extends State<_MyCode> {
   bool _showQr = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_started || !widget.openAtOnce) return;
-    _started = true;
-    final model = AppScope.of(context);
-    scheduleMicrotask(model.openInbox);
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -183,21 +243,25 @@ class _ReceivePanelState extends State<ReceivePanel> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('Receive', style: text.titleMedium),
-          const SizedBox(height: 12),
+          Text('Let others send to you', style: text.titleMedium),
+          const SizedBox(height: 4),
+          Text(
+            'They enter your code. You see what comes before you accept it.',
+            style: text.bodySmall,
+          ),
+          const SizedBox(height: 16),
           if (model.openingInbox)
             const BusyLine('Preparing your code…')
           else if (inbox == null)
-            FilledButton.icon(
+            FilledButton(
               onPressed: model.openInbox,
-              icon: const Icon(Icons.download, size: 18),
-              label: const Text('Show my code'),
+              child: const Text('Show My Receive Code'),
             )
           else ...[
             CodeCard(
               code: inbox.code,
               codeKey: const Key('inbox-code'),
-              hint: 'Enter this code on the sending device.',
+              hint: 'Enter this code on the sending device',
               ticket: inboxLink(inbox.ticket),
               onShowQr: () => setState(() => _showQr = !_showQr),
             ),

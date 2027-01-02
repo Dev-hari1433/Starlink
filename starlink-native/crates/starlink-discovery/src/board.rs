@@ -2,7 +2,7 @@
 //!
 //! The iroh project, whose public relays this app uses by default, also runs a
 //! public board for small signed records (pkarr). A code leads to a key pair
-//! through Argon2id; the board sees an entry of that unrelated-looking key, with
+//! through Argon2id; a board sees an entry of that unrelated-looking key, with
 //! encrypted content, and the IP address of whoever asks.
 
 use iroh_base::SecretKey;
@@ -14,8 +14,13 @@ use crate::{
     rendezvous::{CARD_LIFETIME, Listing, Secret, failed, read_short, unix_now},
 };
 
-/// The public board of the iroh project.
-pub const PUBLIC_BOARD: &str = "https://dns.iroh.link/pkarr";
+/// The public board of the iroh project, and two of the pkarr project, which
+/// other companies run elsewhere. A network that blocks one rarely blocks all.
+pub const PUBLIC_BOARDS: [&str; 3] = [
+    "https://dns.iroh.link/pkarr",
+    "https://pkarr.pubky.app",
+    "https://pkarr.pubky.org",
+];
 const RECORD: &str = "_starlink";
 /// Seconds. Only matters to DNS, which nobody uses here.
 const TTL: u32 = 30;
@@ -115,7 +120,9 @@ impl Board {
     /// First entry under a code, unless somebody else uses it right now.
     pub async fn claim(&self, secret: &Secret, listing: &Listing) -> Result<(), DiscoveryError> {
         let (existing, now) = self.read(secret).await?;
-        if existing.is_some() {
+        // An earlier attempt may have worked although its answer got lost.
+        let other = existing.filter(|found| found.ticket.endpoint_id != listing.ticket.endpoint_id);
+        if other.is_some() {
             return Err(DiscoveryError::CodeTaken);
         }
         let sealed = secret.seal(listing, now + CARD_LIFETIME.as_secs())?;
@@ -135,15 +142,24 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CodeKind, Listing, PUBLIC_BOARD, PairingCode, Rendezvous, Ticket};
+    use crate::{CodeKind, Listing, PUBLIC_BOARDS, PairingCode, Rendezvous, Ticket};
     use starlink_protocol::DeviceId;
 
     /// Talks to the real public board. Run it with `--ignored` on a machine
     /// with internet access.
     #[tokio::test]
     #[ignore = "needs the internet"]
-    async fn codes_travel_over_the_public_board() -> Result<(), Box<dyn std::error::Error>> {
-        let board = Rendezvous::new(None, Some(PUBLIC_BOARD))?;
+    async fn codes_travel_over_every_public_board() -> Result<(), Box<dyn std::error::Error>> {
+        for address in PUBLIC_BOARDS {
+            let board = Rendezvous::new(None, &[address])?;
+            travel(&board, address == PUBLIC_BOARDS[0])
+                .await
+                .map_err(|error| format!("{address}: {error}"))?;
+        }
+        Ok(())
+    }
+
+    async fn travel(board: &Rendezvous, is_fresh: bool) -> Result<(), Box<dyn std::error::Error>> {
         let code = PairingCode::random()?;
         let ticket = Ticket {
             endpoint_id: DeviceId([5; 32]),
@@ -162,13 +178,21 @@ mod tests {
         let found = board.find(&code).await?.ok_or("not found")?;
         assert_eq!(found.ticket.lan_addrs, listing.ticket.lan_addrs);
         assert_eq!(found.ticket.session_token, [0; 16]);
-        assert!(board.publish(&code, &listing).await.is_err(), "taken");
+        board.publish(&code, &listing).await?;
+        let mut other = listing.clone();
+        other.ticket.endpoint_id = DeviceId([6; 32]);
+        assert!(board.publish(&code, &other).await.is_err(), "taken");
         listing.ticket.relay_url = None;
         board.renew(&publication, &listing).await?;
-        let renewed = board.find(&code).await?.ok_or("not found")?;
-        assert_eq!(renewed.ticket.relay_url, None);
+        let renewed = board.find(&code).await?;
         board.withdraw(&publication).await?;
-        assert!(board.find(&code).await?.is_none());
+        let withdrawn = board.find(&code).await?;
+        // The boards of the pkarr project answer from a cache for a while. What
+        // is withdrawn there ends with its time at the latest.
+        if is_fresh {
+            assert_eq!(renewed.ok_or("not found")?.ticket.relay_url, None);
+            assert!(withdrawn.is_none());
+        }
         Ok(())
     }
 }

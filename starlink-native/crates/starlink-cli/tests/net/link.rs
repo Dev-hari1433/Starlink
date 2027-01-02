@@ -46,12 +46,13 @@ pub const USB: LinkProfile = LinkProfile {
     queue: Duration::from_millis(10),
 };
 
-/// Two networks that together carry 500 Mbit/s.
+/// Two networks that together carry 560 Mbit/s: what a Wi-Fi 5 laptop and a
+/// phone with USB 2 reach.
 pub const BOND_WIFI: LinkProfile = LinkProfile {
-    name: "Wi-Fi, 4 ms, 200 Mbit/s",
+    name: "Wi-Fi, 4 ms, 260 Mbit/s",
     rtt: Duration::from_millis(4),
     loss: 0.0,
-    megabits: 200.0,
+    megabits: 260.0,
     queue: Duration::from_millis(10),
 };
 pub const BOND_USB: LinkProfile = LinkProfile {

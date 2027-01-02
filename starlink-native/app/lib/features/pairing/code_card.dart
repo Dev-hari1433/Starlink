@@ -26,33 +26,41 @@ class CodeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
-    final scheme = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
     final code = this.code;
-    final (icon, reach) = switch (code == null ? null : model.reachOf(code)) {
-      CodeReach.anywhere => (Icons.public, 'Works from anywhere'),
-      CodeReach.publishing => (
-        Icons.wifi,
-        'Works on this Wi-Fi. Opening it to the internet…',
+    const ink = Color(0xFFFFFFFF);
+    const soft = Color(0xFFC7C7CC);
+    final (dot, reach) = switch (code == null ? null : model.reachOf(code)) {
+      CodeReach.anywhere => (
+        const Color(0xFF34D399),
+        'Ready on Same Wi-Fi & Anywhere',
       ),
-      CodeReach.localNetwork ||
-      null => (Icons.wifi, 'Works on the same network only'),
+      CodeReach.localNetwork => (soft, 'Same Wi-Fi only (offline)'),
+      CodeReach.publishing || null => (
+        const Color(0xFFF5B84A),
+        'Ready on Same Wi-Fi. Opening to anywhere…',
+      ),
     };
+    final button = OutlinedButton.styleFrom(
+      foregroundColor: ink,
+      backgroundColor: Colors.transparent,
+      side: const BorderSide(color: Color(0x66FFFFFF)),
+    );
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: scheme.primaryContainer,
-        borderRadius: BorderRadius.circular(12),
+        color: Tones.of(context).code,
+        borderRadius: BorderRadius.circular(20),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
             code == null ? 'Scan the QR code on the other device.' : hint,
-            style: text.bodySmall?.copyWith(color: scheme.onPrimaryContainer),
+            style: text.bodySmall?.copyWith(color: soft),
           ),
           if (code != null) ...[
-            const SizedBox(height: 4),
+            const SizedBox(height: 8),
             FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerLeft,
@@ -60,47 +68,52 @@ class CodeCard extends StatelessWidget {
                 formatCode(code),
                 key: codeKey,
                 semanticsLabel: 'Code ${code.split('').join(' ')}',
-                style: TextStyle(
-                  fontSize: 34,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 4,
-                  color: scheme.onPrimaryContainer,
+                style: const TextStyle(
+                  fontFamily: monoFont,
+                  fontSize: 46,
+                  height: 1.1,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 2,
+                  color: ink,
                 ),
               ),
             ),
-            const SizedBox(height: 4),
+            const SizedBox(height: 10),
             Row(
               children: [
-                Icon(icon, size: 16, color: scheme.onPrimaryContainer),
-                const SizedBox(width: 6),
+                Dot(dot),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     reach,
                     style: text.bodySmall?.copyWith(
-                      color: scheme.onPrimaryContainer,
+                      color: ink,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
               ],
             ),
           ],
-          const SizedBox(height: 10),
+          const SizedBox(height: 16),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
               OutlinedButton.icon(
+                style: button,
                 onPressed: onShowQr,
                 icon: const Icon(Icons.qr_code_2, size: 18),
-                label: const Text('QR code'),
+                label: const Text('QR Code'),
               ),
               OutlinedButton.icon(
+                style: button,
                 onPressed: () async {
                   await model.platform.copyText(code ?? ticket);
                   model.say(code == null ? 'Ticket copied.' : 'Code copied.');
                 },
                 icon: const Icon(Icons.copy, size: 18),
-                label: Text(code == null ? 'Copy ticket' : 'Copy code'),
+                label: Text(code == null ? 'Copy Ticket' : 'Copy Code'),
               ),
             ],
           ),

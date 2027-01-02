@@ -228,6 +228,11 @@ const ALIVE: Duration = Duration::from_millis(600);
 const RATE_WINDOW: f64 = 1.0;
 const RATE_SAMPLE: Duration = Duration::from_millis(200);
 
+/// At most this many blocks are sent twice because their lane is stuck...
+const TAIL_BLOCKS: usize = 4;
+/// ...and not before they took this long.
+const TAIL_STALL: Duration = Duration::from_millis(400);
+
 #[derive(Debug)]
 struct Load {
     /// Blocks that the other side has not confirmed, with their size.
@@ -416,6 +421,29 @@ impl Scheduler {
             if sooner && !load.under_way.is_empty() {
                 blocks.extend(load.under_way.keys().copied());
             }
+        }
+        blocks.retain(|index| self.hedged.insert(*index));
+        blocks.sort_unstable();
+        blocks
+    }
+
+    /// At the very end, when every block is under way: those that one stuck
+    /// lane holds up while the others have nothing left to do, each of them
+    /// once. The first copy to arrive counts.
+    pub fn stalled(&mut self, now: Instant) -> Vec<u32> {
+        let under_way: usize = self.paths.values().map(|load| load.under_way.len()).sum();
+        if under_way > TAIL_BLOCKS {
+            return Vec::new();
+        }
+        let mut blocks = Vec::new();
+        for load in self.paths.values() {
+            // On a slow network, every block takes long.
+            let usual = Duration::from_secs_f64((load.eta(0).unwrap_or_default() * 2.0).min(60.0));
+            let limit = usual.max(TAIL_STALL);
+            let late = load.under_way.iter().filter(|(_, (since, _))| {
+                load.last_answer.is_some() && now.saturating_duration_since(*since) > limit
+            });
+            blocks.extend(late.map(|(index, _)| *index));
         }
         blocks.retain(|index| self.hedged.insert(*index));
         blocks.sort_unstable();

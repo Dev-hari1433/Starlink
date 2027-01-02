@@ -101,6 +101,9 @@ class DesktopPlatform extends SharedPlatform {
   }
 
   @override
+  bool get canPickSaveFolder => true;
+
+  @override
   Future<String?> pickSaveFolder() =>
       selector.getDirectoryPath(confirmButtonText: 'Save here');
 

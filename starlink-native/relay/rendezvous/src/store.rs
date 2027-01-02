@@ -7,7 +7,7 @@ use std::{
 use axum::body::Bytes;
 
 /// How long a card stays without being renewed.
-pub const TTL: Duration = Duration::from_secs(5 * 60);
+pub const TTL: Duration = Duration::from_secs(10 * 60);
 /// Far more than an encrypted ticket needs.
 pub const MAX_CARD: usize = 2048;
 /// Keeps the whole service below about 100 MB.

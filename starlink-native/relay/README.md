@@ -29,29 +29,20 @@ You need a domain name and a server with Ubuntu 22.04 or later.
 2. **Point a name to it.** Add an `A` record such as `relay.example.com` with the
    server's address.
 3. **Open the ports** TCP 80, 443, 8443 and UDP 7842 in the provider's firewall.
-   Oracle's Ubuntu images have a second firewall inside the server:
+4. **Run one command** on the server:
 
    ```sh
-   sudo iptables -I INPUT -p tcp -m multiport --dports 80,443,8443 -j ACCEPT
-   sudo iptables -I INPUT -p udp --dport 7842 -j ACCEPT
-   sudo netfilter-persistent save
+   git clone https://github.com/Dev-hari1433/Starlink.git
+   sudo Starlink/starlink-native/relay/iroh-relay/deploy-india-relay.sh relay.example.com
    ```
 
-4. **Install Docker** ([instructions](https://docs.docker.com/engine/install/ubuntu/))
-   and copy `starlink-native` to the server.
-5. **Start it.**
-
-   ```sh
-   cd starlink-native/relay/iroh-relay
-   sudo sh tune-linux-bbr.sh      # once: BBR, fair queueing, 16 MiB buffers
-   cp .env.example .env           # write your domain into it
-   sudo docker compose up --build --detach
-   ```
-
-   The first start takes a few minutes, mostly to compile the code service.
-6. **Use it on every device.** In the app: Settings, Relay, Custom, and enter
-   `relay.example.com`. On the command line: `--relay relay.example.com`. Codes
-   work from anywhere only between devices that use the same relay.
+   It installs Docker, tunes the network (BBR, fair queueing, 16 MiB buffers),
+   opens the firewall inside the server, gets the certificate, starts everything
+   and checks that the relay answers. The first time takes a few minutes, mostly
+   to compile the code service. Run it again to update.
+5. **Use it on every device.** In the app: Settings, Relay server, Custom Relay
+   Server URL, and enter `relay.example.com`. On the command line:
+   `--relay relay.example.com`. Use the same relay on both devices.
 
 To make it the default of your own builds, set `STARLINK_DEFAULT_RELAY_URL` to
 `https://relay.example.com` when you compile.
@@ -61,7 +52,7 @@ To make it the default of your own builds, set `STARLINK_DEFAULT_RELAY_URL` to
 ```sh
 sudo docker compose logs --follow                      # what is going on
 curl -s http://127.0.0.1:9090/metrics                  # on the server: traffic
-sudo docker compose pull && sudo docker compose up --build --detach   # update
+sudo docker compose pull && sudo ./deploy-india-relay.sh relay.example.com   # update
 ```
 
 Anyone who knows the address can use the relay, as with the public ones. Set
@@ -76,7 +67,7 @@ certificate it makes itself, and tests every part. GitHub runs it, too.
 
 The sharing device derives a name and a key from the code with Argon2id,
 encrypts its addresses with the key, and stores the result under the name.
-`rendezvous` keeps it in memory for 5 minutes at most, writes nothing to disk,
+`rendezvous` keeps it in memory for 10 minutes at most, writes nothing to disk,
 and limits how often one network may ask. Somebody who guesses a code finds
 only addresses: a transfer still starts only after both people have compared
 the 4-digit verification code.

@@ -12,15 +12,18 @@ use crate::StorageError;
 /// Smallest slab, and the unit in which the budget is counted.
 const UNIT: usize = MIN_BLOCK_SIZE;
 /// Slab sizes, one for each block size in use.
-const SIZES: [usize; 2] = [MIN_BLOCK_SIZE, BLOCK_SIZE];
+const SIZES: [usize; 3] = [MIN_BLOCK_SIZE, PHONE_BLOCK_SIZE, BLOCK_SIZE];
+/// Large enough that a fast Wi-Fi lane is rarely between two blocks, and small
+/// enough that the last ones do not keep it busy for long.
+const PHONE_BLOCK_SIZE: usize = 2 * UNIT;
 
 /// How much payload memory a device may have in flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryProfile {
-    /// 64 MiB: 16 slabs of 4 MiB, or 64 of 1 MiB when a phone takes part.
+    /// 64 MiB: 16 slabs of 4 MiB, or 32 of 2 MiB when a phone takes part.
     #[default]
     Desktop,
-    /// 32 MiB: 32 slabs of 1 MiB, enough to keep receiving through a write
+    /// 32 MiB: 16 slabs of 2 MiB, enough to keep receiving through a write
     /// spike of slow flash storage.
     Mobile,
 }
@@ -38,7 +41,7 @@ impl MemoryProfile {
     pub fn block_size(self) -> u32 {
         match self {
             Self::Desktop => BLOCK_SIZE as u32,
-            Self::Mobile => MIN_BLOCK_SIZE as u32,
+            Self::Mobile => PHONE_BLOCK_SIZE as u32,
         }
     }
 }
@@ -108,7 +111,10 @@ impl SlabPool {
 
     /// Waits for a free slab and sizes it to `len` bytes (at most 4 MiB).
     pub async fn acquire(&self, len: usize) -> Result<Slab, StorageError> {
-        let class = usize::from(len > SIZES[0]);
+        let class = SIZES
+            .iter()
+            .position(|size| len <= *size)
+            .unwrap_or(SIZES.len() - 1);
         let units = SIZES[class] / UNIT;
         let permit = self
             .permits
@@ -220,7 +226,7 @@ mod tests {
     #[tokio::test]
     async fn slab_sizes_share_one_budget() -> Result<(), StorageError> {
         let pool = SlabPool::new(MemoryProfile::Desktop);
-        for len in [BLOCK_SIZE, MIN_BLOCK_SIZE, BLOCK_SIZE] {
+        for len in [BLOCK_SIZE, MIN_BLOCK_SIZE, PHONE_BLOCK_SIZE, BLOCK_SIZE] {
             let count = pool.stats().capacity_bytes as usize / len;
             let mut held = Vec::new();
             for _ in 0..count {

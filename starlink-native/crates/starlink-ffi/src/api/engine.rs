@@ -132,6 +132,28 @@ impl Engine {
         self.node.set_extra_network(network);
     }
 
+    /// Lets a computer use a second way into the internet, such as a tethered
+    /// phone next to Wi-Fi, whenever it has one.
+    #[frb(sync)]
+    pub fn bond_internet(&self, wanted: bool) {
+        self.node.bond_internet(wanted);
+    }
+
+    /// Whether Wi-Fi and a cable may carry a transfer together.
+    #[frb(sync)]
+    pub fn set_bonding(&self, wanted: bool) {
+        self.node.set_bonding(wanted);
+    }
+
+    /// The networks this device is on right now, such as `Wi-Fi` and `USB`.
+    pub async fn links(&self) -> Vec<String> {
+        let links = self.with(|_| async {
+            let links = tokio::task::spawn_blocking(starlink_core::links).await?;
+            Ok(links.into_iter().map(ToOwned::to_owned).collect())
+        });
+        links.await.unwrap_or_default()
+    }
+
     /// Writes `mebibytes` into the save folder and removes them again.
     pub async fn measure_disk(&self, mebibytes: u32) -> Result<DiskSpeed> {
         self.with(move |node| async move {

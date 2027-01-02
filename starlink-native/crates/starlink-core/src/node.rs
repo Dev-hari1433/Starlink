@@ -10,7 +10,8 @@ use std::{
 use starlink_discovery::{
     CodeKind, Discovery, DiscoveryEvent, DiscoveryOptions, NearbyPeer, PairingCode, Rendezvous,
     Ticket,
-    nic::{describe, is_private_address},
+    nic::{describe, is_private_address, second_internet},
+    steady_wifi,
 };
 use starlink_protocol::{
     BlockBitSet, ControlFrame, DeviceId, DeviceIdentity, Digest, Intent, TransferId,
@@ -25,7 +26,7 @@ use starlink_transport::{
     AuthenticatedSession, ExtraNetwork, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RouterConfig,
     TransportError, TransportKind, TransportMode, TransportRouter,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -38,7 +39,7 @@ use crate::{
     link::Link,
     receive,
     send::{self, SendState},
-    telemetry::{self, MOBILE_DATA, USB_CABLE},
+    telemetry::{self, MOBILE_DATA, SECOND_INTERNET, USB_CABLE},
     transfer::{Joining, Question, Route, SessionEnd, Transfer, Work, lock},
 };
 
@@ -61,10 +62,14 @@ const MAX_FASTER_RETRY_DELAY: Duration = Duration::from_secs(20);
 const BOND_FIRST_LOOK: Duration = Duration::from_millis(50);
 const CABLE_LOOK: Duration = Duration::from_secs(2);
 const BOND_LOOK: Duration = Duration::from_secs(1);
+/// How often to look for a second way into the internet.
+const INTERNET_LOOK: Duration = Duration::from_secs(5);
 /// How long the side that was dialed waits before it tries a second network.
 const HEAD_START: Duration = Duration::from_millis(2500);
 /// How often to check whether a cable or a network came or went.
 const NETWORK_CHECK: Duration = Duration::from_secs(2);
+/// How often a second network looks whether the transfer is ready for it.
+const EXTRA_LOOK: Duration = Duration::from_millis(200);
 /// Strangers waiting for a decision at the same time.
 const MAX_UNCONFIRMED: usize = 8;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -87,17 +92,24 @@ pub(crate) struct Inner {
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
     pub shares: Mutex<Shares>,
     pub tasks: TaskTracker,
+    /// A transfer was added.
+    started: Notify,
     /// Where this device can be reached.
     pub networks: watch::Sender<Networks>,
     /// A network to use next to the default one, such as mobile data.
     extra: watch::Sender<Option<ExtraNetwork>>,
+    /// Whether to look for [`Self::extra`] among the adapters.
+    bond_internet: watch::Sender<bool>,
     #[cfg(feature = "fault-injection")]
     corrupted: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "fault-injection")]
+    stalled: std::sync::atomic::AtomicBool,
 }
 
 /// What the user may change while the node runs.
 struct Settings {
     mode: TransportMode,
+    bonding: bool,
     download_dir: PathBuf,
 }
 
@@ -182,6 +194,7 @@ impl StarlinkNode {
             shutdown: CancellationToken::new(),
             settings: Mutex::new(Settings {
                 mode: config.mode,
+                bonding: config.bonding,
                 download_dir: config.download_dir.clone(),
             }),
             telemetry: broadcast::Sender::new(EVENT_BACKLOG),
@@ -193,10 +206,14 @@ impl StarlinkNode {
             transfers: Mutex::default(),
             shares: Mutex::default(),
             tasks: TaskTracker::new(),
+            started: Notify::new(),
             networks: watch::Sender::default(),
             extra: watch::Sender::default(),
+            bond_internet: watch::Sender::default(),
             #[cfg(feature = "fault-injection")]
             corrupted: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            stalled: std::sync::atomic::AtomicBool::new(false),
             config,
         });
         inner.advertise();
@@ -206,6 +223,13 @@ impl StarlinkNode {
         });
         inner.tasks.spawn(watch_networks(inner.clone()));
         inner.tasks.spawn(telemetry::run(inner.clone()));
+        let watched = inner.clone();
+        inner.tasks.spawn(async move {
+            tokio::select! {
+                () = watched.shutdown.cancelled() => {}
+                () = watched.watch_internet() => {}
+            }
+        });
         inner.tasks.spawn(accept_loop(inner.clone(), incoming));
         if let Some(discovery) = &inner.discovery {
             inner
@@ -244,14 +268,22 @@ impl StarlinkNode {
         self.inner.mode()
     }
 
+    /// Whether several local networks, such as Wi-Fi and a cable, may carry a
+    /// transfer together. Counts for connections made from now on.
+    pub fn set_bonding(&self, wanted: bool) {
+        lock(&self.inner.settings).bonding = wanted;
+    }
+
     /// A network to use next to the default one for transfers across the
     /// internet, such as mobile data next to Wi-Fi. `None` ends that.
     pub fn set_extra_network(&self, network: Option<ExtraNetwork>) {
-        self.inner.extra.send_if_modified(|known| {
-            let changed = *known != network;
-            *known = network;
-            changed
-        });
+        self.inner.set_extra(network);
+    }
+
+    /// Uses a second way into the internet next to the default one, such as a
+    /// tethered phone next to Wi-Fi, whenever this computer has one.
+    pub fn bond_internet(&self, wanted: bool) {
+        self.inner.bond_internet.send_replace(wanted);
     }
 
     /// Folder for transfers accepted from now on.
@@ -684,6 +716,15 @@ impl Inner {
         }
     }
 
+    #[cfg(feature = "fault-injection")]
+    pub async fn maybe_stall(&self, index: u32) {
+        if self.config.stall_block_once == Some(index)
+            && !self.stalled.swap(true, Ordering::Relaxed)
+        {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        }
+    }
+
     pub fn all_transfers(&self) -> Vec<Arc<Transfer>> {
         lock(&self.transfers).values().cloned().collect()
     }
@@ -732,6 +773,7 @@ impl Inner {
             transfer.stats.file_count.store(files, Ordering::Relaxed);
         }
         lock(&self.transfers).insert(id, transfer.clone());
+        self.started.notify_one();
         transfer
     }
 
@@ -994,6 +1036,8 @@ impl Inner {
         if let Err(end) = prepared.await {
             return end;
         }
+        // Until this connection ends.
+        let _steady = tokio::task::spawn_blocking(steady_wifi).await;
         match work {
             Work::Receive(slot) => receive::run(self, transfer, slot, link).await,
             Work::Send(state) => {
@@ -1076,6 +1120,10 @@ impl Inner {
         let mut networks = self.router.lan_networks();
         networks.truncate(MAX_DIAL_ADDRS);
         networks
+    }
+
+    fn may_bond(&self) -> bool {
+        lock(&self.settings).bonding
     }
 
     /// Adds every other network that joins both devices to a running transfer,
@@ -1181,8 +1229,38 @@ impl Inner {
         }
     }
 
+    /// Follows the adapters of a computer while [`StarlinkNode::bond_internet`]
+    /// is on. Never returns.
+    async fn watch_internet(&self) {
+        let mut wanted = self.bond_internet.subscribe();
+        loop {
+            if wanted.wait_for(|wanted| *wanted).await.is_err() {
+                return std::future::pending().await;
+            }
+            let found = tokio::task::spawn_blocking(second_internet).await;
+            let network = found.ok().flatten().map(ExtraNetwork::Address);
+            self.set_extra(network);
+            tokio::select! {
+                _ = wanted.changed() => self.set_extra(None),
+                () = tokio::time::sleep(INTERNET_LOOK) => {}
+            }
+        }
+    }
+
+    fn set_extra(&self, network: Option<ExtraNetwork>) {
+        self.extra.send_if_modified(|known| {
+            let changed = *known != network;
+            *known = network;
+            changed
+        });
+    }
+
     async fn use_extra(&self, network: ExtraNetwork, transfer: &Transfer, device: DeviceId) {
         let is_test = matches!(network, ExtraNetwork::Adapter(_));
+        let kind = match network {
+            ExtraNetwork::Address(_) => BondNetwork::SecondInternet,
+            _ => BondNetwork::MobileData,
+        };
         let endpoint = match self.router.extra(network).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
@@ -1191,12 +1269,9 @@ impl Inner {
             }
         };
         let mut delay = BOND_LOOK;
+        let mut pause = EXTRA_LOOK;
         loop {
-            tokio::time::sleep(delay).await;
-            if let Err(error) = endpoint.tie() {
-                tracing::debug!(%error, "the second network is gone");
-                return;
-            }
+            tokio::time::sleep(pause).await;
             let paths = transfer.paths();
             let [main] = paths.as_slice() else { continue };
             // Mobile data cannot speed up what stays inside one building.
@@ -1212,6 +1287,10 @@ impl Inner {
             {
                 continue;
             }
+            if let Err(error) = endpoint.tie() {
+                tracing::debug!(%error, "the second network is gone");
+                return;
+            }
             let peer = PeerAddr {
                 device_id: Some(device),
                 lan_addrs: Vec::new(),
@@ -1219,9 +1298,10 @@ impl Inner {
                 relay_url: networks.relay_url,
             };
             match self.router.connect_extra(&endpoint, &peer).await {
-                Ok(session) => join(transfer, Link::new(session), BondNetwork::MobileData).await,
+                Ok(session) => join(transfer, Link::new(session), kind).await,
                 Err(error) => tracing::debug!(%error, "the second network does not work"),
             }
+            pause = delay;
             delay = (delay * 2).min(MAX_FASTER_RETRY_DELAY);
         }
     }
@@ -1232,7 +1312,7 @@ impl Inner {
     /// does this; the other one takes what comes.
     async fn find_faster(&self, transfer: &Transfer, device: DeviceId, path: PathInfo) -> Link {
         if path.kind == TransportKind::LanTcp {
-            if self.config.bonding && self.mode() != TransportMode::QuicOnly {
+            if self.may_bond() && self.mode() != TransportMode::QuicOnly {
                 tokio::join!(
                     self.bond_networks(transfer, device),
                     self.bond_cable(transfer, device)
@@ -1506,6 +1586,7 @@ fn name_of(network: BondNetwork) -> Option<&'static str> {
         BondNetwork::Lan => None,
         BondNetwork::Cable => Some(USB_CABLE),
         BondNetwork::MobileData => Some(MOBILE_DATA),
+        BondNetwork::SecondInternet => Some(SECOND_INTERNET),
     }
 }
 
@@ -1514,6 +1595,7 @@ async fn watch_networks(node: Arc<Inner>) {
         tokio::select! {
             () = node.shutdown.cancelled() => return,
             () = tokio::time::sleep(NETWORK_CHECK) => {}
+            () = node.started.notified() => {}
         }
         if lock(&node.transfers).is_empty() {
             continue;
@@ -1664,6 +1746,10 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
         Intent::Assist { transfer_id } | Intent::Bond { transfer_id, .. } => {
             let bond = match intent {
                 Intent::Bond { network, .. } => {
+                    let is_local = matches!(network, BondNetwork::Lan | BondNetwork::Cable);
+                    if is_local && !node.may_bond() {
+                        return;
+                    }
                     link.network = name_of(network);
                     true
                 }

@@ -9,7 +9,7 @@ pub enum RuntimeProfile {
     /// 64 MiB of slabs in blocks of 4 MiB, 8 I/O threads, one network thread per core.
     #[default]
     Desktop,
-    /// 32 MiB of slabs in blocks of 1 MiB, 4 I/O threads, 2 network threads,
+    /// 32 MiB of slabs in blocks of 2 MiB, 4 I/O threads, 2 network threads,
     /// smaller QUIC windows, and files written strictly from start to end.
     /// Keeps the engine far below the limits phones put on background work.
     Mobile,

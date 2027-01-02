@@ -1,8 +1,9 @@
 // The whole app on a real system: its screens, the native code and the engine.
 //   flutter test integration_test -d linux      (or windows, macos, a phone)
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -41,17 +42,20 @@ void main() {
 
   testWidgets('another device sends a file to this app', (tester) async {
     await app.main(const []);
-    // Phones have a tab for it, computers a button.
-    await _until(tester, find.text('Receive'));
-    final bar = find.byType(NavigationBar);
+    final places = find.byKey(const Key('destinations'));
+    await _until(tester, places);
     await _tap(
       tester,
-      bar.evaluate().isEmpty
-          ? find.text('Show my code')
-          : find.descendant(of: bar, matching: find.text('Receive')),
+      find.descendant(of: places, matching: find.text('Receive')),
     );
-    await _until(tester, find.text('QR code'));
-    await _tap(tester, find.text('QR code'));
+    await _until(tester, find.text('Show My Receive Code'));
+    await _tap(tester, find.text('Show My Receive Code'));
+    await _until(tester, find.text('QR Code'));
+    // Not on a developer's computer, which may be offline.
+    if (Platform.isAndroid || Platform.isWindows) {
+      await _until(tester, find.text('Ready on Same Wi-Fi & Anywhere'));
+    }
+    await _tap(tester, find.text('QR Code'));
     await _until(tester, find.byType(TicketQr));
     final link = tester.widget<TicketQr>(find.byType(TicketQr)).data;
 
@@ -87,7 +91,7 @@ void main() {
     while (find.text('Accept').evaluate().isNotEmpty) {
       await tester.pump(const Duration(milliseconds: 100));
     }
-    await tester.tap(find.text('Transfers').last);
+    // The app goes to the transfers by itself.
     await _until(tester, find.textContaining('Received', findRichText: true));
 
     final paths = await peer.watchTransfers().firstWhere(
@@ -96,6 +100,65 @@ void main() {
     expect(paths.single.verifiedBytes, content.length);
     await peer.shutdown();
   });
+
+  // What people pick on a phone must not take its storage a second time.
+  testWidgets('a picked file is sent from where it is', (tester) async {
+    const native = MethodChannel('app.starlink/native');
+    const folder = '/storage/emulated/0/Download/Starlink';
+    final received = Directory(folder)
+        .listSync()
+        .whereType<File>()
+        .firstWhere((file) => file.path.contains('holiday'));
+    final picked = await native.invokeMapMethod<String, Object?>(
+      'mediaAddress',
+      received.path,
+    );
+    expect(picked!['path'], startsWith('content://'));
+    expect(picked['copy'], false);
+    expect(picked['size'], received.lengthSync());
+
+    final temporary = await getTemporaryDirectory();
+    final root = await temporary.createTemp('pair');
+    addTearDown(() => root.delete(recursive: true));
+    Future<Engine> start(String name) => Engine.start(
+      config: EngineConfig(
+        deviceName: name,
+        stateDir: '${root.path}/$name',
+        downloadDir: '${root.path}/$name-files',
+        mode: Mode.auto,
+        internet: false,
+        discovery: false,
+      ),
+    );
+    final sender = await start('sender');
+    final receiver = await start('receiver');
+    final inbox = await receiver.openInbox();
+    final done = receiver
+        .watchTransfers()
+        .map((views) => views.firstOrNull)
+        .map((view) {
+          if (view?.awaitingAccept ?? false) {
+            receiver.accept(transferId: view!.id);
+          }
+          return view;
+        })
+        .firstWhere((view) => view?.phase == Phase.completed)
+        .timeout(const Duration(minutes: 1));
+    await sender.send(
+      payloads: [
+        Payload(path: picked['path']! as String, name: '', data: Uint8List(0)),
+      ],
+      target: Target(kind: TargetKind.ticket, value: inbox.ticket),
+    );
+    final saved = File((await done)!.savedPaths.single);
+    expect(
+      listEquals(await saved.readAsBytes(), await received.readAsBytes()),
+      isTrue,
+    );
+    expect(Directory('${temporary.path}/outgoing').existsSync(), isFalse);
+    await sender.shutdown();
+    await receiver.shutdown();
+  }, skip: !Platform.isAndroid);
 
   // Writing through a path in Android's shared storage is slow. The engine must
   // really get around that on a real system.

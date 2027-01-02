@@ -34,10 +34,11 @@ pub use fsm::TransferState;
 pub use node::{SPEED_TEST_BYTES, StarlinkNode};
 pub use profile::RuntimeProfile;
 pub use profiler::LAN_BLOCKED_HINT;
-pub use starlink_discovery::{CodeKind, WifiLink, nic::AdapterKind, wifi_link};
+pub use starlink_discovery::{CodeKind, WifiLink, nic::AdapterKind, nic::links, wifi_link};
 pub use starlink_protocol::ContentKind;
 pub use starlink_storage::{
-    PayloadSource, SlabPoolStats, TrustedPeer, WriteSpeed, set_direct_opener,
+    Document, DocumentAccess, PayloadSource, SlabPoolStats, TrustedPeer, WriteSpeed,
+    set_direct_opener, set_document_access,
 };
 pub use starlink_transport::{ExtraNetwork, NatMapping, RelayPolicy, TransportKind, TransportMode};
 pub use telemetry::{PathTelemetry, TelemetryEvent};

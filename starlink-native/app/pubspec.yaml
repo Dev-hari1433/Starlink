@@ -39,3 +39,21 @@ flutter:
   uses-material-design: true
   assets:
     - assets/tray.png
+    - assets/fonts/MonaSans-OFL.txt
+    - assets/fonts/GeistMono-OFL.txt
+  fonts:
+    - family: MonaSans
+      fonts:
+        - asset: assets/fonts/MonaSans-400.ttf
+        - asset: assets/fonts/MonaSans-500.ttf
+          weight: 500
+        - asset: assets/fonts/MonaSans-600.ttf
+          weight: 600
+        - asset: assets/fonts/MonaSans-700.ttf
+          weight: 700
+    - family: GeistMono
+      fonts:
+        - asset: assets/fonts/GeistMono-500.ttf
+          weight: 500
+        - asset: assets/fonts/GeistMono-600.ttf
+          weight: 600

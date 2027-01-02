@@ -3,9 +3,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/app_model.dart';
 import '../../core/format.dart';
 import '../../core/phase.dart';
+import '../../core/route.dart';
 import '../../core/theme.dart';
 import '../../src/rust/api/types.dart';
-import 'speed_graph.dart';
+import 'speed_details.dart';
 
 Color toneColor(BuildContext context, PhaseTone tone) {
   final scheme = Theme.of(context).colorScheme;
@@ -26,9 +27,9 @@ Color toneColor(BuildContext context, PhaseTone tone) {
   TransferAction.cancel => (Icons.close, 'Cancel'),
   TransferAction.discard => (Icons.delete_outline, 'Discard'),
   TransferAction.copy => (Icons.copy, 'Copy'),
-  TransferAction.openFolder => (Icons.folder_open, 'Open folder'),
+  TransferAction.openFolder => (Icons.folder_open, 'Open Folder'),
   TransferAction.share => (Icons.ios_share, 'Share'),
-  TransferAction.trust => (Icons.verified_user_outlined, 'Trust device'),
+  TransferAction.trust => (Icons.verified_user_outlined, 'Trust Device'),
   TransferAction.remove => (Icons.clear_all, 'Remove'),
 };
 
@@ -54,6 +55,10 @@ class _TransferCardState extends State<TransferCard> {
     final actions = transfer.actions(trusted: model.isTrusted(transfer.peerId));
     final moving =
         transfer.phase == Phase.transferring || transfer.phase == Phase.paused;
+    final route = transfer.routeLabel(
+      boosting: model.boost != null,
+      frequencyMhz: model.boost?.frequencyMhz ?? model.wifi?.frequencyMhz,
+    );
     return Panel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -84,7 +89,11 @@ class _TransferCardState extends State<TransferCard> {
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
+          if (transfer.phase == Phase.transferring) ...[
+            _LiveSpeed(transfer: transfer),
+            const SizedBox(height: 8),
+          ],
           Text.rich(
             TextSpan(
               children: [
@@ -101,14 +110,15 @@ class _TransferCardState extends State<TransferCard> {
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
-          if (moving && transfer.lanBlocked) _Advice(transfer.bottleneckHint),
-          if (moving) ...[
-            const SizedBox(height: 12),
-            SpeedGraph(
-              samples: model.speedsOf(transfer.id),
-              live: transfer.phase == Phase.transferring,
+          if (route != null) ...[
+            const SizedBox(height: 10),
+            Pill(
+              route,
+              key: const Key('route'),
+              color: transfer.isBonded ? Tones.of(context).success : null,
             ),
           ],
+          if (moving && transfer.lanBlocked) _Advice(transfer.bottleneckHint),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -131,6 +141,7 @@ class _TransferCardState extends State<TransferCard> {
             ],
           ),
           if (_showFiles) _FileRows(transfer: transfer, color: color),
+          if (transfer.route != null) SpeedDetails(transfer: transfer),
         ],
       ),
     );
@@ -149,9 +160,9 @@ class _TransferCardState extends State<TransferCard> {
 
   static String? _detail(TransferView transfer) => switch (transfer.phase) {
     Phase.transferring => [
-      '${formatBits(transfer.bytesPerSec)} (${formatRate(transfer.bytesPerSec)})',
+      '${formatBytes(transfer.verifiedBytes)} of '
+          '${formatBytes(transfer.totalBytes)}',
       if (transfer.etaMs case final eta?) '${formatDuration(eta)} left',
-      transfer.path,
     ].join(' · '),
     Phase.paused =>
       '0 B/s · ${formatBytes(transfer.verifiedBytes)} of '
@@ -163,11 +174,47 @@ class _TransferCardState extends State<TransferCard> {
       '${formatBits(transfer.averageBytesPerSec)} '
           '(${formatRate(transfer.averageBytesPerSec)})',
     Phase.completed when transfer.averageBytesPerSec > 0 =>
-      '${formatBits(transfer.averageBytesPerSec)} on average · every block verified',
+      '${formatBits(transfer.averageBytesPerSec)} '
+          '(${formatRate(transfer.averageBytesPerSec)}) on average, '
+          'every block verified',
     Phase.completed => 'Every block verified',
     Phase.failed => transfer.error,
     _ => null,
   };
+}
+
+/// The number everybody looks at, in both units.
+class _LiveSpeed extends StatelessWidget {
+  const _LiveSpeed({required this.transfer});
+
+  final TransferView transfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    const figures = [FontFeature.tabularFigures()];
+    return Wrap(
+      key: const Key('live-speed'),
+      spacing: 10,
+      crossAxisAlignment: WrapCrossAlignment.end,
+      children: [
+        Text(
+          formatBits(transfer.bytesPerSec),
+          style: text.headlineMedium?.copyWith(fontFeatures: figures),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 3),
+          child: Text(
+            formatRate(transfer.bytesPerSec),
+            style: text.titleMedium?.copyWith(
+              color: Tones.of(context).muted,
+              fontFeatures: figures,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 /// Something a person can change to get more speed.
@@ -186,7 +233,7 @@ class _Advice extends StatelessWidget {
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
           color: color.withValues(alpha: 0.1),
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(16),
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -228,7 +275,7 @@ class _ProgressRing extends StatelessWidget {
       label: '${transfer.status}, $percent percent',
       excludeSemantics: true,
       child: SizedBox.square(
-        dimension: 48,
+        dimension: 60,
         child: Stack(
           alignment: Alignment.center,
           children: [
@@ -251,8 +298,8 @@ class _ProgressRing extends StatelessWidget {
                 '$percent%',
                 textScaler: TextScaler.noScaling,
                 style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
           ],
@@ -277,7 +324,7 @@ class _ActionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final (icon, label) = actionLook(action);
     return main
-        ? FilledButton.tonalIcon(
+        ? FilledButton.icon(
             onPressed: onPressed,
             icon: Icon(icon, size: 18),
             label: Text(label),

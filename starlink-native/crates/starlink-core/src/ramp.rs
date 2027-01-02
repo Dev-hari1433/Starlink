@@ -1,15 +1,17 @@
 //! Finds out how many lanes a local network really benefits from.
 //!
-//! Every transfer starts with two TCP lanes, or four on a cable. More are added one step at a time
-//! and kept only if the whole transfer became clearly faster, because on Wi-Fi
-//! additional lanes soon compete with each other for the same air time.
+//! On Wi-Fi, a transfer starts with four TCP lanes: after a loss, one lane slows
+//! down and the others go on. A cable loses nothing, so two are enough. More are added one step at a time and kept
+//! only if the whole transfer became clearly faster, because additional lanes
+//! soon compete with each other for the same air time.
 
 use std::time::{Duration, Instant};
 
-pub(crate) const FIRST_LANES: usize = 2;
+const FIRST_LANES: usize = 4;
+const FIRST_CABLE_LANES: usize = 2;
 const STEP: usize = 2;
-/// On a cable, or within one device, nothing competes for air time. There, this
-/// many lanes work from the start, and more only cost processor time.
+/// On a cable, or within one device, nothing competes for air time. There, more
+/// lanes than this only cost processor time.
 pub(crate) const CABLE_LANES: usize = 4;
 /// No Wi-Fi answers this fast.
 const CABLE_RTT: Duration = Duration::from_micros(500);
@@ -82,6 +84,7 @@ enum Phase {
 #[derive(Debug)]
 pub(crate) struct Ramp {
     lanes: usize,
+    first: usize,
     max_lanes: usize,
     may_assist: bool,
     phase: Phase,
@@ -99,9 +102,17 @@ pub(crate) struct Ramp {
 }
 
 impl Ramp {
-    pub fn new(now: Instant, max_lanes: usize, may_assist: bool) -> Self {
+    /// `rtt` is the round trip before the transfer, if it is known.
+    pub fn new(now: Instant, max_lanes: usize, may_assist: bool, rtt: Option<Duration>) -> Self {
+        let first = if rtt.is_some_and(|rtt| rtt < CABLE_RTT) {
+            FIRST_CABLE_LANES
+        } else {
+            FIRST_LANES
+        };
+        let first = first.min(max_lanes);
         Self {
-            lanes: FIRST_LANES.min(max_lanes),
+            lanes: first,
+            first,
             max_lanes,
             may_assist,
             phase: Phase::Steady,
@@ -138,7 +149,7 @@ impl Ramp {
             self.phase = Phase::Steady;
         }
         self.may_assist = false;
-        self.lanes = self.lanes.max(FIRST_LANES.min(self.max_lanes));
+        self.lanes = self.lanes.max(self.first);
         self.restart(now, bytes);
         self.lanes
     }
@@ -146,13 +157,10 @@ impl Ramp {
     /// Called often; answers when something should change.
     pub fn observe(&mut self, now: Instant, view: View) -> Option<Step> {
         if self.phase == Phase::Steady
-            && self.lanes < CABLE_LANES.min(self.max_lanes)
+            && self.max_lanes > CABLE_LANES
             && view.rtt.is_some_and(|rtt| rtt < CABLE_RTT)
         {
-            self.lanes = CABLE_LANES.min(self.max_lanes);
-            self.max_lanes = self.lanes;
-            self.restart(now, view.bytes);
-            return Some(Step::Lanes(self.lanes));
+            self.max_lanes = CABLE_LANES;
         }
         let (since, from) = self.window;
         let elapsed = now.saturating_duration_since(since);
@@ -283,7 +291,7 @@ mod tests {
             Self {
                 now,
                 bytes: 0,
-                ramp: Ramp::new(now, max_lanes, true),
+                ramp: Ramp::new(now, max_lanes, true, None),
                 rtt: Duration::from_millis(rtt_ms),
                 loss,
                 overflow: 0,
@@ -322,22 +330,22 @@ mod tests {
     fn fast_ethernet_gets_all_lanes_within_a_moment() {
         let mut ethernet = Simulation::new(6, 1, 0.0);
         let steps = ethernet.run(1, |lanes, _| 500 * lanes as u64);
-        assert_eq!(steps, [Step::Lanes(4), Step::Lanes(6)]);
+        assert_eq!(steps, [Step::Lanes(6)]);
     }
 
     #[test]
-    fn a_cable_gets_four_lanes_at_once_and_no_trials() {
+    fn a_cable_keeps_four_lanes_without_trials() {
         let mut cable = Simulation::new(6, 0, 0.0);
-        let steps = cable.run(30, |lanes, _| 1000 * lanes as u64);
-        assert_eq!(steps, [Step::Lanes(4)]);
+        assert_eq!(cable.ramp.lanes(), 4);
+        assert_eq!(cable.run(30, |lanes, _| 1000 * lanes as u64), []);
         assert_eq!(Simulation::new(2, 0, 0.0).run(30, |_, _| 1000), []);
     }
 
     #[test]
-    fn wifi_keeps_two_lanes_and_tries_again_rarely() {
+    fn wifi_keeps_four_lanes_and_tries_again_rarely() {
         let mut wifi = Simulation::new(6, 3, 0.0);
         let steps = wifi.run(9, |_, _| 50);
-        assert_eq!(steps, [Step::Lanes(4), Step::Lanes(2)]);
+        assert_eq!(steps, [Step::Lanes(6), Step::Lanes(4)]);
         let steps = wifi.run(60, |_, _| 50);
         assert_eq!(steps.len(), 4, "{steps:?}");
         // Full queues: not even a trial.
@@ -369,13 +377,13 @@ mod tests {
         let mut lossy = Simulation::new(6, 10, 0.003);
         lossy.ramp.may_assist = false;
         let steps = lossy.run(5, |lanes, _| 9 * lanes as u64);
-        assert_eq!(steps, [Step::Lanes(4), Step::Lanes(6)]);
+        assert_eq!(steps, [Step::Lanes(6)]);
     }
 
     #[test]
     fn an_unanswered_request_is_given_up() {
         let now = Instant::now();
-        let mut ramp = Ramp::new(now, 2, true);
+        let mut ramp = Ramp::new(now, 2, true, None);
         let view = |bytes| View {
             bytes,
             rtt: None,

@@ -513,6 +513,28 @@ async fn test_8_damaged_block_is_resent_alone() {
     }
 }
 
+/// One lane gets stuck with the very last block. Another one sends it again, so
+/// the transfer does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_8b_a_stuck_last_block_takes_another_lane() {
+    let _serial = SERIAL.lock().await;
+    const SIZE: u64 = 64 * MIB;
+    let last = u32::try_from(SIZE / BLOCK).unwrap() - 1;
+    for mode in [TransportMode::LanTcpOnly, TransportMode::QuicOnly] {
+        let pair = Pair::start(mode, |config| config.stall_block_once = Some(last))
+            .await
+            .unwrap();
+        let source = pair.dir.path().join("file.bin");
+        random_file(&source, 10, SIZE).unwrap();
+        let started = Instant::now();
+        let (_, received) = pair.transfer(file_source(&source)).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{mode:?} waited: {took:?}");
+        assert_received(&received, &source);
+        pair.stop().await;
+    }
+}
+
 /// Answers the code comparison with yes and returns the code seen.
 fn confirm_code(node: &StarlinkNode) -> impl Future<Output = Option<String>> {
     let mut events = node.subscribe_events();

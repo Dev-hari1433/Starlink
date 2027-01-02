@@ -155,6 +155,12 @@ impl Link {
         self.session.path().kind == TransportKind::LanTcp
     }
 
+    /// The last measured round trip, if there was one yet.
+    pub fn round_trip(&self) -> Option<Duration> {
+        let rtt = self.rtt_us.load(Ordering::Relaxed);
+        (rtt > 0).then(|| Duration::from_micros(rtt))
+    }
+
     /// Time since the peer was last heard, by a message or by file data.
     pub fn silent_for(&self) -> Duration {
         let heard = self.epoch + Duration::from_micros(self.heard_us.load(Ordering::Relaxed));

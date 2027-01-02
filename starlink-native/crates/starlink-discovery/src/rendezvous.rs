@@ -18,11 +18,14 @@ use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use starlink_protocol::identity::random_bytes;
 
-use crate::{CodeKind, DiscoveryError, PairingCode, Ticket, board::Board};
+use crate::{CodeKind, DiscoveryError, PairingCode, Ticket, board::Board, names::Names};
 
 /// Where `relay/iroh-relay` serves it, next to the relay itself.
 const PORT: u16 = 8443;
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Mobile data can need seconds to wake up, and each new connection takes
+/// several round trips.
+const TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER: &str = "x-starlink-owner";
 /// Everyone must derive the same tag, so the salt cannot be random.
 const SALT: &[u8] = b"starlink rendezvous v2";
@@ -33,7 +36,7 @@ const ARGON2_KIB: u32 = 19 * 1024;
 const ARGON2_PASSES: u32 = 2;
 /// Fits into one packet of the public board after encoding.
 pub(crate) const MAX_SEALED: usize = 600;
-pub(crate) const CARD_LIFETIME: Duration = Duration::from_secs(5 * 60);
+pub(crate) const CARD_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// No honest answer is longer.
 const MAX_ANSWER: usize = 2048;
 
@@ -163,23 +166,31 @@ pub struct Publication {
 }
 
 /// Finds devices by code over the internet: through the service in
-/// `relay/rendezvous`, through the public board, or both.
+/// `relay/rendezvous`, or through a public board.
 #[derive(Debug, Clone)]
 pub struct Rendezvous {
     http: Client,
-    /// Address of our own service.
-    own: Option<String>,
-    board: Option<Board>,
+    names: Names,
+    services: Vec<Service>,
+}
+
+#[derive(Debug, Clone)]
+enum Service {
+    /// Our own, by its address.
+    Own(String),
+    Board(Board),
 }
 
 impl Rendezvous {
-    /// A card must be renewed before it expires after 5 minutes.
+    /// A card must be renewed before it expires after 10 minutes.
     pub const RENEW_EVERY: Duration = Duration::from_secs(2 * 60);
+    /// Without a renewal for this long, a code is lost.
+    pub const LIFETIME: Duration = CARD_LIFETIME;
 
     /// `own` is the address of our own service, such as
-    /// `https://relay.example:8443`, and `board` that of a public one, such as
-    /// [`PUBLIC_BOARD`](crate::PUBLIC_BOARD).
-    pub fn new(own: Option<&str>, board: Option<&str>) -> Result<Self, DiscoveryError> {
+    /// `https://relay.example:8443`, and `boards` those of public ones, such as
+    /// [`PUBLIC_BOARDS`](crate::PUBLIC_BOARDS).
+    pub fn new(own: Option<&str>, boards: &[&str]) -> Result<Self, DiscoveryError> {
         let roots: RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = ClientConfig::builder_with_provider(provider)
@@ -187,17 +198,32 @@ impl Rendezvous {
             .map_err(failed)?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        let names = Names::new(&tls)?;
         let http = Client::builder()
             .tls_backend_preconfigured(tls)
             .timeout(TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .dns_resolver(Arc::new(names.clone()))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(failed)?;
         let trimmed = |base: &str| base.trim_end_matches('/').to_owned();
+        let own = own.map(|base| Service::Own(trimmed(base)));
+        let boards = boards
+            .iter()
+            .map(|base| Service::Board(Board::new(http.clone(), trimmed(base))));
         Ok(Self {
-            own: own.map(trimmed),
-            board: board.map(|base| Board::new(http.clone(), trimmed(base))),
+            services: own.into_iter().chain(boards).collect(),
             http,
+            names,
+        })
+    }
+
+    /// One for each service, so that a slow one holds up no other.
+    pub fn each(&self) -> impl Iterator<Item = Self> {
+        self.services.iter().map(|service| Self {
+            services: vec![service.clone()],
+            ..self.clone()
         })
     }
 
@@ -219,34 +245,30 @@ impl Rendezvous {
         code: &PairingCode,
         listing: &Listing,
     ) -> Result<Publication, DiscoveryError> {
-        let publication = Publication {
+        let publication = Self::claim(code).await?;
+        self.publish_as(&publication, listing).await?;
+        Ok(publication)
+    }
+
+    /// [`publish`](Self::publish), again after a failure.
+    pub async fn publish_as(
+        &self,
+        publication: &Publication,
+        listing: &Listing,
+    ) -> Result<(), DiscoveryError> {
+        let work = self.services.iter().map(async |service| match service {
+            Service::Own(base) => self.put_own(base, publication, listing).await,
+            Service::Board(board) => board.claim(&publication.secret, listing).await,
+        });
+        self.one_works(work).await
+    }
+
+    /// Who may change what `code` leads to. The first step of publishing.
+    pub async fn claim(code: &PairingCode) -> Result<Publication, DiscoveryError> {
+        Ok(Publication {
             secret: Secret::derive(code).await?,
             owner: HEXLOWER.encode(&random_bytes::<16>()?),
-        };
-        let own = async {
-            match &self.own {
-                Some(base) => Some(self.put_own(base, &publication, listing).await),
-                None => None,
-            }
-        };
-        let board = async {
-            match &self.board {
-                Some(board) => Some(board.claim(&publication.secret, listing).await),
-                None => None,
-            }
-        };
-        let (own, board) = tokio::join!(own, board);
-        let taken = |result: &Option<Result<(), DiscoveryError>>| {
-            matches!(result, Some(Err(DiscoveryError::CodeTaken)))
-        };
-        if taken(&own) || taken(&board) {
-            if matches!(own, Some(Ok(()))) {
-                let _ = self.withdraw_own(&publication).await;
-            }
-            return Err(DiscoveryError::CodeTaken);
-        }
-        any_works([own, board])?;
-        Ok(publication)
+        })
     }
 
     /// Keeps a code alive. The addresses in `listing` may have changed.
@@ -255,65 +277,55 @@ impl Rendezvous {
         publication: &Publication,
         listing: &Listing,
     ) -> Result<(), DiscoveryError> {
-        let own = async {
-            match &self.own {
-                Some(base) => Some(self.put_own(base, publication, listing).await),
-                None => None,
-            }
-        };
-        let board = async {
-            match &self.board {
-                Some(board) => Some(board.put(&publication.secret, listing).await),
-                None => None,
-            }
-        };
-        let (own, board) = tokio::join!(own, board);
-        any_works([own, board])
+        let work = self.services.iter().map(async |service| match service {
+            Service::Own(base) => self.put_own(base, publication, listing).await,
+            Service::Board(board) => board.put(&publication.secret, listing).await,
+        });
+        self.one_works(work).await
     }
 
     pub async fn withdraw(&self, publication: &Publication) -> Result<(), DiscoveryError> {
-        let board = async {
-            match &self.board {
-                Some(board) => board.clear(&publication.secret).await,
-                None => Ok(()),
-            }
-        };
-        let (own, board) = tokio::join!(self.withdraw_own(publication), board);
-        own.and(board)
+        let work = self.services.iter().map(async |service| match service {
+            Service::Own(base) => self.withdraw_own(base, publication).await,
+            Service::Board(board) => board.clear(&publication.secret).await,
+        });
+        self.one_works(work).await
     }
 
-    /// Looks up a code, and takes the first answer.
+    /// Looks up a code.
     pub async fn find(&self, code: &PairingCode) -> Result<Option<Listing>, DiscoveryError> {
         let secret = Secret::derive(code).await?;
-        let own = async {
-            match &self.own {
-                Some(base) => self.get_own(base, &secret).await,
-                None => Ok(None),
-            }
-        };
-        let board = async {
-            match &self.board {
-                Some(board) => board.get(&secret).await,
-                None => Ok(None),
-            }
-        };
-        tokio::pin!(own, board);
-        let (first, second) = tokio::select! {
-            first = &mut own => match first {
+        let mut answer = Err(failed("no code service is set up"));
+        for service in &self.services {
+            let found = match service {
+                Service::Own(base) => self.get_own(base, &secret).await,
+                Service::Board(board) => board.get(&secret).await,
+            };
+            self.names.judge(found.is_ok());
+            match found {
                 Ok(Some(listing)) => return Ok(Some(listing)),
-                first => (first, board.await),
-            },
-            first = &mut board => match first {
-                Ok(Some(listing)) => return Ok(Some(listing)),
-                first => (first, own.await),
-            },
-        };
-        match (first, second) {
-            (_, Ok(Some(listing))) => Ok(Some(listing)),
-            // Silence of one service says nothing about the code.
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            _ => Ok(None),
+                // Silence of one service says nothing about the code.
+                found if answer.is_err() => answer = found,
+                _ => {}
+            }
         }
+        answer
+    }
+
+    /// Fails only if every service did.
+    async fn one_works(
+        &self,
+        work: impl Iterator<Item = impl Future<Output = Result<(), DiscoveryError>>>,
+    ) -> Result<(), DiscoveryError> {
+        let mut result = Err(failed("no code service is set up"));
+        for work in work {
+            let done = work.await;
+            self.names.judge(done.is_ok());
+            if result.is_err() {
+                result = done;
+            }
+        }
+        result
     }
 
     fn own_url(base: &str, secret: &Secret) -> String {
@@ -344,10 +356,11 @@ impl Rendezvous {
         }
     }
 
-    async fn withdraw_own(&self, publication: &Publication) -> Result<(), DiscoveryError> {
-        let Some(base) = &self.own else {
-            return Ok(());
-        };
+    async fn withdraw_own(
+        &self,
+        base: &str,
+        publication: &Publication,
+    ) -> Result<(), DiscoveryError> {
         self.http
             .delete(Self::own_url(base, &publication.secret))
             .header(OWNER, &publication.owner)
@@ -386,18 +399,6 @@ pub(crate) async fn read_short(mut answer: Response) -> Result<Vec<u8>, Discover
         }
     }
     Ok(body)
-}
-
-/// Fails only if every service that was asked failed.
-fn any_works(results: [Option<Result<(), DiscoveryError>>; 2]) -> Result<(), DiscoveryError> {
-    let mut last = failed("no code service is set up");
-    for result in results.into_iter().flatten() {
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) => last = error,
-        }
-    }
-    Err(last)
 }
 
 #[cfg(test)]
@@ -464,7 +465,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         tokio::spawn(starlink_rendezvous::serve(listener, false));
-        let service = Rendezvous::new(Some(&base), None)?;
+        let service = Rendezvous::new(Some(&base), &[])?;
         let code = PairingCode::random()?;
 
         assert!(service.find(&code).await?.is_none());

@@ -49,7 +49,7 @@ source file ─ read_exact_at ─▶ slab ─ BLAKE3 ─▶ ready queue ─▶ l
 ─▶ lane 1..N ─▶ slab ─ BLAKE3 check ─▶ write_all_at `<name>.starlink.part` ─▶ BlockAck
 ```
 
-* A block is 4 MiB between computers and 1 MiB when a phone takes part. Files of at
+* A block is 4 MiB between computers and 2 MiB when a phone takes part. Files of at
   least half a block are split into blocks; smaller ones are packed into bundle
   blocks (at most 4,096 files each).
 * Both peers derive the same block plan from the manifest and the agreed block size,
@@ -63,19 +63,26 @@ source file ─ read_exact_at ─▶ slab ─ BLAKE3 ─▶ ready queue ─▶ l
 
 ## Speed on real networks
 
-* **Lanes** (`starlink-core/src/ramp.rs`): a LAN transfer starts with two TCP
-  connections and adds more only while the whole transfer becomes clearly faster.
+* **Lanes** (`starlink-core/src/ramp.rs`): on Wi-Fi a transfer starts with four TCP
+  connections, on a cable (a round trip below 0.5 ms) with two. More are added only while
+  the whole transfer becomes clearly faster.
 * **Lossy Wi-Fi**: the kernel's TCP takes every lost packet for a full queue and slows
   down. When the loss rate shows that, QUIC lanes to the same device join the TCP
   lanes (`Assist`), and carry the transfer if they are at least twice as fast. What
   is lost in the first moment does not count: TCP finds the speed of a network by
   overflowing its queues.
+* **The last blocks**: a lane without work sends a second copy of a block that another
+  lane has not finished, so that one slow lane or network does not hold up the end.
 * **All networks at once** (`starlink-core/src/bonding.rs`): see below.
 * **Android's shared storage**: writing through a path passes an extra process (FUSE).
   The part file is created in `Download/Starlink` as usual and then opened once more
   through Android's media store, which skips that process
   (`starlink-storage/src/direct.rs`). Nothing is copied at the end, and no second
   copy has to fit on the phone. Where Android refuses, the usual way is used.
+* **Sending from Android**: picked and shared files are read through their `content://`
+  address, without a copy in the app's storage (`starlink-storage/src/documents.rs`).
+  Only what another app fetches from the internet while it is read, such as a file in
+  a cloud drive, is copied first. That copy goes away with the transfer.
 * **Faster routes while a transfer runs**: the side that dialed keeps looking. From
   QUIC, direct or relayed, the transfer moves to LAN TCP once that connects; from
   Wi-Fi it moves to Ethernet or USB tethering once a cable is plugged in. Blocks that
@@ -102,6 +109,7 @@ compares the adapters of both devices (`Networks`) and opens another session
 |---|---|
 | Wi-Fi, Ethernet, USB tethering | LAN TCP, one session for each pair of adapters |
 | USB cable without tethering | A port forwarded by the `adb` server, if one runs already and the phone allows USB debugging |
+| A second internet connection of a Windows computer, if allowed there | The same, through the adapter with the next best default route |
 | Mobile data, if allowed on the phone | A second QUIC endpoint tied to that network, next to QUIC over Wi-Fi. Direct paths only, never for a LAN transfer |
 
 All sessions authenticate separately and take blocks from one queue, so a fast
@@ -117,15 +125,18 @@ The computer joins with the shown name and password and is then found as usual.
 
 ## Finding a device by its code
 
-The receiver of a code asks in this order, and the first answer wins:
+The receiver of a code asks everywhere at the same time, and the first answer wins:
 
-1. mDNS, and at the same time a UDP broadcast and single packets to the addresses of
-   the same subnet, for networks that filter multicast.
-2. From the start as well, but shown second: the internet. A code derives a name, a
-   key and a signing key with Argon2id. The entry is encrypted, lives for five minutes
-   and is renewed while the code is shown. It goes to the code service of your own
-   server, or with the public relays to the public board run by the same operator
-   (`starlink-discovery/src/board.rs`).
+* On the same network: mDNS, a UDP broadcast, and single packets to the addresses of the
+  same subnet, for networks that filter multicast.
+* On the internet: a code derives a name, a key and a signing key with Argon2id. The entry
+  is encrypted, and is renewed while the code is shown. It goes to the code service of your
+  own server, or with the public relays to three public boards, of two operators
+  (`starlink-discovery/src/board.rs`). One that answers is enough.
+
+A code is valid for ten minutes. Name servers of some mobile networks do not answer for
+these addresses, so they are also looked up over HTTPS. No setting turns either half off:
+the app says "Same Wi-Fi only" when no board can be reached, and tries again.
 
 Codes name a device and what it offers (files to send, or a place to receive), so
 files can be chosen before or after the code is entered, on either side.
@@ -299,13 +310,13 @@ version with protocol 1.
 |---|---|---|---|
 | Wi-Fi, same network | 500 Mbit/s, 10 ms, 0.3 % loss | 90 Mbit/s | 439 to 443 Mbit/s |
 | Wi-Fi, QUIC | the same | 20 Mbit/s | 452 to 454 Mbit/s |
-| 5G over the internet | 300 Mbit/s, 45 ms, 1 % loss | 3.3 Mbit/s | 254 to 258 Mbit/s |
+| 5G over the internet | 300 Mbit/s, 45 ms, 1 % loss | 3.3 Mbit/s | 265 Mbit/s |
 | Home Wi-Fi | 250 Mbit/s, 4 ms, small router queue | not measured | 230 to 237 Mbit/s |
 | The same, then a USB cable | 900 Mbit/s, 1 ms | stayed on Wi-Fi | up to the cable's limit from the start, moves within seconds |
 | Slow phone disk | 100 MB/s, flushes up to 80 ms | 59 MB/s | 94 MB/s |
-| Wi-Fi and USB tethering together | 200 + 300 Mbit/s | one of the two | 466 Mbit/s |
-| The same, USB unplugged or silent after 5 s | 200 Mbit/s afterwards | reconnected | 272 to 279 Mbit/s, no reconnect, same file |
-| Wi-Fi and mobile data, across the internet | 200 + 150 Mbit/s | Wi-Fi only | 282 to 289 Mbit/s |
+| Wi-Fi and USB tethering together | 260 + 300 Mbit/s | one of the two | 523 Mbit/s |
+| The same, USB unplugged or silent after 5 s | 260 Mbit/s afterwards | reconnected | 356 to 360 Mbit/s, no reconnect, same file |
+| Wi-Fi and mobile data, across the internet | 260 + 150 Mbit/s | Wi-Fi only | 366 Mbit/s |
 
 Writing to shared storage on an Android 15 emulator, 256 MiB with the final flush:
 136 MB/s through the path, 541 MB/s as the app writes now. A phone will differ.
@@ -337,6 +348,10 @@ Protocol 3 was compared with protocol 2 on a day when this machine was slower
 (8 runs each, taking turns): LAN TCP 14.69 against 14.41 Gbps and QUIC 4.14 against
 4.00 Gbps, disk to disk. The processor time per byte is the same.
 
+The version with the new design was compared in the same way (6 runs each, 1 GiB over
+LAN TCP): 13.9 against 13.6 Gbps disk to disk, and 16.2 against 15.5 Gbps RAM to RAM.
+Single runs went from 11.8 to 17.6 Gbps, so neither difference means anything.
+
 Loopback has no cable, Wi-Fi, packet loss or distance. A real network is limited by
 its slowest link: about 0.94 Gbps on gigabit Ethernet, usually less on Wi-Fi.
 
@@ -354,7 +369,7 @@ no direct path. The bit-flip test uses the
   300 Mbit/s). TCP runs with CUBIC there, as on most devices. It needs root. Further
   cases: a Wi-Fi that is silent for 2 s and then loses 15 % for 2 s, which must neither
   reconnect nor leave LAN TCP; a LAN that opens late; and a USB cable.
-* Also there: two networks at once (200 and 300 Mbit/s must give 430), one of them
+* Also there: two networks at once (260 and 300 Mbit/s must give 495), one of them
   unplugged or silent in the middle with the file compared afterwards, Wi-Fi with
   mobile data, and a cable without tethering.
 * `tests/pairing.rs` pairs by code in every order, without mDNS, and between separate

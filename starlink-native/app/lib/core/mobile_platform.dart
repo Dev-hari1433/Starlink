@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart' as selector;
@@ -64,8 +65,35 @@ class MobilePlatform extends SharedPlatform {
   }
 
   Future<List<StagedItem>> _items(String method) async {
-    final paths = await _channel.invokeListMethod<String>(method);
-    return describe(paths ?? const []);
+    final found = await _channel.invokeListMethod<Object>(method) ?? const [];
+    final items = <StagedItem>[];
+    for (final item in found) {
+      switch (item) {
+        // iOS: a file the app can read.
+        case final String path:
+          items.addAll(await describe([path]));
+        case {'text': final String text}:
+          final label = text.trim().split('\n').first;
+          items.add(StagedItem.text(utf8.encode(text), label: label));
+        case {
+          'path': final String path,
+          'label': final String label,
+          'size': final int? size,
+          'copy': final bool isCopy,
+        }:
+          items.add(
+            StagedItem.path(path, label: label, size: size, isCopy: isCopy),
+          );
+      }
+    }
+    return items;
+  }
+
+  @override
+  Future<void> releaseCopy(String path) async {
+    if (Platform.isAndroid) {
+      await _channel.invokeMethod<void>('releaseFile', path);
+    }
   }
 
   @override
@@ -78,14 +106,35 @@ class MobilePlatform extends SharedPlatform {
   @override
   Future<List<StagedItem>> pickFolder() => _items('pickFolder');
 
-  /// Phones save to one fixed, visible place.
   @override
-  Future<String?> pickSaveFolder() async => null;
+  bool get canPickSaveFolder => Platform.isAndroid;
+
+  @override
+  Future<String?> pickSaveFolder() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('pickSaveFolder');
+    } on PlatformException catch (error) {
+      throw Exception(error.message ?? 'Android gave no reason.');
+    }
+  }
+
+  /// Hands over the received files themselves, not copies of them.
+  @override
+  Future<void> shareFiles(List<String> paths) async {
+    if (Platform.isAndroid &&
+        await _channel.invokeMethod<bool>('shareFiles', paths) == true) {
+      return;
+    }
+    await super.shareFiles(paths);
+  }
 
   @override
   Future<void> openFolder(String path) async {
     if (Platform.isAndroid) {
-      await _channel.invokeMethod<void>('openDownloads');
+      final isFolder = await FileSystemEntity.isDirectory(path);
+      final folder = isFolder ? path : File(path).parent.path;
+      await _channel.invokeMethod<void>('openFolder', folder);
     } else {
       final dir = File(path).parent.path;
       await launchUrl(Uri(scheme: 'shareddocuments', path: dir));

@@ -11,7 +11,7 @@ use starlink_protocol::{
     plan::{BundleEncodeError, encode_bundle},
 };
 
-use crate::{StorageError, sink::read_exact_at};
+use crate::{StorageError, documents, sink::read_exact_at};
 
 /// Open source handles kept for sequential reads.
 const HANDLE_CACHE: usize = 4;
@@ -19,7 +19,8 @@ const HANDLE_CACHE: usize = 4;
 /// Something the user asked to send.
 #[derive(Debug, Clone)]
 pub enum PayloadSource {
-    /// A file or a folder, sent recursively.
+    /// A file or a folder, sent recursively. On Android also the address of a
+    /// document, see [`crate::documents`].
     Path(PathBuf),
     /// Bytes that only exist in memory, such as clipboard text or a screenshot.
     Memory { name: String, data: Bytes },
@@ -30,6 +31,8 @@ pub enum PayloadSource {
 #[derive(Debug)]
 enum FileSource {
     Disk(PathBuf),
+    /// Address of a document on Android.
+    Document(String),
     Memory(Bytes),
     /// The same random megabyte over and over.
     Pattern(Bytes),
@@ -77,6 +80,10 @@ impl SourceSet {
                     scan.manifest.content = ContentKind::SpeedTest;
                 }
                 PayloadSource::Path(path) => {
+                    if let Some(address) = documents::address(path) {
+                        scan.add_documents(address)?;
+                        continue;
+                    }
                     let path = path
                         .canonicalize()
                         .map_err(StorageError::io("cannot open", path))?;
@@ -149,9 +156,15 @@ impl SourceSet {
     /// Confirms that no source file was modified since the scan. Blocking.
     pub fn verify_unchanged(&self) -> Result<(), StorageError> {
         for (entry, source) in self.manifest.files.iter().zip(&self.sources) {
-            if let FileSource::Disk(path) = source {
-                let meta = fs::metadata(path).map_err(StorageError::io("cannot read", path))?;
-                check_unchanged(entry, &meta, path)?;
+            match source {
+                FileSource::Disk(path) => {
+                    let meta = fs::metadata(path).map_err(StorageError::io("cannot read", path))?;
+                    check_unchanged(entry, &meta, path)?;
+                }
+                FileSource::Document(address) => {
+                    check_size(entry, &documents::open(address)?, address)?;
+                }
+                FileSource::Memory(_) | FileSource::Pattern(_) => {}
             }
         }
         Ok(())
@@ -179,17 +192,29 @@ impl SourceSet {
                 }
                 Ok(())
             }
-            FileSource::Disk(path) => {
-                let file = self.open(file_id, entry, path)?;
-                read_exact_at(&file, out, offset).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                        StorageError::SourceChanged(path.clone())
-                    } else {
-                        StorageError::io("cannot read", path)(error)
-                    }
-                })
+            FileSource::Disk(path) => self.read_file(file_id, entry, path, out, offset),
+            FileSource::Document(address) => {
+                self.read_file(file_id, entry, Path::new(address), out, offset)
             }
         }
+    }
+
+    fn read_file(
+        &self,
+        file_id: u32,
+        entry: &FileEntry,
+        path: &Path,
+        out: &mut [u8],
+        offset: u64,
+    ) -> Result<(), StorageError> {
+        let file = self.open(file_id, entry, path)?;
+        read_exact_at(&file, out, offset).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                StorageError::SourceChanged(path.to_owned())
+            } else {
+                StorageError::io("cannot read", path)(error)
+            }
+        })
     }
 
     fn open(
@@ -202,11 +227,21 @@ impl SourceSet {
         if let Some((_, file)) = handles.iter().find(|(id, _)| *id == file_id) {
             return Ok(file.clone());
         }
-        let file = File::open(path).map_err(StorageError::io("cannot open", path))?;
-        let meta = file
-            .metadata()
-            .map_err(StorageError::io("cannot read", path))?;
-        check_unchanged(entry, &meta, path)?;
+        let file = match documents::address(path) {
+            Some(address) => {
+                let file = documents::open(address)?;
+                check_size(entry, &file, address)?;
+                file
+            }
+            None => {
+                let file = File::open(path).map_err(StorageError::io("cannot open", path))?;
+                let meta = file
+                    .metadata()
+                    .map_err(StorageError::io("cannot read", path))?;
+                check_unchanged(entry, &meta, path)?;
+                file
+            }
+        };
         let file = Arc::new(file);
         if handles.len() >= HANDLE_CACHE {
             handles.remove(0);
@@ -221,6 +256,18 @@ fn check_unchanged(entry: &FileEntry, meta: &Metadata, path: &Path) -> Result<()
         Ok(())
     } else {
         Err(StorageError::SourceChanged(path.to_owned()))
+    }
+}
+
+/// The times of a document and of the file behind it may differ.
+fn check_size(entry: &FileEntry, file: &File, address: &str) -> Result<(), StorageError> {
+    let meta = file
+        .metadata()
+        .map_err(StorageError::io("cannot read", address))?;
+    if meta.len() == entry.size {
+        Ok(())
+    } else {
+        Err(StorageError::SourceChanged(address.into()))
     }
 }
 
@@ -241,6 +288,22 @@ struct Scan {
 }
 
 impl Scan {
+    fn add_documents(&mut self, address: &str) -> Result<(), StorageError> {
+        for document in documents::list(address)? {
+            if document.is_empty_dir {
+                self.manifest.empty_dirs.push(document.path);
+                continue;
+            }
+            self.manifest.files.push(FileEntry {
+                path: document.path,
+                size: document.size,
+                modified_ms: document.modified_ms,
+            });
+            self.sources.push(FileSource::Document(document.address));
+        }
+        Ok(())
+    }
+
     fn add(&mut self, path: &Path, relative: String, meta: &Metadata) -> Result<(), StorageError> {
         let mut stack = vec![(path.to_owned(), relative, meta.is_dir(), Some(meta.clone()))];
         while let Some((path, relative, is_dir, meta)) = stack.pop() {

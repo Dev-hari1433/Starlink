@@ -134,6 +134,40 @@ fn default_route_address(probe: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
+/// The address of an adapter that leads into the internet, but is not the one
+/// that the system uses by itself.
+pub fn second_internet() -> Option<IpAddr> {
+    let default_route = default_route_address(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)))?;
+    let gateways: Vec<(IpAddr, bool)> = netdev::get_interfaces()
+        .iter()
+        .filter(|interface| interface.is_oper_up())
+        .flat_map(|interface| {
+            let leads_out = interface
+                .gateway
+                .as_ref()
+                .is_some_and(|gateway| !gateway.ipv4.is_empty());
+            let addrs = interface.ipv4_addrs().into_iter();
+            addrs.map(move |address| (IpAddr::V4(address), leads_out))
+        })
+        .collect();
+    pick_second(default_route, &adapters(), &gateways)
+}
+
+fn pick_second(
+    default_route: IpAddr,
+    adapters: &[NetworkAdapter],
+    gateways: &[(IpAddr, bool)],
+) -> Option<IpAddr> {
+    let default = adapters.iter().find(|own| own.address == default_route)?;
+    adapters
+        .iter()
+        .filter(|own| own.is_usable() && own.name != default.name)
+        // Two adapters on one router share its way into the internet.
+        .filter(|own| !default.is_neighbor(own.address))
+        .map(|own| own.address)
+        .find(|address| gateways.contains(&(*address, true)))
+}
+
 /// Every address of this device with its classification.
 pub fn adapters() -> Vec<NetworkAdapter> {
     let interfaces = match if_addrs::get_if_addrs() {
@@ -286,12 +320,37 @@ pub fn describe(ip: IpAddr) -> &'static str {
         return "This device";
     }
     let adapters = adapters();
-    let Some(adapter) = adapters
+    let found = adapters
         .iter()
-        .find(|adapter| adapter.is_usable() && adapter.is_neighbor(ip))
-    else {
-        return "Network";
+        .find(|adapter| adapter.is_usable() && adapter.is_neighbor(ip));
+    found.map_or("Network", name_of)
+}
+
+/// The networks this device is on right now, such as `Wi-Fi` and `USB`.
+pub fn links() -> Vec<&'static str> {
+    let mut links = Vec::new();
+    for adapter in adapters().iter().filter(|adapter| adapter.is_usable()) {
+        let name = name_of(adapter);
+        if !links.contains(&name) {
+            links.push(name);
+        }
+    }
+    links
+}
+
+/// Whether `ip` is the router of a network this device is on. When that is the
+/// other device itself, nothing stands between the two.
+pub fn is_gateway(ip: IpAddr) -> bool {
+    let IpAddr::V4(ip) = ip.to_canonical() else {
+        return false;
     };
+    netdev::get_interfaces().iter().any(|interface| {
+        let gateway = interface.gateway.as_ref();
+        gateway.is_some_and(|gateway| gateway.ipv4.contains(&ip))
+    })
+}
+
+fn name_of(adapter: &NetworkAdapter) -> &'static str {
     match medium(adapter, wireless_addresses().contains(&adapter.address)) {
         Medium::Bluetooth => "Bluetooth",
         Medium::Wireless => "Wi-Fi",
@@ -335,6 +394,29 @@ pub fn is_unreachable_own_address(adapters: &[NetworkAdapter], ip: IpAddr) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_way_into_the_internet_is_found() {
+        let adapter = |name: &str, last: [u8; 4], kind| NetworkAdapter {
+            name: name.into(),
+            address: last.into(),
+            prefix_len: 24,
+            kind,
+        };
+        let wifi = adapter("Wi-Fi", [192, 168, 1, 20], AdapterKind::Physical);
+        let same = adapter("Ethernet", [192, 168, 1, 21], AdapterKind::Physical);
+        let phone = adapter("Ethernet 4", [192, 168, 42, 9], AdapterKind::Physical);
+        let docker = adapter("vEthernet", [172, 20, 0, 1], AdapterKind::Virtual);
+        let all = [wifi.clone(), same.clone(), phone.clone(), docker.clone()];
+        let out = |own: &NetworkAdapter| (own.address, true);
+        let gateways = [out(&wifi), out(&same), out(&phone), out(&docker)];
+        let second = pick_second(wifi.address, &all, &gateways);
+        assert_eq!(second, Some(phone.address));
+        // Without a gateway it is only a cable to another device.
+        let gateways = [out(&wifi), (phone.address, false)];
+        assert_eq!(pick_second(wifi.address, &all, &gateways), None);
+        assert_ne!(second_internet(), Some(Ipv4Addr::LOCALHOST.into()));
+    }
 
     fn kind(name: &str, ip: &str) -> AdapterKind {
         let ip = ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));

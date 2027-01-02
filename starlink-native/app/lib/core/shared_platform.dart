@@ -77,6 +77,9 @@ abstract class SharedPlatform implements PlatformServices {
   }
 
   @override
+  Future<void> releaseCopy(String path) async {}
+
+  @override
   Future<List<StagedItem>> describe(List<String> paths) async {
     final items = <StagedItem>[];
     for (final path in paths) {

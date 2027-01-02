@@ -2,17 +2,17 @@
 //! ones that other devices show.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use starlink_discovery::{
-    Advertisement, CodeKind, Discovery, DiscoveryError, Listing, NearbyPeer, PUBLIC_BOARD,
-    PairingCode, Rendezvous, Ticket,
+    Advertisement, CodeKind, Discovery, DiscoveryError, Listing, NearbyPeer, PUBLIC_BOARDS,
+    PairingCode, Publication, Rendezvous, Ticket,
 };
 use starlink_protocol::PROTOCOL_VERSION;
 use starlink_transport::{PeerAddr, RelayPolicy};
-use tokio::sync::broadcast;
+use tokio::{sync::broadcast, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
 /// The internet is mentioned to people only if the local network takes longer.
 const LOCAL_FIRST: Duration = Duration::from_millis(700);
 /// After this long without a result, the code does not exist.
-const SEARCH_TIME: Duration = Duration::from_secs(8);
+const SEARCH_TIME: Duration = Duration::from_secs(12);
 /// A code may be entered before the other device managed to publish it.
 const ONLINE_RETRY: Duration = Duration::from_millis(1500);
 /// How long a found device is used without looking for it again. People pick
@@ -33,8 +33,8 @@ const ONLINE_RETRY: Duration = Duration::from_millis(1500);
 const REMEMBER: Duration = Duration::from_secs(10 * 60);
 /// How often to check whether this device can be reached differently.
 const ROUTE_CHECK: Duration = Duration::from_secs(10);
-const PUBLISH_RETRY: Duration = Duration::from_secs(2);
-const MAX_PUBLISH_RETRY: Duration = Duration::from_secs(30);
+const PUBLISH_RETRY: Duration = Duration::from_secs(1);
+const MAX_PUBLISH_RETRY: Duration = Duration::from_secs(8);
 
 /// A code that this device shows.
 pub(crate) struct Shown {
@@ -110,12 +110,15 @@ pub(crate) fn rendezvous(config: &NodeConfig) -> Option<Rendezvous> {
         }
         (None, RelayPolicy::Public | RelayPolicy::Disabled) => None,
     };
-    // Belongs to the same operator as the public relays.
-    let board = (config.relays == RelayPolicy::Public).then_some(PUBLIC_BOARD);
-    if own.is_none() && board.is_none() {
+    // The first belongs to the same operator as the public relays.
+    let boards = match config.relays {
+        RelayPolicy::Public => PUBLIC_BOARDS.as_slice(),
+        _ => &[],
+    };
+    if own.is_none() && boards.is_empty() {
         return None;
     }
-    Rendezvous::new(own.as_deref(), board)
+    Rendezvous::new(own.as_deref(), boards)
         .inspect_err(|error| tracing::warn!(%error, "codes work on the local network only"))
         .ok()
 }
@@ -325,20 +328,37 @@ async fn search_nearby(discovery: &Discovery, code: &PairingCode) -> Found {
     }
 }
 
-/// Asks until the code appears. Fails only if no service can be reached.
+/// Asks every service until the code appears. Fails only if none can be
+/// reached.
 async fn search_online(
     rendezvous: &Rendezvous,
     code: &PairingCode,
 ) -> Result<Listing, DiscoveryError> {
+    let mut services: JoinSet<_> = rendezvous
+        .each()
+        .map(|service| search_service(service, code.clone()))
+        .collect();
+    let mut last = DiscoveryError::Rendezvous("no code service is set up".into());
+    while let Some(ended) = services.join_next().await {
+        match ended {
+            Ok(Ok(listing)) => return Ok(listing),
+            Ok(Err(error)) => last = error,
+            Err(_) => {}
+        }
+    }
+    Err(last)
+}
+
+async fn search_service(service: Rendezvous, code: PairingCode) -> Result<Listing, DiscoveryError> {
     let mut reached = false;
     let mut failures = 0;
     loop {
-        match rendezvous.find(code).await {
+        match service.find(&code).await {
             Ok(Some(listing)) => return Ok(listing),
             Ok(None) => reached = true,
             Err(error) => {
                 failures += 1;
-                if !reached && failures >= 2 {
+                if !reached && failures >= 3 {
                     return Err(error);
                 }
             }
@@ -347,22 +367,21 @@ async fn search_online(
     }
 }
 
+/// How one service does with a code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Trying,
+    Failed,
+    Listed,
+}
+
 /// Lets a code be found over the internet until it is hidden or used.
 async fn keep_published(node: Arc<Inner>, code: PairingCode, hidden: CancellationToken) {
     let Some(rendezvous) = &node.rendezvous else {
         return;
     };
-    // What is shared under a code may be replaced while it is shown.
-    let current = || {
-        let shares = lock(&node.shares);
-        let shown = shares.shown.iter().find(|shown| shown.code == code);
-        shown.map(|shown| (shown.kind(), shown.transfer.clone()))
-    };
-    let Some((kind, _)) = current() else {
-        return;
-    };
     // A share belongs to the first device that takes it.
-    let is_free = || match current() {
+    let is_free = || match current(&node, &code) {
         Some((_, Some(id))) => node
             .transfer(&id)
             .is_ok_and(|transfer| transfer.state() == TransferState::Pairing),
@@ -377,51 +396,129 @@ async fn keep_published(node: Arc<Inner>, code: PairingCode, hidden: Cancellatio
             }
         }
     };
-    let mut publication = None;
-    let publish = async {
-        let listing = async || Listing {
-            kind,
-            device_name: node.config.device_name.clone(),
-            ticket: node.ticket([0; 16]).await,
-        };
-        let mut delay = PUBLISH_RETRY;
-        let (known, mut listed) = loop {
-            let wanted = listing().await;
-            match rendezvous.publish(&code, &wanted).await {
-                Ok(known) => break (publication.insert(known), wanted),
-                Err(error) => {
-                    tracing::warn!(%error, "the code works on the local network only");
-                    node.set_reach(&code, CodeReach::LocalNetwork);
-                }
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(MAX_PUBLISH_RETRY);
-        };
-        node.set_reach(&code, CodeReach::Anywhere);
-        let mut renewed = Instant::now();
-        loop {
-            tokio::time::sleep(ROUTE_CHECK).await;
-            let wanted = listing().await;
-            if wanted == listed && renewed.elapsed() < Rendezvous::RENEW_EVERY {
-                continue;
-            }
-            match rendezvous.renew(known, &wanted).await {
-                Ok(()) => {
-                    (listed, renewed) = (wanted, Instant::now());
-                    node.set_reach(&code, CodeReach::Anywhere);
-                }
-                Err(error) => tracing::warn!(%error, "cannot renew the code"),
-            }
+    let publication = match Rendezvous::claim(&code).await {
+        Ok(publication) => Arc::new(publication),
+        Err(error) => {
+            tracing::warn!(%error, "the code works on the local network only");
+            return node.set_reach(&code, CodeReach::LocalNetwork);
         }
     };
+    let ended = hidden.child_token();
+    let services: Vec<Rendezvous> = rendezvous.each().collect();
+    let standings = Arc::new(Mutex::new(vec![Standing::Trying; services.len()]));
+    let mut keepers = JoinSet::new();
+    for (index, service) in services.into_iter().enumerate() {
+        let keeper = Keeper {
+            node: node.clone(),
+            code: code.clone(),
+            service,
+            publication: publication.clone(),
+            index,
+            standings: standings.clone(),
+        };
+        let ended = ended.clone();
+        keepers.spawn(async move {
+            tokio::select! {
+                () = ended.cancelled() => {}
+                () = keeper.run() => {}
+            }
+            // An entry may exist even if the answer got lost.
+            if let Err(error) = keeper.service.withdraw(&keeper.publication).await {
+                tracing::debug!(%error, "the code stays until it expires");
+            }
+        });
+    }
     tokio::select! {
         () = hidden.cancelled() => {}
         () = used => {}
-        () = publish => {}
     }
-    if let Some(publication) = publication
-        && let Err(error) = rendezvous.withdraw(&publication).await
-    {
-        tracing::debug!(%error, "the code stays until it expires");
+    ended.cancel();
+    while keepers.join_next().await.is_some() {}
+}
+
+/// What a shown code stands for. That may be replaced while it is shown.
+fn current(node: &Inner, code: &PairingCode) -> Option<(CodeKind, Option<String>)> {
+    let shares = lock(&node.shares);
+    let shown = shares.shown.iter().find(|shown| shown.code == *code);
+    shown.map(|shown| (shown.kind(), shown.transfer.clone()))
+}
+
+/// Publishes a code on one service, and renews it there.
+struct Keeper {
+    node: Arc<Inner>,
+    code: PairingCode,
+    service: Rendezvous,
+    publication: Arc<Publication>,
+    index: usize,
+    /// Of all services.
+    standings: Arc<Mutex<Vec<Standing>>>,
+}
+
+impl Keeper {
+    async fn listing(&self) -> Option<Listing> {
+        let (kind, _) = current(&self.node, &self.code)?;
+        Some(Listing {
+            kind,
+            device_name: self.node.config.device_name.clone(),
+            ticket: self.node.ticket([0; 16]).await,
+        })
+    }
+
+    /// Works out from where the code can be found. As long as this device is on
+    /// the internet, a failure is only a delay.
+    fn tell(&self, standing: Standing, online: bool) {
+        let reach = {
+            let mut standings = lock(&self.standings);
+            if let Some(own) = standings.get_mut(self.index) {
+                *own = standing;
+            }
+            if standings.contains(&Standing::Listed) {
+                CodeReach::Anywhere
+            } else if online || standings.contains(&Standing::Trying) {
+                CodeReach::Publishing
+            } else {
+                CodeReach::LocalNetwork
+            }
+        };
+        self.node.set_reach(&self.code, reach);
+    }
+
+    async fn run(&self) {
+        let mut listed: Option<(Listing, Instant)> = None;
+        let mut delay = PUBLISH_RETRY;
+        while let Some(wanted) = self.listing().await {
+            if let Some((known, at)) = &listed
+                && *known == wanted
+                && at.elapsed() < Rendezvous::RENEW_EVERY
+            {
+                tokio::time::sleep(ROUTE_CHECK).await;
+                continue;
+            }
+            let online = wanted.ticket.relay_url.is_some();
+            let (service, publication) = (&self.service, &self.publication);
+            let result = match &listed {
+                None => service.publish_as(publication, &wanted).await,
+                Some(_) => service.renew(publication, &wanted).await,
+            };
+            match result {
+                Ok(()) => {
+                    listed = Some((wanted, Instant::now()));
+                    delay = PUBLISH_RETRY;
+                    self.tell(Standing::Listed, online);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a code service did not take the code");
+                    let lost = listed
+                        .as_ref()
+                        .is_none_or(|(_, at)| at.elapsed() >= Rendezvous::LIFETIME);
+                    if lost {
+                        listed = None;
+                        self.tell(Standing::Failed, online);
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_PUBLISH_RETRY);
+                }
+            }
+        }
     }
 }
