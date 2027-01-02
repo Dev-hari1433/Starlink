@@ -208,9 +208,11 @@ class AppModel extends ChangeNotifier {
         if (samples.length > speedSamples) samples.removeAt(0);
       }
       _announce(previous, transfer);
-      if (transfer.phase == Phase.transferring &&
-          !(previous?.isAuthorized ?? false) &&
-          staged.isEmpty) {
+      // A small file is there before anybody sees it move.
+      final begins =
+          transfer.phase == Phase.transferring ||
+          (previous != null && transfer.isMoving);
+      if (begins && !(previous?.isMoving ?? false) && staged.isEmpty) {
         _started.add(null);
       }
     }

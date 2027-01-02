@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:starlink_app/features/transfer/transfer_card.dart';
 import 'package:starlink_app/core/app_model.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 import 'package:shared_preferences_platform_interface/types.dart';
@@ -161,6 +162,27 @@ void main() {
     await app.tap(find.text('Decline'));
     expect(app.engine.calls.last, 'reject t1');
   });
+
+  for (final next in [Phase.transferring, Phase.completed]) {
+    testWidgets('accepted files lead to the transfers: $next', (tester) async {
+      final app = await Harness.start(tester, size: phone);
+      await app.openTab('Receive');
+      await app.show([
+        transfer(phase: Phase.offering, sending: false, awaitingAccept: true),
+      ]);
+      await app.tap(find.text('Accept'));
+      await app.show([
+        transfer(
+          phase: next,
+          sending: false,
+          savedPaths: ['/downloads/holiday.mp4'],
+        ),
+      ]);
+      await app.settle();
+      expect(find.text('Enter 6-Digit Code'), findsNothing);
+      expect(find.byType(TransferCard), findsOneWidget);
+    });
+  }
 
   testWidgets('chosen files go to a nearby device', (tester) async {
     final app = await Harness.start(tester, size: phone);

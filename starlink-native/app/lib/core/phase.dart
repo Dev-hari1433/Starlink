@@ -32,6 +32,16 @@ extension PhaseView on TransferView {
   bool get isWaitingShare =>
       sending && phase == Phase.pairing && !awaitingSas && peerId == null;
 
+  /// Files go over, or did.
+  bool get isMoving => switch (phase) {
+    Phase.transferring ||
+    Phase.paused ||
+    Phase.reconnecting ||
+    Phase.verifying ||
+    Phase.completed => true,
+    _ => false,
+  };
+
   /// Both devices have agreed to talk to each other.
   bool get isAuthorized => switch (phase) {
     Phase.offering ||

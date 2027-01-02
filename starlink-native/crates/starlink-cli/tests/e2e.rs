@@ -110,6 +110,14 @@ fn assert_received(received: &TransferSnapshot, source: &Path) {
     assert!(part_files(Path::new(saved).parent().unwrap()).is_empty());
 }
 
+/// Nothing travels twice, except up to four blocks at the very end, which go
+/// over another lane too when a busy disk or a stuck lane holds them up.
+#[track_caller]
+fn assert_sent_once(wire_bytes: u64, size: u64) {
+    let twice = wire_bytes - size;
+    assert!(twice <= 16 * MIB, "{twice} bytes were sent twice");
+}
+
 /// RAM to RAM, then disk to disk, over one engine.
 async fn throughput(mode: TransportMode, kind: TransportKind, ram_gbps: f64, disk_gbps: f64) {
     const SIZE: u64 = 1024 * MIB;
@@ -138,7 +146,7 @@ async fn throughput(mode: TransportMode, kind: TransportKind, ram_gbps: f64, dis
         let disk = bench::measure(format!("{kind} disk to disk"), &pair, &received);
         assert_eq!(disk.transport, kind);
         assert_eq!(sent.root_hash, received.root_hash);
-        assert_eq!(sent.wire_bytes, SIZE);
+        assert_sent_once(sent.wire_bytes, SIZE);
         assert_received(&received, &source);
         std::fs::remove_file(&received.saved_paths[0]).unwrap();
         let after = bench::disk_write_gbps(dir.path(), SIZE).unwrap();
@@ -324,7 +332,7 @@ async fn test_5_pause_and_resume() {
         receiver.resume(&received).unwrap();
         let received = completed(receiver, &received).await.unwrap();
         let sent = completed(sender, &sent).await.unwrap();
-        assert_eq!(sent.wire_bytes, 256 * MIB, "no block was sent twice");
+        assert_sent_once(sent.wire_bytes, 256 * MIB);
         assert_received(&received, &source);
         pair.stop().await;
     }
