@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use starlink_core::{RelayPolicy, TransportMode};
+use starlink_core::{RelayPolicy, RuntimeProfile, TransportMode};
 
 /// Fast, encrypted, resumable file transfer between your devices.
 #[derive(Debug, Parser)]
@@ -24,6 +24,28 @@ pub struct DeviceArgs {
     /// Relay for networks without a direct path: `public`, `none`, or a URL
     #[arg(long, global = true, default_value = "public", value_parser = parse_relay)]
     pub relay: RelayPolicy,
+    /// How much memory and how many threads to use
+    #[arg(long, global = true, value_enum, default_value = "desktop")]
+    pub profile: Profile,
+    /// Also put 127.0.0.1 into tickets, for tests on one machine
+    #[arg(long, global = true, hide = true)]
+    pub loopback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Profile {
+    Desktop,
+    /// What phones use: 24 MiB of buffers and 2 threads
+    Mobile,
+}
+
+impl From<Profile> for RuntimeProfile {
+    fn from(profile: Profile) -> Self {
+        match profile {
+            Profile::Desktop => Self::Desktop,
+            Profile::Mobile => Self::Mobile,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -34,6 +56,8 @@ pub enum Command {
     Receive(ReceiveArgs),
     /// Watch for devices on the local network
     Discover,
+    /// Check network adapters, relay, NAT and disk
+    Doctor,
     /// Measure encrypted end-to-end throughput on this machine
     Bench(BenchArgs),
 }
@@ -61,9 +85,9 @@ pub struct SendArgs {
     pub paths: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "auto")]
     pub mode: Mode,
-    /// Parallel data lanes
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=8))]
-    pub lanes: u32,
+    /// Parallel data lanes [default: 4, or 2 with --profile mobile]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
+    pub lanes: Option<u32>,
     /// Print a ticket and wait for the receiver (the default without --to)
     #[arg(long, conflicts_with = "to")]
     pub ticket: bool,

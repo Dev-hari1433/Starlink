@@ -1,0 +1,48 @@
+import 'package:material_ui/material_ui.dart' show ThemeMode;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../src/rust/api/types.dart';
+
+/// Choices that survive a restart.
+class AppSettings {
+  AppSettings(
+    this._store, {
+    required this.defaultName,
+    required this.defaultDir,
+  });
+
+  final SharedPreferencesWithCache _store;
+  final String defaultName;
+  final String defaultDir;
+
+  static Future<AppSettings> load({
+    required String defaultName,
+    required String defaultDir,
+  }) async => AppSettings(
+    await SharedPreferencesWithCache.create(
+      cacheOptions: const SharedPreferencesWithCacheOptions(),
+    ),
+    defaultName: defaultName,
+    defaultDir: defaultDir,
+  );
+
+  String get deviceName => _store.getString('deviceName') ?? defaultName;
+  String get downloadDir => _store.getString('downloadDir') ?? defaultDir;
+  bool get explorerMenu => _store.getBool('explorerMenu') ?? false;
+  Mode get mode => _named(Mode.values, 'mode') ?? Mode.auto;
+  ThemeMode get themeMode =>
+      _named(ThemeMode.values, 'themeMode') ?? ThemeMode.system;
+
+  Future<void> setDeviceName(String value) =>
+      _store.setString('deviceName', value);
+  Future<void> setDownloadDir(String value) =>
+      _store.setString('downloadDir', value);
+  Future<void> setExplorerMenu(bool value) =>
+      _store.setBool('explorerMenu', value);
+  Future<void> setMode(Mode value) => _store.setString('mode', value.name);
+  Future<void> setThemeMode(ThemeMode value) =>
+      _store.setString('themeMode', value.name);
+
+  T? _named<T extends Enum>(List<T> values, String key) =>
+      values.asNameMap()[_store.getString(key)];
+}

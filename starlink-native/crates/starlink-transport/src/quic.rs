@@ -1,10 +1,19 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
-    endpoint::{Connection, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets},
+    Watcher as _,
+    endpoint::{
+        Connection, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, RecvStream, SendStream,
+        VarInt, presets,
+    },
 };
+use starlink_discovery::nic;
 use starlink_protocol::{ALPN, DeviceIdentity, Digest, HandshakeRole, ProtocolError};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -14,8 +23,6 @@ use crate::{
     session::{EXPORTER_LABEL, HANDSHAKE_TIMEOUT, authenticate},
 };
 
-const STREAM_WINDOW: u32 = 32 * 1024 * 1024;
-const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 const IDLE_TIMEOUT_MS: u32 = 15_000;
 /// Finds jumbo frames where the path supports them; discovery falls back by itself.
 const MAX_MTU: u16 = 8_952;
@@ -23,11 +30,72 @@ const MAX_PENDING: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a new ticket waits for a relay assignment.
 const RELAY_WAIT: Duration = Duration::from_secs(5);
+/// How long it waits for the endpoint's own addresses, which usually takes
+/// a few milliseconds.
+const ADDRESS_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a diagnosis waits for the first network probe.
+const PROBE_WAIT: Duration = Duration::from_secs(8);
+
+/// Flow-control windows, in bytes. They bound what QUIC may buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuicWindows {
+    pub stream: u32,
+    pub connection: u32,
+}
+
+impl QuicWindows {
+    /// Keeps a gigabit path with a long round trip busy.
+    pub const LARGE: Self = Self {
+        stream: 32 * 1024 * 1024,
+        connection: 64 * 1024 * 1024,
+    };
+    /// For phones, where memory is the tighter limit.
+    pub const SMALL: Self = Self {
+        stream: 6 * 1024 * 1024,
+        connection: 12 * 1024 * 1024,
+    };
+}
+
+impl Default for QuicWindows {
+    fn default() -> Self {
+        Self::LARGE
+    }
+}
+
+/// How the router in front of this device treats UDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatMapping {
+    /// No probe finished, or relays are disabled.
+    Unknown,
+    /// The public address is this device's own.
+    Open,
+    /// One public port for all peers: direct connections usually work.
+    Consistent,
+    /// Another public port for each peer (symmetric): often needs a relay.
+    PerPeer,
+    /// No UDP answer from the internet: transfers go through a relay.
+    UdpBlocked,
+}
+
+/// Result of probing the internet side of this device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuicDiagnosis {
+    pub relay_url: Option<String>,
+    pub relay_connected: bool,
+    pub relay_rtt: Option<Duration>,
+    pub nat: NatMapping,
+    pub public_v4: Option<SocketAddr>,
+    pub public_v6: Option<SocketAddr>,
+    pub captive_portal: bool,
+}
 
 /// Session over one `iroh` connection.
 #[derive(Debug)]
 pub struct QuicSession {
     connection: Connection,
+    /// Reported while the connection moves between two paths.
+    last_path: Mutex<PathInfo>,
 }
 
 #[async_trait]
@@ -39,35 +107,47 @@ impl TransportSession for QuicSession {
             .find(|path| path.is_selected())
             .or_else(|| paths.iter().next());
         match active {
-            Some(path) => PathInfo {
-                kind: if path.is_relay() {
-                    TransportKind::QuicRelay
-                } else {
-                    TransportKind::QuicDirect
-                },
-                remote: match path.remote_addr() {
-                    TransportAddr::Ip(addr) => addr.to_string(),
-                    TransportAddr::Relay(url) => url.to_string(),
-                    _ => "custom".to_owned(),
-                },
-                rtt: Some(path.rtt()),
-            },
-            None => PathInfo {
-                kind: TransportKind::QuicRelay,
-                remote: "migrating".to_owned(),
-                rtt: None,
-            },
+            Some(path) => {
+                let info = PathInfo {
+                    kind: if path.is_relay() {
+                        TransportKind::QuicRelay
+                    } else {
+                        TransportKind::QuicDirect
+                    },
+                    remote: match path.remote_addr() {
+                        TransportAddr::Ip(addr) => addr.to_string(),
+                        TransportAddr::Relay(url) => url.to_string(),
+                        _ => "custom".to_owned(),
+                    },
+                    rtt: Some(path.rtt()),
+                };
+                info.clone_into(
+                    &mut self
+                        .last_path
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+                info
+            }
+            None => self
+                .last_path
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
     }
 
     async fn open_send_lanes(&self, lanes: usize) -> Result<Vec<LaneTx>, TransportError> {
         let mut opened = Vec::with_capacity(lanes);
-        for _ in 0..lanes.clamp(1, MAX_LANES) {
+        for lane in 0..lanes.clamp(1, MAX_LANES) as i32 {
             let stream = self
                 .connection
                 .open_uni()
                 .await
                 .map_err(TransportError::quic)?;
+            // On a slow connection, one block after the other gets through
+            // instead of all of them at the same time.
+            stream.set_priority(-lane).map_err(TransportError::quic)?;
             opened.push(LaneTx::Quic(stream));
         }
         Ok(opened)
@@ -95,13 +175,13 @@ pub struct IrohQuicTransport {
     relays_enabled: bool,
 }
 
-fn transport_config() -> Result<QuicTransportConfig, TransportError> {
+fn transport_config(windows: QuicWindows) -> Result<QuicTransportConfig, TransportError> {
     let mut mtu = MtuDiscoveryConfig::default();
     mtu.upper_bound(MAX_MTU);
     Ok(QuicTransportConfig::builder()
-        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
-        .receive_window(VarInt::from_u32(CONNECTION_WINDOW))
-        .send_window(u64::from(CONNECTION_WINDOW))
+        .stream_receive_window(VarInt::from_u32(windows.stream))
+        .receive_window(VarInt::from_u32(windows.connection))
+        .send_window(u64::from(windows.connection))
         .max_concurrent_bidi_streams(VarInt::from_u32(1))
         .max_concurrent_uni_streams(VarInt::from_u32(MAX_LANES as u32))
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(IDLE_TIMEOUT_MS))))
@@ -115,6 +195,7 @@ impl IrohQuicTransport {
         identity: Arc<DeviceIdentity>,
         device_name: String,
         relays: &RelayPolicy,
+        windows: QuicWindows,
         ready: mpsc::Sender<AuthenticatedSession>,
     ) -> Result<Self, TransportError> {
         let builder = match relays {
@@ -122,18 +203,24 @@ impl IrohQuicTransport {
             RelayPolicy::Disabled => {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             }
-            RelayPolicy::Custom(urls) => {
+            RelayPolicy::Custom(urls) | RelayPolicy::Only(urls) => {
                 let urls = urls
                     .iter()
                     .map(|url| url.parse::<RelayUrl>().map_err(TransportError::quic))
                     .collect::<Result<Vec<_>, _>>()?;
-                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(urls))
+                let builder =
+                    Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(urls));
+                if matches!(relays, RelayPolicy::Only(_)) {
+                    builder.clear_ip_transports()
+                } else {
+                    builder
+                }
             }
         };
         let endpoint = builder
             .secret_key(SecretKey::from_bytes(identity.seed()))
             .alpns(vec![ALPN.to_vec()])
-            .transport_config(transport_config()?)
+            .transport_config(transport_config(windows)?)
             .bind()
             .await
             .map_err(TransportError::quic)?;
@@ -160,9 +247,80 @@ impl IrohQuicTransport {
         {
             tracing::warn!("no relay reachable; advertising direct addresses only");
         }
-        let addr = self.endpoint.addr();
+        // Right after the start, the endpoint may not have listed its own
+        // addresses yet. A ticket without any route would be useless.
+        let mut watcher = self.endpoint.watch_addr();
+        let mut addr = watcher.get();
+        let routes = async {
+            while addr.is_empty() {
+                match watcher.updated().await {
+                    Ok(next) => addr = next,
+                    Err(_disconnected) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(ADDRESS_WAIT, routes).await;
         let relay = addr.relay_urls().next().map(ToString::to_string);
         (addr.ip_addrs().copied().collect(), relay)
+    }
+
+    /// Waits for the network probes of the endpoint and summarizes them.
+    pub async fn diagnose(&self) -> QuicDiagnosis {
+        let mut diagnosis = QuicDiagnosis {
+            relay_url: None,
+            relay_connected: false,
+            relay_rtt: None,
+            nat: NatMapping::Unknown,
+            public_v4: None,
+            public_v6: None,
+            captive_portal: false,
+        };
+        if !self.relays_enabled {
+            return diagnosis;
+        }
+        let mut reports = self.endpoint.net_report();
+        let probes = async {
+            self.endpoint.online().await;
+            reports.initialized().await
+        };
+        // Without internet access there is no first report.
+        let report = tokio::time::timeout(PROBE_WAIT, probes).await.ok();
+        for status in self.endpoint.home_relay_status().get() {
+            diagnosis.relay_url = Some(status.url().to_string());
+            diagnosis.relay_connected |= status.is_connected();
+        }
+        let Some(report) = report.or_else(|| self.endpoint.net_report().get()) else {
+            return diagnosis;
+        };
+        diagnosis.public_v4 = report.global_v4.map(SocketAddr::V4);
+        diagnosis.public_v6 = report.global_v6.map(SocketAddr::V6);
+        diagnosis.captive_portal = report.captive_portal == Some(true);
+        diagnosis.relay_rtt = report
+            .relay_latency
+            .iter()
+            .filter(|(_, url, _)| Some(url.to_string()) == diagnosis.relay_url)
+            .map(|(_, _, latency)| latency)
+            .min();
+        let own = nic::adapters();
+        let is_own = |addr: Option<SocketAddr>| {
+            addr.is_some_and(|addr| own.iter().any(|adapter| adapter.address == addr.ip()))
+        };
+        let varies = [
+            report.mapping_varies_by_dest_ipv4,
+            report.mapping_varies_by_dest_ipv6,
+        ];
+        diagnosis.nat = if !report.udp_v4 && !report.udp_v6 {
+            NatMapping::UdpBlocked
+        } else if is_own(diagnosis.public_v4) {
+            NatMapping::Open
+        } else if varies[0].or(varies[1]) == Some(true) {
+            NatMapping::PerPeer
+        } else if varies[0].or(varies[1]) == Some(false) {
+            NatMapping::Consistent
+        } else {
+            NatMapping::Unknown
+        };
+        diagnosis
     }
 
     /// Ports of the locally bound UDP sockets.
@@ -188,8 +346,8 @@ impl IrohQuicTransport {
         let (send, recv) = connection.open_bi().await.map_err(TransportError::quic)?;
         establish(
             connection,
-            ControlTx::new(send),
-            ControlRx::new(recv),
+            send,
+            recv,
             HandshakeRole::Dialer,
             &self.identity,
             &self.device_name,
@@ -204,12 +362,15 @@ impl IrohQuicTransport {
 
 async fn establish(
     connection: Connection,
-    mut tx: ControlTx,
-    mut rx: ControlRx,
+    send: SendStream,
+    recv: RecvStream,
     role: HandshakeRole,
     identity: &DeviceIdentity,
     device_name: &str,
 ) -> Result<AuthenticatedSession, TransportError> {
+    // A cancel must not wait behind megabytes of file data.
+    send.set_priority(1).map_err(TransportError::quic)?;
+    let (mut tx, mut rx) = (ControlTx::new(send), ControlRx::new(recv));
     let mut binding: Digest = [0; 32];
     connection
         .export_keying_material(&mut binding, EXPORTER_LABEL, b"")
@@ -227,7 +388,14 @@ async fn establish(
     )
     .await?;
     Ok(AuthenticatedSession {
-        session: Arc::new(QuicSession { connection }),
+        session: Arc::new(QuicSession {
+            connection,
+            last_path: Mutex::new(PathInfo {
+                kind: TransportKind::QuicRelay,
+                remote: "connecting".to_owned(),
+                rtt: None,
+            }),
+        }),
         control_tx: tx,
         control_rx: rx,
         peer,
@@ -262,8 +430,8 @@ async fn accept_loop(
                 let (send, recv) = connection.accept_bi().await.map_err(TransportError::quic)?;
                 establish(
                     connection,
-                    ControlTx::new(send),
-                    ControlRx::new(recv),
+                    send,
+                    recv,
                     HandshakeRole::Listener,
                     &identity,
                     &name,

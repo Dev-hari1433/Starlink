@@ -5,10 +5,12 @@
 //! foreign-function layer can expose it without adapters.
 
 pub mod api;
+mod doctor;
 pub mod error;
 pub mod fsm;
 mod link;
 mod node;
+mod profile;
 mod receive;
 mod send;
 mod telemetry;
@@ -16,11 +18,15 @@ mod transfer;
 
 pub use api::{
     AcceptPolicy, Direction, NearbyDevice, NodeConfig, NodeEvent, PeerTarget, ShareInfo,
-    TransferSnapshot,
+    TransferFile, TransferSnapshot,
 };
+pub use doctor::{AdapterReport, DoctorReport};
 pub use error::{CoreError, TransferError};
 pub use fsm::TransferState;
 pub use node::StarlinkNode;
-pub use starlink_storage::{MemoryProfile, PayloadSource, SlabPoolStats};
-pub use starlink_transport::{RelayPolicy, TransportKind, TransportMode};
+pub use profile::RuntimeProfile;
+pub use starlink_discovery::nic::AdapterKind;
+pub use starlink_protocol::ContentKind;
+pub use starlink_storage::{PayloadSource, SlabPoolStats, TrustedPeer};
+pub use starlink_transport::{NatMapping, RelayPolicy, TransportKind, TransportMode};
 pub use telemetry::TelemetryEvent;

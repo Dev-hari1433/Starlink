@@ -17,6 +17,7 @@ pub mod tls;
 pub use control_io::{ControlRx, ControlTx};
 pub use error::TransportError;
 pub use lane::{LaneRx, LaneTx};
+pub use quic::{NatMapping, QuicDiagnosis, QuicWindows};
 pub use router::{RouterConfig, TransportRouter};
 pub use session::{
     AuthenticatedSession, PathInfo, PeerAddr, RelayPolicy, TransportKind, TransportMode,

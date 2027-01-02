@@ -2,6 +2,7 @@
 //! and the device-identity handshake. This crate performs no I/O.
 
 pub mod bitset;
+mod bounded;
 pub mod control;
 pub mod error;
 pub mod frame;
@@ -16,7 +17,7 @@ pub use error::ProtocolError;
 pub use frame::{BlockKind, DATA_HEADER_LEN, DIGEST_LEN, DataHeader};
 pub use identity::{DeviceId, DeviceIdentity, Handshake, HandshakeRole, PeerAuth, derive_sas};
 pub use integrity::{Digest, DigestLedger, hash_block, root_hash};
-pub use manifest::{FileEntry, Manifest};
+pub use manifest::{ContentKind, FileEntry, Manifest};
 pub use plan::{BlockDesc, BlockLayout, TransferPlan};
 
 /// Application protocol identifier used by both transports.

@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -8,7 +11,7 @@ use starlink_protocol::{
     TransferId, TransferPlan, hash_block,
 };
 use starlink_storage::{BlockSink, DiskSink, IncomingRecord, StorageError};
-use starlink_transport::{LaneRx, TransportError, TransportSession};
+use starlink_transport::{LaneRx, TransportError};
 use tokio::sync::mpsc;
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
@@ -20,13 +23,12 @@ use crate::{
     link::Link,
     node::Inner,
     send::{MAX_RESENDS, STALL_TIMEOUT, apply_remote_pause, set_progress, unexpected},
-    transfer::{SessionEnd, Transfer},
+    transfer::{PREVIEW_FILES, Question, Route, SessionEnd, Transfer},
 };
 
 /// Commit a checkpoint after this many bytes or this much time.
 const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
-const PREVIEW_FILES: usize = 10;
 
 enum Event {
     Written { index: u32, digest: Digest },
@@ -260,6 +262,7 @@ async fn prepare(
     let peer = link.peer.clone();
     let manifest = Arc::new(manifest);
     let plan = Arc::new(TransferPlan::new(&manifest).map_err(TransferError::from)?);
+    transfer.set_manifest(manifest.clone());
     let stats = &transfer.stats;
     stats
         .total_bytes
@@ -276,7 +279,15 @@ async fn prepare(
     {
         return Ok(state);
     }
-    if node.config.accept == AcceptPolicy::Ask {
+    let asks = match node.config.accept {
+        // Whoever entered the ticket or code already asked for these files.
+        _ if matches!(transfer.route, Route::Dial { .. }) => false,
+        AcceptPolicy::Ask => true,
+        AcceptPolicy::AcceptTrusted => !node.is_trusted(peer.device_id, None).await,
+        AcceptPolicy::AcceptAll => false,
+    };
+    if asks {
+        transfer.set_question(Some(Question::AcceptOffer));
         transfer.emit(NodeEvent::OfferReceived {
             transfer_id: transfer.id.clone(),
             peer_id: peer.device_id.to_string(),
@@ -294,6 +305,7 @@ async fn prepare(
         let decided = link
             .wait_for(async { decision.wait_for(Option::is_some).await.map(|value| *value) })
             .await?;
+        transfer.set_question(None);
         match decided {
             None => return Err(SessionEnd::PeerCancelled),
             Some(Ok(Some(true))) => {}
@@ -313,7 +325,7 @@ async fn prepare(
         BlockSink::Discard
     } else {
         let (manifest, plan) = (manifest.clone(), plan.clone());
-        let (store, out_dir) = (node.store.clone(), node.config.download_dir.clone());
+        let (store, out_dir) = (node.store.clone(), node.download_dir());
         node.io
             .run(move || {
                 let record_manifest = manifest.as_ref().clone();
@@ -403,16 +415,21 @@ async fn load_checkpoint(
 }
 
 /// Runs until every block is verified and the sender has announced its root.
+/// How long the receiver stays silent while parts of a block arrive.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(5);
+
 async fn receive_blocks(
     node: &Arc<Inner>,
     transfer: &Arc<Transfer>,
     state: &mut ReceiveState,
     link: &mut Link,
 ) -> Result<Digest, SessionEnd> {
-    let _stop_lanes = spawn_lanes(node, transfer, state, link.session.clone());
+    let _stop_lanes = spawn_lanes(node, transfer, state, link);
     let mut paused = transfer.paused.subscribe();
     let mut peer_knows_paused = *paused.borrow_and_update();
     let mut last_progress = Instant::now();
+    let mut last_ack = Instant::now();
+    let mut arrived = link.arrived.load(Ordering::Relaxed);
     let mut ticks = tokio::time::interval(Duration::from_millis(250));
     let mut damaged = 0u32;
     let mut root = None;
@@ -456,6 +473,7 @@ async fn receive_blocks(
                 }
                 if !acks.is_empty() {
                     last_progress = Instant::now();
+                    last_ack = last_progress;
                     link.send(ControlFrame::BlockAck { indices: acks }).await?;
                 }
                 if state.commit_due() {
@@ -499,6 +517,16 @@ async fn receive_blocks(
             _ = ticks.tick() => {
                 if state.commit_due() || *transfer.paused.borrow() {
                     state.commit(node);
+                }
+                // On a slow connection a block takes longer than the sender waits.
+                let now_arrived = link.arrived.load(Ordering::Relaxed);
+                if now_arrived != arrived {
+                    arrived = now_arrived;
+                    last_progress = Instant::now();
+                    if last_ack.elapsed() > SIGN_OF_LIFE {
+                        last_ack = last_progress;
+                        link.send(ControlFrame::BlockAck { indices: Vec::new() }).await?;
+                    }
                 }
                 let idle_ok = *transfer.paused.borrow() || state.received.is_complete();
                 if !idle_ok && last_progress.elapsed() > STALL_TIMEOUT {
@@ -573,8 +601,9 @@ fn spawn_lanes(
     node: &Arc<Inner>,
     transfer: &Arc<Transfer>,
     state: &ReceiveState,
-    session: Arc<dyn TransportSession>,
+    link: &Link,
 ) -> DropGuard {
+    let session = link.session.clone();
     let stop = CancellationToken::new();
     let context = LaneContext {
         node: node.clone(),
@@ -583,6 +612,7 @@ fn spawn_lanes(
         sink: state.sink.clone(),
         events: state.events_tx.clone(),
         jobs: state.jobs.clone(),
+        arrived: link.arrived.clone(),
     };
     let token = stop.clone();
     state.jobs.spawn(async move {
@@ -618,6 +648,7 @@ struct LaneContext {
     sink: Arc<BlockSink>,
     events: mpsc::UnboundedSender<Event>,
     jobs: TaskTracker,
+    arrived: Arc<AtomicU64>,
 }
 
 impl From<TransportError> for Event {
@@ -646,7 +677,7 @@ impl LaneContext {
                 .acquire(block.payload_len as usize)
                 .await
                 .map_err(|error| Event::Failed(error.into()))?;
-            let digest = lane.recv_payload(slab.as_mut()).await?;
+            let digest = lane.recv_payload(slab.as_mut(), &self.arrived).await?;
             self.transfer
                 .stats
                 .wire_bytes

@@ -7,6 +7,7 @@ pub mod checkpoint;
 pub mod error;
 pub mod io_pool;
 pub mod paths;
+pub mod platform;
 pub mod pool;
 pub mod sink;
 pub mod source;

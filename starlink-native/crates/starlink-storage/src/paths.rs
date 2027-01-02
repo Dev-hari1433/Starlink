@@ -241,6 +241,7 @@ mod tests {
             modified_ms: 0,
         };
         let manifest = Manifest {
+            content: Default::default(),
             files: ["video.mp4", "video.mp4", "photos/a", "photos/b", "photos/a"]
                 .map(entry)
                 .into(),

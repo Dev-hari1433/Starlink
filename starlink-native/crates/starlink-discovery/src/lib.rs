@@ -3,6 +3,7 @@
 pub mod code;
 pub mod error;
 pub mod mdns;
+pub mod nic;
 pub mod ticket;
 
 pub use code::PairingCode;

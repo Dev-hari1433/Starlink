@@ -46,6 +46,9 @@ pub enum RelayPolicy {
     Public,
     /// Your own relay servers.
     Custom(Vec<String>),
+    /// Everything through your own relay servers, never directly. The other
+    /// device does not learn this device's address.
+    Only(Vec<String>),
     /// Direct connections only.
     Disabled,
 }

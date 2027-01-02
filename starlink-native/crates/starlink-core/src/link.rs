@@ -13,7 +13,8 @@ use starlink_transport::{AuthenticatedSession, ControlRx, ControlTx, TransportSe
 use tokio::{sync::mpsc, task::JoinSet};
 
 const HEARTBEAT: Duration = Duration::from_secs(1);
-/// A peer that sends nothing, not even heartbeats, for this long is gone.
+/// A peer that sends nothing, neither heartbeats nor file data, for this long
+/// is gone.
 const LIVENESS: Duration = Duration::from_secs(10);
 /// How long a closing side waits for its last message to be taken.
 const LINGER: Duration = Duration::from_millis(300);
@@ -35,6 +36,9 @@ pub(crate) struct Link {
     /// The peer proved possession of a ticket secret, or we dialed by ticket.
     pub verified: bool,
     pub rtt_us: Arc<AtomicU64>,
+    /// File data received so far, in bytes. On a congested connection it keeps
+    /// coming while heartbeats are held up.
+    pub arrived: Arc<AtomicU64>,
     outgoing: mpsc::Sender<Outgoing>,
     incoming: mpsc::Receiver<ControlFrame>,
     stash: VecDeque<ControlFrame>,
@@ -53,6 +57,7 @@ impl Link {
         let (out_tx, out_rx) = mpsc::channel(64);
         let (in_tx, in_rx) = mpsc::channel(64);
         let rtt_us = Arc::new(AtomicU64::new(0));
+        let arrived = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
         let mut tasks = JoinSet::new();
         tasks.spawn(write_loop(control_tx, out_rx, epoch));
@@ -61,6 +66,7 @@ impl Link {
             in_tx,
             out_tx.clone(),
             rtt_us.clone(),
+            arrived.clone(),
             epoch,
         ));
         Self {
@@ -68,6 +74,7 @@ impl Link {
             peer,
             verified: false,
             rtt_us,
+            arrived,
             outgoing: out_tx,
             incoming: in_rx,
             stash: VecDeque::new(),
@@ -110,6 +117,23 @@ impl Link {
                 },
             }
         }
+    }
+
+    /// Looks for a goodbye after the connection seemed to break. A peer that
+    /// cancels closes its data lanes while the message is still on its way.
+    pub async fn last_word(&mut self) -> Option<ControlFrame> {
+        let search = async {
+            loop {
+                match self.recv().await {
+                    Ok(frame @ (ControlFrame::Cancel | ControlFrame::Error { .. })) => {
+                        return Some(frame);
+                    }
+                    Ok(_) => {}
+                    Err(Lost(_)) => return None,
+                }
+            }
+        };
+        tokio::time::timeout(LINGER, search).await.ok().flatten()
     }
 
     /// Sends a last message, gives the peer a moment to take it, and closes.
@@ -163,8 +187,10 @@ async fn read_loop(
     incoming: mpsc::Sender<ControlFrame>,
     outgoing: mpsc::Sender<Outgoing>,
     rtt_us: Arc<AtomicU64>,
+    arrived: Arc<AtomicU64>,
     epoch: Instant,
 ) {
+    let mut seen = 0;
     loop {
         match tokio::time::timeout(LIVENESS, control.recv()).await {
             Ok(Ok(ControlFrame::Ping { seq })) => {
@@ -187,6 +213,11 @@ async fn read_loop(
                 return;
             }
             Err(_) => {
+                let now = arrived.load(Ordering::Relaxed);
+                if now != seen {
+                    seen = now;
+                    continue;
+                }
                 tracing::debug!("peer stopped responding");
                 return;
             }

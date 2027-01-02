@@ -7,7 +7,6 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use starlink_protocol::{
     BlockBitSet, BlockLayout, DigestLedger, Manifest, TransferPlan, hash_block,
@@ -17,6 +16,7 @@ use starlink_protocol::{
 use crate::{
     StorageError,
     paths::{free_variation, part_path, place},
+    platform::{clear_sparse, free_space, is_transient_lock, preallocate, retry_while},
 };
 
 /// Open handles tolerated before a finished file is synced and closed inline.
@@ -138,9 +138,7 @@ impl DiskSink {
                 .open(&part)
                 .map_err(StorageError::io("cannot create", &part))?;
             if entry.size > 0 {
-                // Reserve real blocks where the filesystem can; otherwise a sparse length.
-                file.allocate(entry.size)
-                    .or_else(|_| file.set_len(entry.size))
+                preallocate(&file, entry.size)
                     .map_err(StorageError::io("cannot allocate", &part))?;
             }
         }
@@ -336,6 +334,7 @@ impl DiskSink {
             // Cosmetic; some filesystems refuse it.
             let _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(ms));
         }
+        clear_sparse(&file);
         file.sync_data()
             .map_err(StorageError::io("cannot sync", &part))?;
         drop(file);
@@ -346,7 +345,8 @@ impl DiskSink {
         } else {
             target
         };
-        fs::rename(&part, &target).map_err(StorageError::io("cannot rename", &part))?;
+        retry_while(is_transient_lock, || fs::rename(&part, &target))
+            .map_err(StorageError::io("cannot rename", &part))?;
         Ok(target)
     }
 
@@ -390,11 +390,18 @@ impl SinkLayout {
 
     /// Best-effort removal of everything unfinished. Finished files are kept.
     pub fn remove_parts(&self) {
+        // One stubborn lock is waited out; a whole folder of them is not.
+        let mut patient = true;
         for relative in &self.files {
             let part = part_path(&self.out_dir.join(relative));
-            if let Err(error) = fs::remove_file(&part)
+            let removed = retry_while(
+                |error| patient && is_transient_lock(error),
+                || fs::remove_file(&part),
+            );
+            if let Err(error) = removed
                 && error.kind() != io::ErrorKind::NotFound
             {
+                patient = false;
                 tracing::warn!(path = %part.display(), %error, "cannot remove part file");
             }
         }
@@ -407,7 +414,7 @@ impl SinkLayout {
 
 /// Fails unless `dir` has room for `needed` more bytes.
 pub fn check_space(dir: &Path, needed: u64) -> Result<(), StorageError> {
-    let available = fs4::available_space(dir).map_err(StorageError::io("cannot inspect", dir))?;
+    let available = free_space(dir).map_err(StorageError::io("cannot inspect", dir))?;
     if available < needed {
         return Err(StorageError::InsufficientSpace { needed, available });
     }

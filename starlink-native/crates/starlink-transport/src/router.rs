@@ -1,12 +1,13 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use starlink_discovery::nic;
 use starlink_protocol::DeviceIdentity;
 use tokio::sync::mpsc;
 
 use crate::{
     AuthenticatedSession, PeerAddr, RelayPolicy, TransportError, TransportMode,
-    quic::IrohQuicTransport,
-    tcp::{LanTcpTransport, local_lan_ips},
+    quic::{IrohQuicTransport, QuicDiagnosis, QuicWindows},
+    tcp::LanTcpTransport,
 };
 
 /// If QUIC wins the race, LAN TCP still gets this long to take over.
@@ -23,6 +24,7 @@ pub struct RouterConfig {
     /// `0` picks a free port.
     pub lan_port: u16,
     pub relays: RelayPolicy,
+    pub quic_windows: QuicWindows,
     /// Also advertise loopback addresses, for peers on the same machine.
     pub advertise_loopback: bool,
 }
@@ -62,6 +64,7 @@ impl TransportRouter {
                 identity,
                 config.device_name.clone(),
                 &config.relays,
+                config.quic_windows,
                 ready_tx,
             );
             Some(transport.await?)
@@ -88,7 +91,7 @@ impl TransportRouter {
         let Some(port) = self.lan_port() else {
             return Vec::new();
         };
-        local_lan_ips(self.config.advertise_loopback)
+        nic::lan_ips(self.config.advertise_loopback)
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect()
@@ -100,6 +103,8 @@ impl TransportRouter {
             return (Vec::new(), None);
         };
         let (mut addrs, relay) = quic.advertised().await;
+        let adapters = nic::adapters();
+        addrs.retain(|addr| !nic::is_unreachable_own_address(&adapters, addr.ip()));
         if self.config.advertise_loopback {
             for socket in quic.bound_sockets() {
                 if socket.is_ipv4() {
@@ -108,6 +113,14 @@ impl TransportRouter {
             }
         }
         (addrs, relay)
+    }
+
+    /// Probes the internet side of this device. `None` when QUIC is disabled.
+    pub async fn diagnose(&self) -> Option<QuicDiagnosis> {
+        match &self.quic {
+            Some(quic) => Some(quic.diagnose().await),
+            None => None,
+        }
     }
 
     /// Connects with the preferred engine for this peer.
@@ -210,6 +223,7 @@ mod tests {
             mode,
             lan_port: 0,
             relays: RelayPolicy::Disabled,
+            quic_windows: QuicWindows::default(),
             advertise_loopback: true,
         };
         let (router, ready) = TransportRouter::bind(identity, config).await?;
@@ -276,7 +290,7 @@ mod tests {
             };
             while let Some(got) = lane.recv_header().await? {
                 let mut out = vec![0; got.payload_len as usize];
-                let digest = lane.recv_payload(&mut out).await?;
+                let digest = lane.recv_payload(&mut out, &Default::default()).await?;
                 assert_eq!((got, digest), (header, hash_block(&out)));
                 blocks += 1;
             }

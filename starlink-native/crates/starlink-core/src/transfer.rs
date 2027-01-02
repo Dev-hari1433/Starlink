@@ -6,13 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use starlink_protocol::{DeviceId, Digest, Intent, PeerAuth, TransferId};
+use starlink_protocol::{ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId};
 use starlink_transport::{PeerAddr, TransportKind, TransportMode, TransportSession};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CoreError, Direction, NodeEvent, TransferError, TransferSnapshot, TransferState,
+    CoreError, Direction, NodeEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
     fsm::TransferFsm,
     link::{Link, Lost},
     receive::ReceiveState,
@@ -131,15 +131,43 @@ pub(crate) struct RouteInfo {
     pub rtt_ms: Option<f64>,
 }
 
+impl ActiveSession {
+    fn route(&self) -> RouteInfo {
+        let path = self.session.path();
+        let measured = self.rtt_us.load(Ordering::Relaxed);
+        RouteInfo {
+            remote: path.remote,
+            rtt_ms: path
+                .rtt
+                .map(|rtt| rtt.as_secs_f64() * 1e3)
+                .or_else(|| (measured > 0).then_some(measured as f64 / 1e3)),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Details {
     peer: Option<PeerAuth>,
     active: Option<ActiveSession>,
     last_transport: Option<TransportKind>,
+    last_route: Option<RouteInfo>,
     clock: Clock,
     root: Option<Digest>,
     saved_paths: Vec<String>,
+    manifest: Option<Arc<Manifest>>,
+    sas_code: Option<String>,
+    question: Option<Question>,
 }
+
+/// What a person has to answer before the transfer goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    DoCodesMatch,
+    AcceptOffer,
+}
+
+/// Files listed in a snapshot.
+pub(crate) const PREVIEW_FILES: usize = 10;
 
 /// Shared handle of one transfer: the state machine, controls and counters.
 pub(crate) struct Transfer {
@@ -262,13 +290,42 @@ impl Transfer {
 
     pub fn detach(&self) {
         self.stats.lanes.store(0, Ordering::Relaxed);
-        lock(&self.details).active = None;
+        let mut details = lock(&self.details);
+        if let Some(active) = details.active.take() {
+            details.last_route = Some(active.route());
+        }
     }
 
     pub fn finish(&self, root: Digest, saved_paths: Vec<String>) {
         let mut details = lock(&self.details);
         details.root = Some(root);
         details.saved_paths = saved_paths;
+    }
+
+    pub fn set_manifest(&self, manifest: Arc<Manifest>) {
+        lock(&self.details).manifest = Some(manifest);
+    }
+
+    pub fn set_sas_code(&self, code: &str) {
+        lock(&self.details).sas_code = Some(code.to_owned());
+    }
+
+    /// Set before the matching event is sent and cleared once answered.
+    pub fn set_question(&self, question: Option<Question>) {
+        lock(&self.details).question = question;
+    }
+
+    pub fn files(&self, limit: usize) -> Vec<TransferFile> {
+        let manifest = lock(&self.details).manifest.clone();
+        manifest.map_or_else(Vec::new, |manifest| {
+            let files = manifest.files.iter().take(limit);
+            files
+                .map(|file| TransferFile {
+                    path: file.path.clone(),
+                    size: file.size,
+                })
+                .collect()
+        })
     }
 
     pub fn root(&self) -> Option<Digest> {
@@ -292,22 +349,23 @@ impl Transfer {
         }
     }
 
+    /// The route in use, or the last one after the transfer ended.
     pub fn route_info(&self) -> Option<RouteInfo> {
-        let active = lock(&self.details).active.clone()?;
-        let path = active.session.path();
-        let measured = active.rtt_us.load(Ordering::Relaxed);
-        Some(RouteInfo {
-            remote: path.remote,
-            rtt_ms: path
-                .rtt
-                .map(|rtt| rtt.as_secs_f64() * 1e3)
-                .or_else(|| (measured > 0).then(|| measured as f64 / 1e3)),
-        })
+        let ended = self.state().is_terminal();
+        let details = lock(&self.details);
+        match &details.active {
+            Some(active) => Some(active.route()),
+            None => details.last_route.clone().filter(|_| ended),
+        }
     }
 
     pub fn snapshot(&self) -> TransferSnapshot {
         let state = self.state();
-        let details = lock(&self.details);
+        let ended = state.is_terminal();
+        let mut details = lock(&self.details);
+        if let Some(active) = &details.active {
+            details.last_transport = Some(active.session.path().kind);
+        }
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let load32 = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
         TransferSnapshot {
@@ -316,11 +374,7 @@ impl Transfer {
             state,
             peer_id: details.peer.as_ref().map(|peer| peer.device_id.to_string()),
             peer_name: details.peer.as_ref().map(|peer| peer.device_name.clone()),
-            transport: details
-                .active
-                .as_ref()
-                .map(|active| active.session.path().kind)
-                .or(details.last_transport),
+            transport: details.last_transport,
             file_count: load32(&self.stats.file_count),
             total_bytes: load(&self.stats.total_bytes),
             verified_bytes: load(&self.stats.verified_bytes),
@@ -335,6 +389,17 @@ impl Transfer {
             finalize_ms: load(&self.stats.finalize_us) as f64 / 1e3,
             root_hash: details.root.map(|root| DeviceId(root).to_string()),
             saved_paths: details.saved_paths.clone(),
+            content: details
+                .manifest
+                .as_ref()
+                .map_or(ContentKind::Files, |manifest| manifest.content),
+            preview: details.manifest.as_ref().map_or_else(Vec::new, |manifest| {
+                let files = manifest.files.iter().take(PREVIEW_FILES);
+                files.map(|file| file.path.clone()).collect()
+            }),
+            sas_code: details.sas_code.clone(),
+            awaiting_sas: details.question == Some(Question::DoCodesMatch) && !ended,
+            awaiting_accept: details.question == Some(Question::AcceptOffer) && !ended,
         }
     }
 }
