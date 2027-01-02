@@ -62,6 +62,15 @@ pub const BOND_USB: LinkProfile = LinkProfile {
     queue: Duration::from_millis(10),
 };
 
+/// Mobile data with good reception.
+pub const MOBILE_DATA: LinkProfile = LinkProfile {
+    name: "Mobile data, 30 ms, 150 Mbit/s",
+    rtt: Duration::from_millis(30),
+    loss: 0.0,
+    megabits: 150.0,
+    queue: Duration::from_millis(60),
+};
+
 pub const MOBILE_WAN: LinkProfile = LinkProfile {
     name: "5G, 45 ms, 1% loss, 300 Mbit/s",
     rtt: Duration::from_millis(45),

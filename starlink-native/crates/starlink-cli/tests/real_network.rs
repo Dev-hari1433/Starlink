@@ -18,15 +18,21 @@ mod link;
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use link::{BOND_USB, BOND_WIFI, HOME, Hiccup, Link, LinkProfile, MOBILE_WAN, USB, WIFI};
+use link::{
+    BOND_USB, BOND_WIFI, HOME, Hiccup, Link, LinkProfile, MOBILE_DATA, MOBILE_WAN, USB, WIFI,
+};
 use starlink_cli::bench::random_file;
 
 const MIB: u64 = 1024 * 1024;
@@ -69,6 +75,10 @@ struct Trouble {
     cable: Option<LinkProfile>,
     /// When the cable stops working again, and how.
     cable_ends: Option<(Duration, End)>,
+    /// The phone uses the second network as extra mobile data.
+    is_mobile_data: bool,
+    /// A phone with USB debugging hangs on a cable, without tethering.
+    has_adb: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,15 +143,19 @@ impl Network {
                 }
             });
         }
+        if trouble.has_adb {
+            bridge(tag);
+        }
         network
     }
 
-    fn run(&self, side: &str, args: &[&str]) -> Child {
+    fn run(&self, side: &str, device: &[&str], args: &[&str]) -> Child {
         let binary = std::env::var("STARLINK_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_starlink").to_owned());
         Command::new("ip")
             .args(["netns", "exec", &format!("sl{}{side}", self.tag), &binary])
             .args(["--relay", "none"])
+            .args(device)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(if side == "a" {
@@ -165,6 +179,64 @@ impl Drop for Network {
                 .status();
         }
     }
+}
+
+/// The Android debug bridge in the network of the laptop. What it forwards
+/// comes out inside the phone, as through a real cable.
+fn bridge(tag: u32) {
+    let enter = move |side: &str| {
+        let space = File::open(format!("/run/netns/sl{tag}{side}")).unwrap();
+        // SAFETY: the descriptor is open; only this thread changes its network.
+        let entered = unsafe { libc::setns(space.as_raw_fd(), libc::CLONE_NEWNET) };
+        assert_eq!(entered, 0);
+    };
+    let (to_phone, inside) = std::sync::mpsc::channel::<(TcpStream, u16)>();
+    thread::spawn(move || {
+        enter("b");
+        for (outer, port) in inside {
+            let Ok(inner) = TcpStream::connect(("127.0.0.1", port)) else {
+                continue;
+            };
+            for (from, to) in [(&outer, &inner), (&inner, &outer)] {
+                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    thread::spawn(move || {
+        enter("a");
+        let server = TcpListener::bind("127.0.0.1:5037").unwrap();
+        let forward = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = forward.local_addr().unwrap().port();
+        let target = Arc::new(AtomicU16::new(0));
+        let port = target.clone();
+        thread::spawn(move || {
+            for stream in forward.incoming().flatten() {
+                let _ = to_phone.send((stream, port.load(Ordering::Relaxed)));
+            }
+        });
+        for mut stream in server.incoming().flatten() {
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let length = usize::from_str_radix(std::str::from_utf8(&length).unwrap(), 16);
+            let mut asked = vec![0; length.unwrap()];
+            stream.read_exact(&mut asked).unwrap();
+            let asked = String::from_utf8(asked).unwrap();
+            let answer = if asked == "host:devices" {
+                "OKAY000cPHONE\tdevice\n".to_owned()
+            } else if asked.contains(":forward:") {
+                let port = asked.rsplit(':').next().unwrap().parse().unwrap();
+                target.store(port, Ordering::Relaxed);
+                format!("OKAYOKAY{:04x}{local}", local.to_string().len())
+            } else {
+                "OKAYOKAY".to_owned()
+            };
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
 }
 
 /// Connects both sides through adapters called `name`.
@@ -238,8 +310,10 @@ fn measure(
     let network = Network::new(profile, trouble);
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| -> PathBuf { dir.path().join(name) };
+    let extra = ["--extra-adapter", "usb0"];
     let mut receiver = network.run(
         "b",
+        if trouble.is_mobile_data { &extra } else { &[] },
         &[
             "--profile",
             "mobile",
@@ -262,6 +336,7 @@ fn measure(
     let started = Instant::now();
     let sender = network.run(
         "a",
+        &[],
         &[
             "--name",
             "laptop",
@@ -447,6 +522,43 @@ fn survives_losing_one_of_two_networks() {
             "{end:?}: {took:.1} s, allowed {allowed:.1} s"
         );
     }
+}
+
+/// Across the internet, a phone uses Wi-Fi and mobile data together.
+#[test]
+#[ignore = "needs root"]
+fn bonds_wifi_and_mobile_data() {
+    let size = 512 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 27, size).unwrap();
+    let trouble = Trouble {
+        cable_after: Some(Duration::ZERO),
+        cable: Some(MOBILE_DATA),
+        is_mobile_data: true,
+        ..Trouble::default()
+    };
+    let (megabits, printed) = measure(BOND_WIFI, trouble, "quic", size, &source);
+    assert!(printed.contains("Mobile data"), "{printed}");
+    let sum = BOND_WIFI.megabits + MOBILE_DATA.megabits;
+    assert!(megabits >= sum * 0.8, "{megabits:.0} of {sum:.0} Mbit/s");
+}
+
+/// A cable helps even without USB tethering, if USB debugging is on.
+#[test]
+#[ignore = "needs root"]
+fn bonds_wifi_and_a_cable_without_tethering() {
+    let size = 1024 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 28, size).unwrap();
+    let trouble = Trouble {
+        has_adb: true,
+        ..Trouble::default()
+    };
+    let (megabits, printed) = measure(HOME, trouble, "auto", size, &source);
+    assert!(printed.contains("USB Direct"), "{printed}");
+    assert!(megabits > HOME.megabits * 2.0, "{megabits:.0} Mbit/s");
 }
 
 #[test]

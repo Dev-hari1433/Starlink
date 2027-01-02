@@ -615,7 +615,7 @@ async fn receive_blocks(
                         return Err(TransferError::Remote(message).into());
                     }
                     ControlFrame::Gauges(gauges) => transfer.set_peer_gauges(gauges),
-                    ControlFrame::Networks { networks } => transfer.set_peer_networks(networks),
+                    ControlFrame::Networks(networks) => transfer.set_peer_networks(networks),
                     ControlFrame::WantAssist => node.dial_assist(transfer),
                     other => return Err(unexpected(&other)),
                 },
@@ -644,7 +644,7 @@ async fn receive_blocks(
             }
             _ = networks.changed() => {
                 let networks = networks.borrow_and_update().clone();
-                bundle.send(ControlFrame::Networks { networks }).await?;
+                bundle.send(ControlFrame::Networks(networks)).await?;
             }
             _ = ticks.tick() => {
                 bundle.check();

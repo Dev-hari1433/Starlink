@@ -45,6 +45,8 @@ pub(crate) struct Link {
     pub verified: bool,
     /// Both devices are on one network, but its LAN port is out of reach.
     pub lan_blocked: bool,
+    /// Name of the network, where the addresses do not tell.
+    pub network: Option<&'static str>,
     pub rtt_us: Arc<AtomicU64>,
     /// File data received so far, in bytes. On a congested connection it keeps
     /// coming while heartbeats are held up.
@@ -93,6 +95,7 @@ impl Link {
             peer,
             verified: false,
             lan_blocked: false,
+            network: None,
             rtt_us,
             arrived,
             sent: Arc::default(),

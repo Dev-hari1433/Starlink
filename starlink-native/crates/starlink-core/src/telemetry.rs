@@ -19,6 +19,9 @@ use crate::{
 
 /// Interval between telemetry events.
 pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// Names of networks that addresses do not tell.
+pub(crate) const MOBILE_DATA: &str = "Mobile data";
+pub(crate) const USB_CABLE: &str = "USB Direct";
 /// Shortest span that a speed is measured over.
 pub(crate) const WINDOW: Duration = Duration::from_secs(1);
 /// Silence this many times longer than usual means that nothing moves.
@@ -107,6 +110,9 @@ impl PathMeters {
             return Vec::new();
         };
         // QUIC next to TCP is no network of its own.
+        let has_mobile = paths
+            .iter()
+            .any(|path| path.network == Some(MOBILE_DATA) && path.info.local.is_none());
         let networks = paths
             .into_iter()
             .filter(|path| main != TransportKind::LanTcp || path.info.kind == main);
@@ -118,9 +124,11 @@ impl PathMeters {
                     .map(|addr: SocketAddr| addr.ip().to_canonical())
                     .filter(is_private_address);
                 let ip = path.info.local.map(|local| local.ip()).or(nearby);
-                let network = match ip {
-                    Some(ip) => *self.names.entry(ip).or_insert_with(|| describe(ip)),
-                    None => "Internet",
+                let network = match (path.network, ip) {
+                    (Some(name), _) => name,
+                    (None, Some(ip)) => *self.names.entry(ip).or_insert_with(|| describe(ip)),
+                    (None, None) if has_mobile => "Wi-Fi",
+                    (None, None) => "Internet",
                 };
                 if path.moved > 0 {
                     transfer.note_network(network);

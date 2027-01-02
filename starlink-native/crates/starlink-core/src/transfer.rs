@@ -1,5 +1,4 @@
 use std::{
-    net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -8,7 +7,8 @@ use std::{
 };
 
 use starlink_protocol::{
-    ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId, control::Gauges,
+    ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId,
+    control::{Gauges, Networks},
 };
 use starlink_transport::{
     Losses, PathInfo, PeerAddr, TransportKind, TransportMode, TransportSession,
@@ -155,6 +155,7 @@ pub(crate) type Joins = (mpsc::Sender<Joining>, AsyncMutex<mpsc::Receiver<Joinin
 #[derive(Debug, Clone)]
 struct ActiveSession {
     id: PathId,
+    network: Option<&'static str>,
     session: Arc<dyn TransportSession>,
     rtt_us: Arc<AtomicU64>,
     arrived: Arc<AtomicU64>,
@@ -165,6 +166,8 @@ struct ActiveSession {
 #[derive(Debug, Clone)]
 pub(crate) struct ActivePath {
     pub id: PathId,
+    /// Its name, where the addresses do not tell.
+    pub network: Option<&'static str>,
     pub info: PathInfo,
     /// File data that it moved so far.
     pub moved: u64,
@@ -180,6 +183,7 @@ impl ActiveSession {
     fn new(id: PathId, link: &Link) -> Self {
         Self {
             id,
+            network: link.network,
             session: link.session.clone(),
             rtt_us: link.rtt_us.clone(),
             arrived: link.arrived.clone(),
@@ -208,8 +212,8 @@ struct Details {
     others: Vec<ActiveSession>,
     /// Names of all networks that were used so far.
     networks: Vec<String>,
-    /// LAN addresses that the peer announced, by adapter.
-    peer_networks: Vec<Vec<SocketAddr>>,
+    /// Where the peer says it can be reached.
+    peer_networks: Networks,
     last_transport: Option<TransportKind>,
     last_route: Option<RouteInfo>,
     clock: Clock,
@@ -357,7 +361,7 @@ impl Transfer {
         details.peer_gauges = None;
         details.active = Some(ActiveSession::new(0, link));
         details.others.clear();
-        details.peer_networks.clear();
+        details.peer_networks = Networks::default();
     }
 
     /// The main connection first.
@@ -374,6 +378,7 @@ impl Transfer {
         active
             .map(|path| ActivePath {
                 id: path.id,
+                network: path.network,
                 info: path.session.path(),
                 moved: path.arrived.load(Ordering::Relaxed) + path.sent.load(Ordering::Relaxed),
             })
@@ -388,11 +393,11 @@ impl Transfer {
         }
     }
 
-    pub fn set_peer_networks(&self, networks: Vec<Vec<SocketAddr>>) {
+    pub fn set_peer_networks(&self, networks: Networks) {
         lock(&self.details).peer_networks = networks;
     }
 
-    pub fn peer_networks(&self) -> Vec<Vec<SocketAddr>> {
+    pub fn peer_networks(&self) -> Networks {
         lock(&self.details).peer_networks.clone()
     }
 

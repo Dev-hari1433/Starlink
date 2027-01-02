@@ -63,7 +63,20 @@ pub enum Intent {
     /// Adds QUIC lanes to a transfer, on the network it already uses.
     Assist { transfer_id: TransferId },
     /// Adds another network to a running transfer.
-    Bond { transfer_id: TransferId },
+    Bond {
+        transfer_id: TransferId,
+        network: BondNetwork,
+    },
+}
+
+/// What kind of network a [`Intent::Bond`] adds, where only one side can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BondNetwork {
+    /// Another adapter on both devices.
+    Lan,
+    /// A cable that forwards a port to the phone.
+    Cable,
+    MobileData,
 }
 
 /// What the dialing device was given: the secret of a ticket, or a code.
@@ -75,6 +88,8 @@ pub enum AccessToken {
 
 /// Largest number of addresses in one [`ControlFrame::DialMe`].
 pub const MAX_DIAL_ADDRS: usize = 8;
+/// Most QUIC addresses in one message.
+pub const MAX_QUIC_ADDRS: usize = 16;
 
 /// Live measurements of one device, about one transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -163,14 +178,23 @@ pub enum ControlFrame {
     /// The sender would like extra lanes, but only the other side knows an
     /// address to dial.
     WantAssist,
-    /// The LAN addresses of the sending device, one list for each adapter. Sent
-    /// when a transfer starts and whenever they change.
-    Networks {
-        #[serde(deserialize_with = "bounded::vec::<_, _, MAX_DIAL_ADDRS>")]
-        networks: Vec<Vec<SocketAddr>>,
-    },
+    /// Where the sending device can be reached. Sent when a transfer starts and
+    /// whenever it changes.
+    Networks(Networks),
     /// What one side measured, so that both can explain the speed.
     Gauges(Gauges),
+}
+
+/// Every way to a device.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Networks {
+    /// LAN addresses, one list for each adapter.
+    #[serde(deserialize_with = "bounded::vec::<_, _, MAX_DIAL_ADDRS>")]
+    pub lan: Vec<Vec<SocketAddr>>,
+    /// Addresses for QUIC, which may also work across the internet.
+    #[serde(deserialize_with = "bounded::vec::<_, _, MAX_QUIC_ADDRS>")]
+    pub quic: Vec<SocketAddr>,
+    pub relay_url: Option<String>,
 }
 
 impl ControlFrame {

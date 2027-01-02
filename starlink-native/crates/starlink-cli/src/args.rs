@@ -33,6 +33,9 @@ pub struct DeviceArgs {
     /// Use one network only, even if several join the two devices
     #[arg(long, global = true)]
     pub no_bond: bool,
+    /// Adapter to use next to the default one, for tests
+    #[arg(long, global = true, hide = true)]
+    pub extra_adapter: Option<String>,
     /// Also put 127.0.0.1 into tickets, for tests on one machine
     #[arg(long, global = true, hide = true)]
     pub loopback: bool,

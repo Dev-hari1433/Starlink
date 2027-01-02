@@ -73,7 +73,7 @@ pub async fn send(device: &DeviceArgs, args: SendArgs) -> Result<(), CliError> {
     let mut config = node_config(device, PathBuf::from("."))?;
     config.mode = args.mode.into();
     config.lanes = args.lanes.unwrap_or(config.profile.default_lanes());
-    let node = StarlinkNode::start(config).await?;
+    let node = start(device, config).await?;
     let sources = args.paths.into_iter().map(PayloadSource::Path).collect();
     let outcome = async {
         let id = match args.to {
@@ -101,7 +101,7 @@ pub async fn bench_live(device: &DeviceArgs, args: BenchLiveArgs) -> Result<(), 
     let mut config = node_config(device, PathBuf::from("."))?;
     config.mode = args.mode.into();
     config.lanes = config.profile.default_lanes();
-    let node = StarlinkNode::start(config).await?;
+    let node = start(device, config).await?;
     let outcome = async {
         let id = node.speed_test(target).await?;
         follow(&node, Some(&id)).await
@@ -120,7 +120,7 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
         config.accept = AcceptPolicy::AcceptAll;
         config.auto_confirm_sas = true;
     }
-    let node = StarlinkNode::start(config).await?;
+    let node = start(device, config).await?;
     let outcome = async {
         match args.ticket {
             Some(ticket) => {
@@ -143,6 +143,13 @@ pub async fn receive(device: &DeviceArgs, args: ReceiveArgs) -> Result<(), CliEr
     .await;
     node.shutdown().await;
     outcome
+}
+
+async fn start(device: &DeviceArgs, config: NodeConfig) -> Result<StarlinkNode, CliError> {
+    let node = StarlinkNode::start(config).await?;
+    let extra = device.extra_adapter.clone();
+    node.set_extra_network(extra.map(starlink_core::ExtraNetwork::Adapter));
+    Ok(node)
 }
 
 /// `starlink discover`

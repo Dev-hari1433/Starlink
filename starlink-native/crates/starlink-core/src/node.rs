@@ -10,10 +10,11 @@ use std::{
 use starlink_discovery::{
     CodeKind, Discovery, DiscoveryEvent, DiscoveryOptions, NearbyPeer, PairingCode, Rendezvous,
     Ticket,
+    nic::{describe, is_private_address},
 };
 use starlink_protocol::{
     BlockBitSet, ControlFrame, DeviceId, DeviceIdentity, Digest, Intent, TransferId,
-    control::{AccessToken, MAX_DIAL_ADDRS},
+    control::{AccessToken, BondNetwork, MAX_DIAL_ADDRS, MAX_QUIC_ADDRS, Networks},
     derive_sas,
 };
 use starlink_storage::{
@@ -21,7 +22,7 @@ use starlink_storage::{
     TrustedPeer,
 };
 use starlink_transport::{
-    AuthenticatedSession, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RouterConfig,
+    AuthenticatedSession, ExtraNetwork, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RouterConfig,
     TransportError, TransportKind, TransportMode, TransportRouter,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -37,7 +38,7 @@ use crate::{
     link::Link,
     receive,
     send::{self, SendState},
-    telemetry,
+    telemetry::{self, MOBILE_DATA, USB_CABLE},
     transfer::{Joining, Question, Route, SessionEnd, Transfer, Work, lock},
 };
 
@@ -58,6 +59,7 @@ const FASTER_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_FASTER_RETRY_DELAY: Duration = Duration::from_secs(20);
 /// How soon, and then how often, to look for a second network.
 const BOND_FIRST_LOOK: Duration = Duration::from_millis(50);
+const CABLE_LOOK: Duration = Duration::from_secs(2);
 const BOND_LOOK: Duration = Duration::from_secs(1);
 /// How long the side that was dialed waits before it tries a second network.
 const HEAD_START: Duration = Duration::from_millis(2500);
@@ -85,8 +87,10 @@ pub(crate) struct Inner {
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
     pub shares: Mutex<Shares>,
     pub tasks: TaskTracker,
-    /// LAN addresses of this device, by adapter.
-    pub networks: watch::Sender<Vec<Vec<SocketAddr>>>,
+    /// Where this device can be reached.
+    pub networks: watch::Sender<Networks>,
+    /// A network to use next to the default one, such as mobile data.
+    extra: watch::Sender<Option<ExtraNetwork>>,
     #[cfg(feature = "fault-injection")]
     corrupted: std::sync::atomic::AtomicBool,
 }
@@ -190,12 +194,16 @@ impl StarlinkNode {
             shares: Mutex::default(),
             tasks: TaskTracker::new(),
             networks: watch::Sender::default(),
+            extra: watch::Sender::default(),
             #[cfg(feature = "fault-injection")]
             corrupted: std::sync::atomic::AtomicBool::new(false),
             config,
         });
         inner.advertise();
-        inner.networks.send_replace(inner.own_networks());
+        inner.networks.send_replace(Networks {
+            lan: inner.own_lan(),
+            ..Networks::default()
+        });
         inner.tasks.spawn(watch_networks(inner.clone()));
         inner.tasks.spawn(telemetry::run(inner.clone()));
         inner.tasks.spawn(accept_loop(inner.clone(), incoming));
@@ -234,6 +242,16 @@ impl StarlinkNode {
 
     pub fn mode(&self) -> TransportMode {
         self.inner.mode()
+    }
+
+    /// A network to use next to the default one for transfers across the
+    /// internet, such as mobile data next to Wi-Fi. `None` ends that.
+    pub fn set_extra_network(&self, network: Option<ExtraNetwork>) {
+        self.inner.extra.send_if_modified(|known| {
+            let changed = *known != network;
+            *known = network;
+            changed
+        });
     }
 
     /// Folder for transfers accepted from now on.
@@ -1043,7 +1061,7 @@ impl Inner {
         }
     }
 
-    pub fn own_networks(&self) -> Vec<Vec<SocketAddr>> {
+    fn own_lan(&self) -> Vec<Vec<SocketAddr>> {
         let mut networks = self.router.lan_networks();
         networks.truncate(MAX_DIAL_ADDRS);
         networks
@@ -1060,14 +1078,11 @@ impl Inner {
         let mut pause = BOND_FIRST_LOOK;
         loop {
             tokio::time::sleep(pause).await;
-            let networks = transfer.peer_networks();
+            let networks = transfer.peer_networks().lan;
             if networks.is_empty() || transfer.state() != TransferState::Transferring {
                 continue;
             }
             pause = BOND_LOOK;
-            let Some(transfer_id) = *lock(&transfer.wire_id) else {
-                continue;
-            };
             let paths = transfer.paths();
             let used: Vec<(IpAddr, IpAddr)> = paths
                 .iter()
@@ -1097,11 +1112,106 @@ impl Inner {
                         continue;
                     }
                 };
-                let open = ControlFrame::Open(Intent::Bond { transfer_id });
-                if link.send(open).await.is_ok() {
-                    let _ = transfer.joins.0.try_send(Joining { link, bond: true });
-                }
+                join(transfer, link, BondNetwork::Lan).await;
             }
+        }
+    }
+
+    /// Looks for a phone that is connected by cable without USB tethering.
+    /// Never returns.
+    async fn bond_cable(&self, transfer: &Transfer, device: DeviceId) {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return std::future::pending().await;
+        }
+        let mut delay = CABLE_LOOK;
+        loop {
+            tokio::time::sleep(delay).await;
+            let networks = transfer.peer_networks().lan;
+            let Some(port) = networks.iter().flatten().next().map(SocketAddr::port) else {
+                continue;
+            };
+            let has_cable = transfer.paths().iter().any(|path| {
+                path.network == Some(USB_CABLE)
+                    || path
+                        .info
+                        .local
+                        .is_some_and(|local| describe(local.ip()) == "USB")
+            });
+            if has_cable || transfer.state() != TransferState::Transferring {
+                continue;
+            }
+            let dialed = self
+                .router
+                .connect_through_cable(port, device, self.lanes());
+            match dialed.await {
+                Ok(session) => join(transfer, Link::new(session), BondNetwork::Cable).await,
+                Err(error) => tracing::debug!(%error, "no phone on a cable"),
+            }
+            delay = (delay * 2).min(MAX_FASTER_RETRY_DELAY);
+        }
+    }
+
+    /// Carries a transfer across the internet over a second network as well,
+    /// while there is one. Never returns.
+    async fn bond_extra(&self, transfer: &Transfer, device: DeviceId) {
+        let mut extra = self.extra.subscribe();
+        loop {
+            let network = extra.borrow_and_update().clone();
+            let Some(network) = network else {
+                if extra.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+                continue;
+            };
+            tokio::select! {
+                _ = extra.changed() => {}
+                () = self.use_extra(network, transfer, device) => {}
+            }
+        }
+    }
+
+    async fn use_extra(&self, network: ExtraNetwork, transfer: &Transfer, device: DeviceId) {
+        let is_test = matches!(network, ExtraNetwork::Adapter(_));
+        let endpoint = match self.router.extra(network).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                tracing::debug!(%error, "the second network cannot be used");
+                return tokio::time::sleep(MAX_FASTER_RETRY_DELAY).await;
+            }
+        };
+        let mut delay = BOND_LOOK;
+        loop {
+            tokio::time::sleep(delay).await;
+            if let Err(error) = endpoint.tie() {
+                tracing::debug!(%error, "the second network is gone");
+                return;
+            }
+            let paths = transfer.paths();
+            let [main] = paths.as_slice() else { continue };
+            // Mobile data cannot speed up what stays inside one building.
+            let is_nearby = main
+                .info
+                .remote
+                .parse()
+                .is_ok_and(|addr: SocketAddr| is_private_address(&addr.ip().to_canonical()));
+            let networks = transfer.peer_networks();
+            if (is_nearby && !is_test)
+                || (networks.quic.is_empty() && networks.relay_url.is_none())
+                || transfer.state() != TransferState::Transferring
+            {
+                continue;
+            }
+            let peer = PeerAddr {
+                device_id: Some(device),
+                lan_addrs: Vec::new(),
+                quic_addrs: networks.quic,
+                relay_url: networks.relay_url,
+            };
+            match self.router.connect_extra(&endpoint, &peer).await {
+                Ok(session) => join(transfer, Link::new(session), BondNetwork::MobileData).await,
+                Err(error) => tracing::debug!(%error, "the second network does not work"),
+            }
+            delay = (delay * 2).min(MAX_FASTER_RETRY_DELAY);
         }
     }
 
@@ -1112,10 +1222,20 @@ impl Inner {
     async fn find_faster(&self, transfer: &Transfer, device: DeviceId, path: PathInfo) -> Link {
         if path.kind == TransportKind::LanTcp {
             if self.config.bonding && self.mode() != TransportMode::QuicOnly {
-                self.bond_networks(transfer, device).await;
+                tokio::join!(
+                    self.bond_networks(transfer, device),
+                    self.bond_cable(transfer, device)
+                );
             }
             return std::future::pending().await;
         }
+        tokio::select! {
+            link = self.find_lan(transfer, device) => link,
+            () = self.bond_extra(transfer, device) => std::future::pending().await,
+        }
+    }
+
+    async fn find_lan(&self, transfer: &Transfer, device: DeviceId) -> Link {
         let Route::Dial {
             peer,
             mode: TransportMode::Auto,
@@ -1136,7 +1256,7 @@ impl Inner {
             let mut known = peer.clone();
             known.device_id = Some(device);
             let mut addrs = self.refresh(&known).lan_addrs;
-            for addr in transfer.peer_networks().into_iter().flatten() {
+            for addr in transfer.peer_networks().lan.into_iter().flatten() {
                 if !addrs.contains(&addr) {
                     addrs.push(addr);
                 }
@@ -1355,6 +1475,29 @@ async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
     node.wrap_up(&transfer, &end).await;
 }
 
+/// Offers a second network to the running session, on both devices.
+async fn join(transfer: &Transfer, mut link: Link, network: BondNetwork) {
+    let Some(transfer_id) = *lock(&transfer.wire_id) else {
+        return;
+    };
+    link.network = name_of(network);
+    let open = ControlFrame::Open(Intent::Bond {
+        transfer_id,
+        network,
+    });
+    if link.send(open).await.is_ok() {
+        let _ = transfer.joins.0.try_send(Joining { link, bond: true });
+    }
+}
+
+fn name_of(network: BondNetwork) -> Option<&'static str> {
+    match network {
+        BondNetwork::Lan => None,
+        BondNetwork::Cable => Some(USB_CABLE),
+        BondNetwork::MobileData => Some(MOBILE_DATA),
+    }
+}
+
 async fn watch_networks(node: Arc<Inner>) {
     loop {
         tokio::select! {
@@ -1365,8 +1508,15 @@ async fn watch_networks(node: Arc<Inner>) {
             continue;
         }
         let inner = node.clone();
-        let Ok(now) = tokio::task::spawn_blocking(move || inner.own_networks()).await else {
+        let Ok(lan) = tokio::task::spawn_blocking(move || inner.own_lan()).await else {
             return;
+        };
+        let (mut quic, relay_url) = node.router.quic_route().await;
+        quic.truncate(MAX_QUIC_ADDRS);
+        let now = Networks {
+            lan,
+            quic,
+            relay_url,
         };
         node.networks.send_if_modified(|known| {
             let changed = *known != now;
@@ -1500,8 +1650,14 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
             }
             return;
         }
-        Intent::Assist { transfer_id } | Intent::Bond { transfer_id } => {
-            let bond = matches!(intent, Intent::Bond { .. });
+        Intent::Assist { transfer_id } | Intent::Bond { transfer_id, .. } => {
+            let bond = match intent {
+                Intent::Bond { network, .. } => {
+                    link.network = name_of(network);
+                    true
+                }
+                _ => false,
+            };
             let running = node.all_transfers().into_iter().find(|transfer| {
                 *lock(&transfer.wire_id) == Some(transfer_id)
                     && transfer.peer_id() == Some(peer)

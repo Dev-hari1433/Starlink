@@ -9,8 +9,8 @@ use starlink_protocol::{DeviceId, DeviceIdentity};
 use tokio::sync::mpsc;
 
 use crate::{
-    AuthenticatedSession, PeerAddr, RelayPolicy, TransportError, TransportMode,
-    quic::{IrohQuicTransport, QuicDiagnosis, QuicWindows},
+    AuthenticatedSession, ExtraNetwork, PeerAddr, RelayPolicy, TransportError, TransportMode, adb,
+    quic::{ExtraEndpoint, IrohQuicTransport, QuicDiagnosis, QuicWindows},
     tcp::LanTcpTransport,
 };
 
@@ -252,6 +252,51 @@ impl TransportRouter {
         tokio::time::timeout(LAN_PRIORITY, connecting)
             .await
             .map_err(|_| TransportError::Timeout("connecting a second network"))?
+    }
+
+    /// The same through a phone's USB cable. See [`adb`].
+    pub async fn connect_through_cable(
+        &self,
+        port: u16,
+        device_id: DeviceId,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        let Some(tcp) = &self.tcp else {
+            return Err(TransportError::Disabled("LAN TCP"));
+        };
+        let forwards = tokio::task::spawn_blocking(move || adb::forwards(adb::server(), port))
+            .await
+            .map_err(TransportError::quic)?
+            .map_err(|error| TransportError::Unreachable(error.to_string()))?;
+        for forward in &forwards {
+            let addrs = [(forward.local, None)];
+            let connecting = tcp.connect(&addrs, Some(device_id), lanes);
+            if let Ok(Ok(session)) = tokio::time::timeout(LAN_PRIORITY, connecting).await {
+                return Ok(session);
+            }
+        }
+        Err(TransportError::Unreachable(
+            "not the phone on the cable".into(),
+        ))
+    }
+
+    /// Prepares connections through a network that is not the default.
+    pub async fn extra(&self, network: ExtraNetwork) -> Result<ExtraEndpoint, TransportError> {
+        match &self.quic {
+            Some(quic) => quic.extra(network).await,
+            None => Err(TransportError::Disabled("QUIC")),
+        }
+    }
+
+    pub async fn connect_extra(
+        &self,
+        extra: &ExtraEndpoint,
+        peer: &PeerAddr,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        match &self.quic {
+            Some(quic) => quic.connect_extra(extra, peer).await,
+            None => Err(TransportError::Disabled("QUIC")),
+        }
     }
 
     /// A QUIC connection that stays on the local network, next to TCP.

@@ -37,5 +37,5 @@ pub use profiler::LAN_BLOCKED_HINT;
 pub use starlink_discovery::{CodeKind, WifiLink, nic::AdapterKind, wifi_link};
 pub use starlink_protocol::ContentKind;
 pub use starlink_storage::{PayloadSource, SlabPoolStats, TrustedPeer};
-pub use starlink_transport::{NatMapping, RelayPolicy, TransportKind, TransportMode};
+pub use starlink_transport::{ExtraNetwork, NatMapping, RelayPolicy, TransportKind, TransportMode};
 pub use telemetry::{PathTelemetry, TelemetryEvent};

@@ -22,6 +22,9 @@ pub use plan::{BlockDesc, BlockLayout, TransferPlan};
 
 /// Application protocol identifier used by both transports.
 pub const ALPN: &[u8] = b"/starlink/1";
+/// The same for a second connection that a device makes through another network
+/// under a temporary name. Who it is, the handshake on top proves.
+pub const BOND_ALPN: &[u8] = b"/starlink-bond/1";
 /// Protocol version carried in `Hello`.
 pub const PROTOCOL_VERSION: u16 = 3;
 /// Largest logical block: 4 MiB, used between computers.
