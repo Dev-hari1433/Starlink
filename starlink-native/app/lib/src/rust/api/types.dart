@@ -8,7 +8,7 @@ import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `signed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum AdapterClass { physical, loopback, linkLocal, virtual, vpn, cellular }
 
@@ -39,6 +39,74 @@ class AdapterView {
           class_ == other.class_ &&
           usable == other.usable;
 }
+
+/// News about a shown code (`reach`) or an entered one (`stage`).
+class CodeNotice {
+  final String code;
+  final CodeReach? reach;
+  final CodeStage? stage;
+
+  const CodeNotice({required this.code, this.reach, this.stage});
+
+  @override
+  int get hashCode => code.hashCode ^ reach.hashCode ^ stage.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CodeNotice &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          reach == other.reach &&
+          stage == other.stage;
+}
+
+/// The device that shows a code.
+class CodeOwner {
+  final String deviceId;
+  final String deviceName;
+
+  /// It waits for files. Otherwise it offers some.
+  final bool wantsFiles;
+
+  /// Found over the internet, not on the local network.
+  final bool online;
+
+  const CodeOwner({
+    required this.deviceId,
+    required this.deviceName,
+    required this.wantsFiles,
+    required this.online,
+  });
+
+  @override
+  int get hashCode =>
+      deviceId.hashCode ^
+      deviceName.hashCode ^
+      wantsFiles.hashCode ^
+      online.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CodeOwner &&
+          runtimeType == other.runtimeType &&
+          deviceId == other.deviceId &&
+          deviceName == other.deviceName &&
+          wantsFiles == other.wantsFiles &&
+          online == other.online;
+}
+
+/// From where a code of this device can be found.
+enum CodeReach {
+  /// Nearby; the internet follows in a moment.
+  publishing,
+  localNetwork,
+  anywhere,
+}
+
+/// Where an entered code is being looked up.
+enum CodeStage { localNetwork, internet }
 
 class Device {
   final String id;
@@ -212,6 +280,25 @@ class FileView {
           size == other.size;
 }
 
+/// Lets others send files to this device.
+class InboxOffer {
+  final String? code;
+  final String ticket;
+
+  const InboxOffer({this.code, required this.ticket});
+
+  @override
+  int get hashCode => code.hashCode ^ ticket.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InboxOffer &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          ticket == other.ticket;
+}
+
 class MemoryView {
   final PlatformInt64 inUseBytes;
   final PlatformInt64 peakBytes;
@@ -321,22 +408,10 @@ class ShareOffer {
   final String ticket;
   final String? code;
 
-  /// The code works from anywhere, not just on the same local network.
-  final bool codeWorksOnline;
-
-  const ShareOffer({
-    required this.transferId,
-    required this.ticket,
-    this.code,
-    required this.codeWorksOnline,
-  });
+  const ShareOffer({required this.transferId, required this.ticket, this.code});
 
   @override
-  int get hashCode =>
-      transferId.hashCode ^
-      ticket.hashCode ^
-      code.hashCode ^
-      codeWorksOnline.hashCode;
+  int get hashCode => transferId.hashCode ^ ticket.hashCode ^ code.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -345,8 +420,7 @@ class ShareOffer {
           runtimeType == other.runtimeType &&
           transferId == other.transferId &&
           ticket == other.ticket &&
-          code == other.code &&
-          codeWorksOnline == other.codeWorksOnline;
+          code == other.code;
 }
 
 class Target {
@@ -370,8 +444,7 @@ class Target {
 enum TargetKind {
   ticket,
 
-  /// 6 characters. Works on the same network, and from anywhere when both
-  /// devices use the same relay of their own.
+  /// 6 characters, nearby or from anywhere.
   code,
 
   /// Device id from the nearby list.

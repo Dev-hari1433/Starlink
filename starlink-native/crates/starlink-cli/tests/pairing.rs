@@ -221,6 +221,33 @@ async fn test_e_every_code_keeps_working_next_to_others() {
     pair.stop().await;
 }
 
+/// The code is on screen while people still add files.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_g_files_can_change_while_the_code_is_shown() {
+    let pair = nearby_devices().await;
+    let (_, first) = files(&pair, 8);
+    let (path, second) = files(&pair, 9);
+    let share = pair.sender.share(first).await.unwrap();
+    let code = share.code.unwrap();
+    let found = pair.receiver.find_code(&code).await.unwrap();
+    assert_eq!(found.kind, CodeKind::Share);
+    let id = pair
+        .sender
+        .replace_share(&share.transfer_id, second.clone())
+        .await
+        .unwrap();
+    assert_eq!(pair.sender.transfers().len(), 1, "the old one is gone");
+    let events = listen(&pair);
+    pair.receiver
+        .receive_from(PeerTarget::Code(code))
+        .await
+        .unwrap();
+    finish(&pair, events, &id, &path).await;
+    let late = pair.sender.replace_share(&id, second).await;
+    assert!(late.is_err(), "already taken");
+    pair.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_f_mistakes_are_explained() {
     let pair = distant_devices().await;

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 
 import '../src/rust/api/engine.dart';
@@ -9,6 +10,57 @@ import 'phase.dart';
 import 'platform.dart';
 import 'settings.dart';
 import 'ticket.dart';
+
+/// People add several files in a row; the share follows when they pause.
+const shareDelay = Duration(milliseconds: 250);
+
+/// How long this device waits for senders after the code was last asked for.
+const inboxTime = Duration(minutes: 15);
+
+/// How far the code that somebody entered here has led.
+enum CodeStep {
+  searchNearby,
+  searchInternet,
+  connecting,
+  compare,
+  chooseFiles,
+  failed,
+}
+
+/// The latest entered code or ticket.
+@immutable
+class CodeSearch {
+  const CodeSearch(this.step, {this.device, this.error});
+
+  final CodeStep step;
+  final String? device;
+  final String? error;
+
+  bool get isBusy =>
+      step == CodeStep.searchNearby ||
+      step == CodeStep.searchInternet ||
+      step == CodeStep.connecting;
+
+  String get text => switch (step) {
+    CodeStep.searchNearby => 'Searching local Wi-Fi…',
+    CodeStep.searchInternet => 'Checking internet rendezvous…',
+    CodeStep.connecting =>
+      device == null ? 'Connecting…' : 'Found $device. Connecting…',
+    CodeStep.compare => 'Connected. Verify the 4-digit code',
+    CodeStep.chooseFiles =>
+      '${device ?? 'Device'} is ready. Choose what to send.',
+    CodeStep.failed => error ?? 'That did not work.',
+  };
+}
+
+/// Chosen files that wait for whoever enters their code.
+@immutable
+class OpenShare {
+  const OpenShare(this.offer, this.items);
+
+  final ShareOffer offer;
+  final List<StagedItem> items;
+}
 
 /// Speed samples kept per transfer, one every 250 ms.
 const speedSamples = 120;
@@ -30,6 +82,7 @@ class AppModel extends ChangeNotifier {
         notifyListeners();
       }),
       engine.watchRoutes().listen(_onRouteChange),
+      engine.watchCodes().listen(_onCodeNotice),
       platform.events.listen(_onPlatformEvent),
     ];
     unawaited(_loadTrusted());
@@ -49,7 +102,19 @@ class AppModel extends ChangeNotifier {
   late final List<StreamSubscription<Object?>> _subscriptions;
   final _messages = StreamController<String>.broadcast();
   final _speeds = <String, List<int>>{};
-  final _shares = <String, ShareOffer>{};
+
+  /// Files handed to a transfer that nobody has accepted yet.
+  final _sent = <String, List<StagedItem>>{};
+
+  /// Shares that were replaced or taken back. They were never transfers.
+  final _dropped = <String>{};
+  Timer? _shareTimer;
+  Timer? _inboxTimer;
+  bool _sharing = false;
+  bool _shareAgain = false;
+  int _searches = 0;
+  String? _searchCode;
+  String? _searchTransfer;
   ActivitySummary _activity = ActivitySummary.idle;
 
   List<TransferView> transfers = const [];
@@ -60,8 +125,17 @@ class AppModel extends ChangeNotifier {
   /// A scanned device that waits for files.
   Target? scannedTarget;
 
-  /// The share whose code is on screen.
-  String? openShareId;
+  /// What the chosen files are offered under. Follows [staged] by itself.
+  OpenShare? share;
+  String? shareError;
+
+  /// The QR code of [share] covers the screen.
+  bool showingQr = false;
+
+  /// Others can send files here under this code.
+  InboxOffer? inbox;
+  bool openingInbox = false;
+  CodeSearch? search;
   bool preparing = false;
   DoctorView? doctor;
   bool doctorRunning = false;
@@ -71,16 +145,7 @@ class AppModel extends ChangeNotifier {
 
   bool isTrusted(String? peerId) => trusted.any((peer) => peer.id == peerId);
   List<int> speedsOf(String id) => _speeds[id] ?? const [];
-  bool isShared(String id) => _shares.containsKey(id);
-
-  /// The share to show, as long as nobody has picked it up.
-  ShareOffer? get openShare {
-    final id = openShareId;
-    final waiting = transfers.any(
-      (transfer) => transfer.id == id && transfer.phase == Phase.pairing,
-    );
-    return waiting ? _shares[id] : null;
-  }
+  CodeReach? reachOf(String code) => engine.codeReach(code: code);
 
   /// The transfer that needs an answer first.
   TransferView? get question =>
@@ -93,7 +158,16 @@ class AppModel extends ChangeNotifier {
 
   // ---- What the engine reports ----
 
-  void _onTransfers(List<TransferView> next) {
+  void _onTransfers(List<TransferView> reported) {
+    _followShare(reported);
+    _followSent(reported);
+    _followSearch(reported);
+    // A share that waits is shown with its files, not as a transfer.
+    final next = [
+      for (final transfer in reported)
+        if (!transfer.isWaitingShare && !_dropped.contains(transfer.id))
+          transfer,
+    ];
     final before = {for (final transfer in transfers) transfer.id: transfer};
     transfers = next;
     final ids = {for (final transfer in next) transfer.id};
@@ -109,6 +183,72 @@ class AppModel extends ChangeNotifier {
       _announce(previous, transfer);
     }
     _updateActivity();
+    notifyListeners();
+  }
+
+  /// Once somebody has taken the share, its files are on their way.
+  void _followShare(List<TransferView> reported) {
+    final open = share;
+    if (open == null) return;
+    final id = open.offer.transferId;
+    final now = reported.where((transfer) => transfer.id == id).firstOrNull;
+    if (now == null || now.isWaitingShare) return;
+    if (now.isAuthorized) {
+      staged = [
+        for (final item in staged)
+          if (!open.items.any((sent) => identical(sent, item))) item,
+      ];
+    } else if (!now.isEnded) {
+      return;
+    }
+    share = null;
+    showingQr = false;
+    // After a wrong 4-digit code the files wait again, under a new code.
+    _shareSoon();
+  }
+
+  /// Files come back if the connection fails before they were accepted.
+  void _followSent(List<TransferView> reported) {
+    for (final transfer in reported) {
+      if (!_sent.containsKey(transfer.id)) continue;
+      if (transfer.isAuthorized || transfer.phase == Phase.cancelled) {
+        _sent.remove(transfer.id);
+      } else if (transfer.phase == Phase.failed) {
+        staged = [..._sent.remove(transfer.id)!, ...staged];
+        _shareSoon();
+      }
+    }
+  }
+
+  void _followSearch(List<TransferView> reported) {
+    final id = _searchTransfer;
+    if (id == null) return;
+    final now = reported.where((transfer) => transfer.id == id).firstOrNull;
+    if (now == null) return;
+    if (now.awaitingSas) {
+      search = CodeSearch(CodeStep.compare, device: now.peerName);
+    } else if (now.isAuthorized || now.phase == Phase.cancelled) {
+      search = _searchTransfer = null;
+    } else if (now.phase == Phase.failed) {
+      search = CodeSearch(
+        CodeStep.failed,
+        error: readableError(now.error ?? 'The connection failed.'),
+      );
+      _searchTransfer = null;
+    }
+  }
+
+  void _onCodeNotice(CodeNotice notice) {
+    final stage = notice.stage;
+    if (stage != null &&
+        notice.code == _searchCode &&
+        (search?.isBusy ?? false)) {
+      search = CodeSearch(
+        stage == CodeStage.internet
+            ? CodeStep.searchInternet
+            : CodeStep.searchNearby,
+      );
+    }
     notifyListeners();
   }
 
@@ -148,7 +288,17 @@ class AppModel extends ChangeNotifier {
   void _updateActivity() {
     final running = transfers.where((transfer) => !transfer.isEnded).toList();
     final ActivitySummary next;
-    if (running.isEmpty) {
+    final code = share?.offer.code ?? inbox?.code;
+    if (running.isEmpty && (share != null || inbox != null)) {
+      // Keeps a phone reachable when its screen goes dark.
+      next = ActivitySummary(
+        active: true,
+        title: share != null ? 'Ready to send' : 'Ready to receive',
+        text: code == null ? 'Waiting' : 'Code ${formatCode(code)}',
+        percent: 0,
+        paused: false,
+      );
+    } else if (running.isEmpty) {
       next = ActivitySummary.idle;
     } else {
       final first = running.first;
@@ -190,11 +340,116 @@ class AppModel extends ChangeNotifier {
         for (final transfer in running.toList()) {
           perform(TransferAction.cancel, transfer);
         }
+        // The same button ends the wait for another device.
+        if (running.isEmpty) {
+          clearStaged();
+          closeInbox();
+        }
     }
   }
 
-  void hideShare() {
-    openShareId = null;
+  void showQr({required bool visible}) {
+    showingQr = visible;
+    notifyListeners();
+  }
+
+  // ---- The code for the chosen files ----
+
+  void _shareSoon() {
+    _shareTimer?.cancel();
+    if (!_disposed) _shareTimer = Timer(shareDelay, () => unawaited(reshare()));
+  }
+
+  /// Makes [share] offer exactly the chosen files. Its code stays the same
+  /// when files are added or removed.
+  Future<void> reshare() async {
+    if (_sharing) {
+      _shareAgain = true;
+      return;
+    }
+    _sharing = true;
+    do {
+      _shareAgain = false;
+      shareError = null;
+      try {
+        await _shareOnce();
+      } on Object catch (error) {
+        shareError = readableError(error);
+      }
+    } while (_shareAgain && !_disposed);
+    _sharing = false;
+    _updateActivity();
+    notifyListeners();
+  }
+
+  Future<void> _shareOnce() async {
+    final items = staged;
+    final open = share;
+    if (items.isEmpty || scannedTarget != null) return _dropShare();
+    if (open != null && listEquals(open.items, items)) return;
+    final payloads = [for (final item in items) item.toPayload()];
+    if (open != null) {
+      final old = open.offer.transferId;
+      _dropped.add(old);
+      try {
+        final id = await engine.replaceShare(
+          transferId: old,
+          payloads: payloads,
+        );
+        share = OpenShare(
+          ShareOffer(
+            transferId: id,
+            ticket: open.offer.ticket,
+            code: open.offer.code,
+          ),
+          items,
+        );
+      } on Object {
+        // Somebody just took it, or a file is gone.
+        _dropped.remove(old);
+        rethrow;
+      }
+      return;
+    }
+    share = OpenShare(await engine.share(payloads: payloads), items);
+  }
+
+  void _dropShare() {
+    final open = share;
+    share = null;
+    showingQr = false;
+    if (open == null) return;
+    final id = open.offer.transferId;
+    _dropped.add(id);
+    try {
+      engine
+        ..cancel(transferId: id)
+        ..forget(transferId: id);
+    } on Object catch (_) {
+      // Already over.
+    }
+  }
+
+  // ---- Receiving under a code of this device ----
+
+  /// Shows a code under which others can send files here.
+  Future<void> openInbox() async {
+    _inboxTimer?.cancel();
+    _inboxTimer = Timer(inboxTime, closeInbox);
+    if (inbox != null || openingInbox) return;
+    openingInbox = true;
+    notifyListeners();
+    await _guard(() async => inbox = await engine.openInbox());
+    openingInbox = false;
+    _updateActivity();
+    notifyListeners();
+  }
+
+  void closeInbox() {
+    _inboxTimer?.cancel();
+    inbox = null;
+    engine.closeInbox();
+    _updateActivity();
     notifyListeners();
   }
 
@@ -205,7 +460,7 @@ class AppModel extends ChangeNotifier {
     staged = [...staged, ...items];
     notifyListeners();
     final target = scannedTarget;
-    if (target != null) unawaited(sendStaged(target));
+    target == null ? _shareSoon() : unawaited(_sendToFound(target));
   }
 
   void unstage(StagedItem item) {
@@ -214,11 +469,22 @@ class AppModel extends ChangeNotifier {
         if (!identical(other, item)) other,
     ];
     notifyListeners();
+    _shareSoon();
   }
 
   void clearStaged() {
     staged = const [];
+    shareError = null;
+    if (!_sharing) _dropShare();
+    _shareSoon();
+    forgetFound();
+  }
+
+  /// Stops waiting for files for a device that was found before.
+  void forgetFound() {
+    if (scannedTarget != null) search = null;
     scannedTarget = null;
+    _updateActivity();
     notifyListeners();
   }
 
@@ -250,42 +516,87 @@ class AppModel extends ChangeNotifier {
   });
 
   Future<void> sendStaged(Target target) => _prepare(() async {
-    final payloads = [for (final item in staged) item.toPayload()];
-    if (payloads.isEmpty) return say('Choose something to send first.');
-    await engine.send(payloads: payloads, target: target);
-    clearStaged();
+    if (staged.isEmpty) return say('Choose something to send first.');
+    await _send(target);
   });
+
+  /// Hands the chosen files over. They leave the list only once that worked.
+  Future<String> _send(Target target) async {
+    final items = staged;
+    final id = await engine.send(
+      payloads: [for (final item in items) item.toPayload()],
+      target: target,
+    );
+    _sent[id] = items;
+    staged = [
+      for (final item in staged)
+        if (!items.any((sent) => identical(sent, item))) item,
+    ];
+    _shareSoon();
+    return id;
+  }
+
+  Future<void> _sendToFound(Target target) => _search(() async {
+    search = CodeSearch(CodeStep.connecting, device: search?.device);
+    notifyListeners();
+    scannedTarget = null;
+    _searchTransfer = await _send(target);
+  }).whenComplete(_shareSoon);
 
   /// Measures the connection with data that never touches a disk.
   Future<void> testSpeed(Target target) => _prepare(() async {
     await engine.speedTest(target: target);
   });
 
-  /// Offers the chosen items to whoever enters the code or ticket.
-  Future<void> shareStaged() => _prepare(() async {
-    final payloads = [for (final item in staged) item.toPayload()];
-    if (payloads.isEmpty) return say('Choose something to send first.');
-    final share = await engine.share(payloads: payloads);
-    _shares[share.transferId] = share;
-    openShareId = share.transferId;
-    clearStaged();
-  });
-
-  /// Handles a typed code, a pasted ticket or a scanned QR code. Returns
-  /// whether the text made sense.
+  /// Handles a typed code, a pasted ticket or a scanned QR code, before or
+  /// after files were chosen. What is chosen stays chosen. Returns whether the
+  /// text made sense; [search] tells how it goes on.
   Future<bool> connect(String text) async {
     final parsed = ParsedTarget.parse(text);
     if (parsed == null) return false;
-    if (!parsed.isInbox) {
-      await _guard(() => engine.receiveFrom(target: parsed.target));
-    } else if (staged.isEmpty) {
-      scannedTarget = parsed.target;
-      say('Device found. Choose what to send.');
+    final target = parsed.target;
+    final number = ++_searches;
+    await _search(() async {
+      var wantsFiles = parsed.isInbox;
+      if (target.kind == TargetKind.code) {
+        _searchCode = target.value;
+        search = const CodeSearch(CodeStep.searchNearby);
+        notifyListeners();
+        final owner = await engine.findCode(code: target.value);
+        // Another code was entered in the meantime.
+        if (number != _searches) return;
+        wantsFiles = owner.wantsFiles;
+        search = CodeSearch(CodeStep.connecting, device: owner.deviceName);
+      } else {
+        search = const CodeSearch(CodeStep.connecting);
+      }
       notifyListeners();
-    } else {
-      await sendStaged(parsed.target);
-    }
+      if (!wantsFiles) {
+        final id = await engine.receiveFrom(target: target);
+        if (number == _searches) _searchTransfer = id;
+      } else if (staged.isEmpty) {
+        scannedTarget = target;
+        search = CodeSearch(CodeStep.chooseFiles, device: search?.device);
+        notifyListeners();
+      } else {
+        final id = await _send(target);
+        if (number == _searches) _searchTransfer = id;
+      }
+    });
     return true;
+  }
+
+  /// Shows an error where the code was entered.
+  Future<void> _search(Future<void> Function() work) async {
+    final number = _searches;
+    _searchTransfer = null;
+    try {
+      await work();
+    } on Object catch (error) {
+      if (number != _searches) return;
+      search = CodeSearch(CodeStep.failed, error: readableError(error));
+    }
+    notifyListeners();
   }
 
   // ---- Buttons of a transfer ----
@@ -293,9 +604,6 @@ class AppModel extends ChangeNotifier {
   void perform(TransferAction action, TransferView transfer) {
     final id = transfer.id;
     switch (action) {
-      case TransferAction.showCode:
-        openShareId = id;
-        notifyListeners();
       case TransferAction.pause:
         _now(() => engine.pause(transferId: id));
       case TransferAction.resume:
@@ -307,7 +615,6 @@ class AppModel extends ChangeNotifier {
       case TransferAction.remove:
         _now(() {
           engine.forget(transferId: id);
-          _shares.remove(id);
           transfers = [
             for (final other in transfers)
               if (other.id != id) other,
@@ -461,6 +768,8 @@ class AppModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _shareTimer?.cancel();
+    _inboxTimer?.cancel();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }

@@ -140,6 +140,8 @@ class _Wide extends StatelessWidget {
                         const SizedBox(height: 12),
                         const ConnectPanel(),
                         const SizedBox(height: 12),
+                        const ReceivePanel(),
+                        const SizedBox(height: 12),
                         const ClipboardPanel(),
                       ],
                     ),
@@ -202,7 +204,7 @@ class _Narrow extends StatelessWidget {
         'Starlink',
         [
           if (running > 0) ...[
-            _RunningHint(count: running, onTap: () => onTab(1)),
+            _RunningHint(count: running, onTap: () => onTab(2)),
             gap,
           ],
           SendPanel(dropping: dropping),
@@ -212,8 +214,20 @@ class _Narrow extends StatelessWidget {
           const ModeSwitcher(wide: false),
         ],
       ),
-      1 => ('Transfers', const [TransferList()]),
-      2 => ('Clipboard', const [ClipboardPanel()]),
+      1 => (
+        'Receive',
+        [
+          if (running > 0) ...[
+            _RunningHint(count: running, onTap: () => onTab(2)),
+            gap,
+          ],
+          const ReceivePanel(openAtOnce: true),
+          gap,
+          const ConnectPanel(),
+        ],
+      ),
+      2 => ('Transfers', const [TransferList()]),
+      3 => ('Clipboard', const [ClipboardPanel()]),
       _ => ('More', const [DiagnosticsPanel(), gap, SettingsPanel()]),
     };
     return Scaffold(
@@ -237,6 +251,11 @@ class _Narrow extends StatelessWidget {
             icon: Icon(Icons.send_outlined),
             selectedIcon: Icon(Icons.send),
             label: 'Send',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.download_outlined),
+            selectedIcon: Icon(Icons.download),
+            label: 'Receive',
           ),
           NavigationDestination(
             icon: Badge.count(

@@ -352,20 +352,22 @@ async fn keep_published(node: Arc<Inner>, code: PairingCode, hidden: Cancellatio
     let Some(rendezvous) = &node.rendezvous else {
         return;
     };
-    let transfer = {
+    // What is shared under a code may be replaced while it is shown.
+    let current = || {
         let shares = lock(&node.shares);
         let shown = shares.shown.iter().find(|shown| shown.code == code);
         shown.map(|shown| (shown.kind(), shown.transfer.clone()))
     };
-    let Some((kind, transfer)) = transfer else {
+    let Some((kind, _)) = current() else {
         return;
     };
     // A share belongs to the first device that takes it.
-    let is_free = || {
-        transfer.as_ref().is_none_or(|id| {
-            node.transfer(id)
-                .is_ok_and(|transfer| transfer.state() == TransferState::Pairing)
-        })
+    let is_free = || match current() {
+        Some((_, Some(id))) => node
+            .transfer(&id)
+            .is_ok_and(|transfer| transfer.state() == TransferState::Pairing),
+        Some((_, None)) => true,
+        None => false,
     };
     let mut events = node.events.subscribe();
     let used = async {

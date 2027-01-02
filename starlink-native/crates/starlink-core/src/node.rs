@@ -283,6 +283,57 @@ impl StarlinkNode {
         })
     }
 
+    /// Puts `sources` in place of what a share offers, as long as nobody took
+    /// it. Its ticket and its code stay the same. Returns the new transfer id.
+    pub async fn replace_share(
+        &self,
+        transfer_id: &str,
+        sources: Vec<PayloadSource>,
+    ) -> Result<String, CoreError> {
+        let old = self.inner.transfer(transfer_id)?;
+        let is_free = || {
+            old.state() == TransferState::Pairing
+                && old.peer_id().is_none()
+                && !old.snapshot().awaiting_sas
+        };
+        let taken = CoreError::NotApplicable("changing a share that is in use");
+        if !is_free() {
+            return Err(taken);
+        }
+        let work = self.inner.scan(sources).await?;
+        let transfer = self.inner.register(
+            TransferId::random()?.to_string(),
+            Direction::Send,
+            Route::Listen,
+            None,
+            work,
+        );
+        transfer.advance(TransferState::Pairing)?;
+        {
+            let mut shares = lock(&self.inner.shares);
+            // Somebody may have come while the files were looked at.
+            if !is_free() {
+                drop(shares);
+                lock(&self.inner.transfers).remove(&transfer.id);
+                return Err(taken);
+            }
+            for id in shares.pull_tokens.values_mut() {
+                if id == transfer_id {
+                    id.clone_from(&transfer.id);
+                }
+            }
+            for shown in &mut shares.shown {
+                if shown.transfer.as_deref() == Some(transfer_id) {
+                    shown.transfer = Some(transfer.id.clone());
+                }
+            }
+        }
+        self.inner.spawn_drive(transfer.clone(), None);
+        self.cancel(transfer_id)?;
+        self.forget(transfer_id)?;
+        Ok(transfer.id.clone())
+    }
+
     /// Lets others send files here. Shows one code until
     /// [`close_inbox`](Self::close_inbox); every sender still has to compare
     /// the 4-digit code, and is not asked about again after that.

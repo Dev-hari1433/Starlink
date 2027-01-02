@@ -41,8 +41,17 @@ void main() {
 
   testWidgets('another device sends a file to this app', (tester) async {
     await app.main(const []);
-    await _until(tester, find.text('Show my QR code'));
-    await _tap(tester, find.text('Show my QR code'));
+    // Phones have a tab for it, computers a button.
+    await _until(tester, find.text('Receive'));
+    final bar = find.byType(NavigationBar);
+    await _tap(
+      tester,
+      bar.evaluate().isEmpty
+          ? find.text('Show my code')
+          : find.descendant(of: bar, matching: find.text('Receive')),
+    );
+    await _until(tester, find.text('QR code'));
+    await _tap(tester, find.text('QR code'));
     await _until(tester, find.byType(TicketQr));
     final link = tester.widget<TicketQr>(find.byType(TicketQr)).data;
 

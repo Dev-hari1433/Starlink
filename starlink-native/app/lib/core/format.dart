@@ -39,3 +39,7 @@ String fileName(String path) {
   final trimmed = path.replaceAll(RegExp(r'[/\\]+$'), '');
   return trimmed.split(RegExp(r'[/\\]')).last;
 }
+
+/// `K7M2QX` → `K7M 2QX`.
+String formatCode(String code) =>
+    code.length == 6 ? '${code.substring(0, 3)} ${code.substring(3)}' : code;

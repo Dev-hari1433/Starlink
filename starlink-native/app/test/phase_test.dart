@@ -67,7 +67,7 @@ void main() {
             phase: phase,
             sending: sending,
             canRetry: canRetry,
-          ).actions(trusted: false, shared: true);
+          ).actions(trusted: false);
           expect(actions.toSet().length, actions.length);
           bool has(TransferAction action) => actions.contains(action);
           expect(
@@ -97,10 +97,9 @@ void main() {
       transfer(phase: Phase.failed, canRetry: true).actions(trusted: true),
       [TransferAction.retry, TransferAction.discard],
     );
-    expect(
-      transfer(phase: Phase.pairing).actions(trusted: false, shared: true),
-      [TransferAction.showCode, TransferAction.cancel],
-    );
+    expect(transfer(phase: Phase.pairing).actions(trusted: false), [
+      TransferAction.cancel,
+    ]);
     expect(
       transfer(phase: Phase.pairing, awaitingSas: true).status,
       'Compare codes',
