@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -9,12 +10,15 @@ use std::{
 use starlink_protocol::{
     ContentKind, DeviceId, Digest, Intent, Manifest, PeerAuth, TransferId, control::Gauges,
 };
-use starlink_transport::{Losses, PeerAddr, TransportKind, TransportMode, TransportSession};
+use starlink_transport::{
+    Losses, PathInfo, PeerAddr, TransportKind, TransportMode, TransportSession,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     CoreError, Direction, NodeEvent, TransferError, TransferFile, TransferSnapshot, TransferState,
+    bonding::PathId,
     fsm::TransferFsm,
     link::{Link, Lost},
     meter::BusyMeter,
@@ -138,13 +142,32 @@ pub(crate) struct Stats {
     pub tcp_sent: AtomicU64,
 }
 
-/// Links that add lanes to a running transfer.
-pub(crate) type Assists = (mpsc::Sender<Link>, AsyncMutex<mpsc::Receiver<Link>>);
+/// A connection that joins a running transfer.
+pub(crate) struct Joining {
+    pub link: Link,
+    /// Another network, rather than QUIC next to TCP on the same one.
+    pub bond: bool,
+}
+
+/// Connections on their way into the running session.
+pub(crate) type Joins = (mpsc::Sender<Joining>, AsyncMutex<mpsc::Receiver<Joining>>);
 
 #[derive(Debug, Clone)]
 struct ActiveSession {
+    id: PathId,
     session: Arc<dyn TransportSession>,
     rtt_us: Arc<AtomicU64>,
+    arrived: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+}
+
+/// One network that carries a transfer right now.
+#[derive(Debug, Clone)]
+pub(crate) struct ActivePath {
+    pub id: PathId,
+    pub info: PathInfo,
+    /// File data that it moved so far.
+    pub moved: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +177,16 @@ pub(crate) struct RouteInfo {
 }
 
 impl ActiveSession {
+    fn new(id: PathId, link: &Link) -> Self {
+        Self {
+            id,
+            session: link.session.clone(),
+            rtt_us: link.rtt_us.clone(),
+            arrived: link.arrived.clone(),
+            sent: link.sent.clone(),
+        }
+    }
+
     fn route(&self) -> RouteInfo {
         let path = self.session.path();
         let measured = self.rtt_us.load(Ordering::Relaxed);
@@ -171,6 +204,12 @@ impl ActiveSession {
 struct Details {
     peer: Option<PeerAuth>,
     active: Option<ActiveSession>,
+    /// Networks next to `active`.
+    others: Vec<ActiveSession>,
+    /// Names of all networks that were used so far.
+    networks: Vec<String>,
+    /// LAN addresses that the peer announced, by adapter.
+    peer_networks: Vec<Vec<SocketAddr>>,
     last_transport: Option<TransportKind>,
     last_route: Option<RouteInfo>,
     clock: Clock,
@@ -212,7 +251,7 @@ pub(crate) struct Transfer {
     pub retry_now: Notify,
     pub inbound_tx: mpsc::Sender<Link>,
     pub inbound_rx: AsyncMutex<mpsc::Receiver<Link>>,
-    pub assists: Assists,
+    pub joins: Joins,
     pub work: AsyncMutex<Work>,
     pub stats: Stats,
     fsm: Mutex<TransferFsm>,
@@ -230,7 +269,7 @@ impl Transfer {
         events: broadcast::Sender<NodeEvent>,
     ) -> Arc<Self> {
         let (inbound_tx, inbound_rx) = mpsc::channel(2);
-        let (assist_tx, assist_rx) = mpsc::channel(1);
+        let (join_tx, join_rx) = mpsc::channel(4);
         Arc::new(Self {
             id,
             direction,
@@ -244,7 +283,7 @@ impl Transfer {
             retry_now: Notify::new(),
             inbound_tx,
             inbound_rx: AsyncMutex::new(inbound_rx),
-            assists: (assist_tx, AsyncMutex::new(assist_rx)),
+            joins: (join_tx, AsyncMutex::new(join_rx)),
             work: AsyncMutex::new(work),
             stats: Stats::default(),
             fsm: Mutex::new(TransferFsm::new()),
@@ -316,16 +355,52 @@ impl Transfer {
         details.last_transport = Some(link.session.path().kind);
         details.lan_blocked = link.lan_blocked;
         details.peer_gauges = None;
-        details.active = Some(ActiveSession {
-            session: link.session.clone(),
-            rtt_us: link.rtt_us.clone(),
-        });
+        details.active = Some(ActiveSession::new(0, link));
+        details.others.clear();
+        details.peer_networks.clear();
+    }
+
+    /// The main connection first.
+    pub fn set_paths<'a>(&self, paths: impl Iterator<Item = (PathId, &'a Link)>) {
+        let mut paths = paths.map(|(id, link)| ActiveSession::new(id, link));
+        let mut details = lock(&self.details);
+        details.active = paths.next();
+        details.others = paths.collect();
+    }
+
+    pub fn paths(&self) -> Vec<ActivePath> {
+        let details = lock(&self.details);
+        let active = details.active.iter().chain(&details.others);
+        active
+            .map(|path| ActivePath {
+                id: path.id,
+                info: path.session.path(),
+                moved: path.arrived.load(Ordering::Relaxed) + path.sent.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// Remembers which networks carried this transfer, in words people know.
+    pub fn note_network(&self, name: &str) {
+        let mut details = lock(&self.details);
+        if !details.networks.iter().any(|known| known == name) {
+            details.networks.push(name.to_owned());
+        }
+    }
+
+    pub fn set_peer_networks(&self, networks: Vec<Vec<SocketAddr>>) {
+        lock(&self.details).peer_networks = networks;
+    }
+
+    pub fn peer_networks(&self) -> Vec<Vec<SocketAddr>> {
+        lock(&self.details).peer_networks.clone()
     }
 
     pub fn detach(&self) {
         self.stats.lanes.store(0, Ordering::Relaxed);
         self.stats.assist_lanes.store(0, Ordering::Relaxed);
         let mut details = lock(&self.details);
+        details.others.clear();
         if let Some(active) = details.active.take() {
             details.last_route = Some(active.route());
         }
@@ -442,6 +517,7 @@ impl Transfer {
             peer_id: details.peer.as_ref().map(|peer| peer.device_id.to_string()),
             peer_name: details.peer.as_ref().map(|peer| peer.device_name.clone()),
             transport: details.last_transport,
+            networks: details.networks.clone(),
             speed_test: details
                 .manifest
                 .as_ref()

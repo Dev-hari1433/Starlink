@@ -46,6 +46,22 @@ pub const USB: LinkProfile = LinkProfile {
     queue: Duration::from_millis(10),
 };
 
+/// Two networks that together carry 500 Mbit/s.
+pub const BOND_WIFI: LinkProfile = LinkProfile {
+    name: "Wi-Fi, 4 ms, 200 Mbit/s",
+    rtt: Duration::from_millis(4),
+    loss: 0.0,
+    megabits: 200.0,
+    queue: Duration::from_millis(10),
+};
+pub const BOND_USB: LinkProfile = LinkProfile {
+    name: "USB, 1 ms, 300 Mbit/s",
+    rtt: Duration::from_millis(1),
+    loss: 0.0,
+    megabits: 300.0,
+    queue: Duration::from_millis(10),
+};
+
 pub const MOBILE_WAN: LinkProfile = LinkProfile {
     name: "5G, 45 ms, 1% loss, 300 Mbit/s",
     rtt: Duration::from_millis(45),
@@ -104,7 +120,7 @@ impl<T> Link<T> {
         let now = Instant::now();
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         let start = waiting.line_free.max(now);
-        if start - now > self.profile.queue {
+        if waiting.closed || start - now > self.profile.queue {
             return;
         }
         let airtime = bytes as f64 * 8.0 / (self.profile.megabits * 1e6);

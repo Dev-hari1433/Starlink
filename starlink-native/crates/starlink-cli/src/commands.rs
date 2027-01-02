@@ -51,6 +51,7 @@ fn node_config(device: &DeviceArgs, download_dir: PathBuf) -> Result<NodeConfig,
     config.rendezvous = device.rendezvous.clone();
     config.profile = device.profile.into();
     config.advertise_loopback = device.loopback;
+    config.bonding = !device.no_bond;
     Ok(config)
 }
 
@@ -283,6 +284,16 @@ async fn follow(node: &StarlinkNode, only: Option<&str>) -> Result<(), CliError>
     }
 }
 
+/// Such as ` · over LAN Kernel TCP (Wi-Fi + USB)`.
+fn route(done: &starlink_core::TransferSnapshot) -> String {
+    let networks = match done.networks.as_slice() {
+        [] | [_] => String::new(),
+        several => format!(" ({})", several.join(" + ")),
+    };
+    done.transport
+        .map_or_else(String::new, |kind| format!(" · over {kind}{networks}"))
+}
+
 fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), CliError> {
     ui::status_line("");
     let done = node.snapshot(id)?;
@@ -297,8 +308,7 @@ fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), Cl
                     "Link speed test: {:.0} Mbit/s ({:.1} MB/s) without disks{}",
                     done.average_gbps() * 1e3,
                     done.average_gbps() * 125.0,
-                    done.transport
-                        .map_or_else(String::new, |kind| format!(" · over {kind}")),
+                    route(&done),
                 );
                 return Ok(());
             }
@@ -308,8 +318,7 @@ fn report(node: &StarlinkNode, id: &str, state: &TransferState) -> Result<(), Cl
                 ui::bytes(done.total_bytes),
                 done.average_gbps(),
                 done.verify_ms,
-                done.transport
-                    .map_or_else(String::new, |kind| format!(" · over {kind}")),
+                route(&done),
             );
             for path in done.saved_paths.iter().take(10) {
                 println!("  {}", ui::printable(path));

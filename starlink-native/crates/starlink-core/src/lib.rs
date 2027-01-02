@@ -5,6 +5,7 @@
 //! foreign-function layer can expose it without adapters.
 
 pub mod api;
+mod bonding;
 mod codes;
 mod compress;
 mod doctor;
@@ -37,4 +38,4 @@ pub use starlink_discovery::{CodeKind, WifiLink, nic::AdapterKind, wifi_link};
 pub use starlink_protocol::ContentKind;
 pub use starlink_storage::{PayloadSource, SlabPoolStats, TrustedPeer};
 pub use starlink_transport::{NatMapping, RelayPolicy, TransportKind, TransportMode};
-pub use telemetry::TelemetryEvent;
+pub use telemetry::{PathTelemetry, TelemetryEvent};

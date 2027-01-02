@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,14 +20,16 @@ use tokio::{
     sync::{Mutex as AsyncMutex, Notify, mpsc, watch},
     task::JoinSet,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     TransferError, TransferState,
+    bonding::{Bundle, Heard, PathId, Scheduler},
     compress::is_packed,
     link::Link,
     node::Inner,
     ramp::{CABLE_LANES, Ramp, Step, View},
-    transfer::{Route, SessionEnd, Transfer, lock, unpaused},
+    transfer::{Joining, Route, SessionEnd, Transfer, lock, unpaused},
 };
 
 /// Without any acknowledged block for this long, the route is considered dead.
@@ -38,6 +43,8 @@ pub(crate) const GAUGES_INTERVAL: Duration = Duration::from_secs(1);
 const LARGE_BLOCK: u32 = BLOCK_SIZE as u32;
 /// How often the lane controller looks at the speed.
 const RAMP_INTERVAL: Duration = Duration::from_millis(50);
+/// Pause of a lane whose network is too slow to help with what is left.
+const UNWANTED: Duration = Duration::from_millis(20);
 
 /// Sender state that survives reconnects.
 pub(crate) struct SendState {
@@ -123,7 +130,7 @@ struct ReadyBlock {
 
 enum Event {
     Hashed,
-    Lost(String),
+    Lost(PathId, String),
     Failed(TransferError),
 }
 
@@ -136,14 +143,73 @@ struct Pipeline {
     ledger: Arc<Mutex<DigestLedger>>,
     queue: Queue,
     ready: AsyncMutex<mpsc::Receiver<ReadyBlock>>,
+    scheduler: Mutex<Scheduler>,
     events: mpsc::Sender<Event>,
     /// Files that turned out not to shrink.
     incompressible: Mutex<HashSet<u32>>,
+}
+
+/// What the lanes of one connection share.
+struct Path {
+    id: PathId,
+    /// QUIC lanes next to TCP ones, on the same network.
+    assist: bool,
+    /// Payload bytes sent.
+    sent: Arc<AtomicU64>,
     /// What each TCP lane's socket reports.
     health: Mutex<HashMap<usize, TcpHealth>>,
 }
 
-/// Sends everything the receiver is missing over one connection.
+/// One connection with its lanes. Dropping it stops them.
+struct Carrier {
+    path: Arc<Path>,
+    /// Lanes that may work.
+    allowed: watch::Sender<usize>,
+    /// Decides about the lanes of a TCP connection.
+    ramp: Option<Ramp>,
+    _lanes: AbortOnDropHandle<()>,
+}
+
+impl Carrier {
+    fn start(pipeline: &Arc<Pipeline>, id: PathId, link: &Link, assist: bool, alone: bool) -> Self {
+        let over_tcp = link.session.path().kind == TransportKind::LanTcp;
+        let max = if assist {
+            MAX_QUIC_LANES
+        } else {
+            pipeline.node.lanes()
+        };
+        let may_assist = alone && pipeline.node.mode() == TransportMode::Auto;
+        let ramp = (over_tcp && !assist).then(|| Ramp::new(Instant::now(), max, may_assist));
+        let path = Arc::new(Path {
+            id,
+            assist,
+            sent: link.sent.clone(),
+            health: Mutex::default(),
+        });
+        let allowed = watch::Sender::new(ramp.as_ref().map_or(max, Ramp::lanes));
+        lock(&pipeline.scheduler).add(id, Instant::now());
+        let lanes = run_lanes(
+            pipeline.clone(),
+            path.clone(),
+            link.session.clone(),
+            allowed.subscribe(),
+            max,
+        );
+        Self {
+            path,
+            allowed,
+            ramp,
+            _lanes: AbortOnDropHandle::new(tokio::spawn(lanes)),
+        }
+    }
+
+    fn sent(&self) -> u64 {
+        self.path.sent.load(Ordering::Relaxed)
+    }
+}
+
+/// Sends everything the receiver is missing over one connection, and over those
+/// that join it.
 pub(crate) async fn run(
     node: &Arc<Inner>,
     transfer: &Arc<Transfer>,
@@ -189,18 +255,11 @@ async fn session(
     set_progress(transfer, &plan, &acked);
     transfer.note_resumed();
 
-    if *transfer.paused.borrow() {
-        transfer.advance(TransferState::Paused)?;
-        link.send(ControlFrame::Pause).await?;
-    } else {
-        transfer.advance(TransferState::Transferring)?;
-    }
+    let mut pausing = Pausing::start(transfer, link).await?;
 
-    let over_tcp = link.session.path().kind == TransportKind::LanTcp;
-    let max_lanes = node.lanes();
     // The same amount of data read ahead, whatever the block size. More than
     // the fastest case needs would only push useful data out of the CPU's cache.
-    let readers = (max_lanes.min(CABLE_LANES) + EXTRA_READERS)
+    let readers = (node.lanes().min(CABLE_LANES) + EXTRA_READERS)
         * if plan.block_size() < LARGE_BLOCK {
             2
         } else {
@@ -208,6 +267,10 @@ async fn session(
         };
     let (ready_tx, ready_rx) = mpsc::channel(readers);
     let (event_tx, mut events) = mpsc::channel(64);
+    let left = acked
+        .iter_missing()
+        .map(|index| plan.content_len(index))
+        .sum();
     let pipeline = Arc::new(Pipeline {
         node: node.clone(),
         transfer: transfer.clone(),
@@ -216,9 +279,9 @@ async fn session(
         ledger: state.ledger.clone(),
         queue: Queue::default(),
         ready: AsyncMutex::new(ready_rx),
+        scheduler: Mutex::new(Scheduler::new(left)),
         events: event_tx,
         incompressible: Mutex::default(),
-        health: Mutex::default(),
     });
     {
         let ledger = lock(&state.ledger);
@@ -238,24 +301,16 @@ async fn session(
     for _ in 0..readers {
         tasks.spawn(read_blocks(pipeline.clone(), ready_tx.clone()));
     }
-    let may_assist = over_tcp && node.mode() == TransportMode::Auto;
-    let mut ramp = over_tcp.then(|| Ramp::new(Instant::now(), max_lanes, may_assist));
-    let lanes = watch::Sender::new(ramp.as_ref().map_or(max_lanes, Ramp::lanes));
-    let assist_lanes = watch::Sender::new(0);
-    tasks.spawn(run_lanes(
-        pipeline.clone(),
-        link.session.clone(),
-        lanes.subscribe(),
-        max_lanes,
-        false,
-    ));
-    let mut assist_links = Vec::new();
-    let mut assists = transfer.assists.1.lock().await;
+    let mut carriers = vec![Carrier::start(&pipeline, 0, link, false, true)];
+    let mut bundle = Bundle::new(link, transfer.clone());
+    let mut joins = transfer.joins.1.lock().await;
     let mut ramp_ticks = tokio::time::interval(RAMP_INTERVAL);
     ramp_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut networks = node.networks.subscribe();
+    networks.mark_changed();
 
     let mut paused = transfer.paused.subscribe();
-    let mut peer_knows_paused = *paused.borrow_and_update();
+    paused.borrow_and_update();
     let mut last_progress = Instant::now();
     let mut stall_check = tokio::time::interval(Duration::from_secs(1));
     let mut resends = 0u32;
@@ -271,126 +326,171 @@ async fn session(
                     .await
                     .map_err(TransferError::from)?;
                 transfer.advance(TransferState::Verifying)?;
-                link.send(ControlFrame::Complete { root }).await?;
+                bundle.send(ControlFrame::Complete { root }).await?;
                 offered_root = Some(root);
             }
         }
+        if bundle.take_moved() {
+            // What was said last may be lost with the old connection.
+            bundle.send(pausing.repeat()).await?;
+            if let Some(root) = offered_root {
+                bundle.send(ControlFrame::Complete { root }).await?;
+            }
+            networks.mark_changed();
+        }
+        // The QUIC lanes work for the connection that asked for them.
+        let assisting: u64 = carriers
+            .iter()
+            .filter(|carrier| carrier.path.assist)
+            .map(Carrier::sent)
+            .sum();
         tokio::select! {
-            frame = link.recv() => match frame? {
-                ControlFrame::BlockAck { indices } => {
-                    for index in indices {
-                        if acked.insert(index) {
-                            transfer.stats.verified_blocks.fetch_add(1, Ordering::Relaxed);
-                            transfer
-                                .stats
-                                .verified_bytes
-                                .fetch_add(plan.content_len(index), Ordering::Relaxed);
+            heard = bundle.recv() => match heard? {
+                Heard::Gone(path) => release(&pipeline, &mut carriers, path, &acked),
+                Heard::Frame(frame) => match frame {
+                    ControlFrame::BlockAck { indices } => {
+                        let now = Instant::now();
+                        let mut scheduler = lock(&pipeline.scheduler);
+                        for index in indices {
+                            scheduler.confirmed(index, now);
+                            if acked.insert(index) {
+                                transfer.stats.verified_blocks.fetch_add(1, Ordering::Relaxed);
+                                transfer
+                                    .stats
+                                    .verified_bytes
+                                    .fetch_add(plan.content_len(index), Ordering::Relaxed);
+                            }
                         }
+                        last_progress = now;
                     }
-                    last_progress = Instant::now();
-                }
-                ControlFrame::BlockResendRequest { block_index } => {
-                    plan.block(block_index).map_err(TransferError::from)?;
-                    resends += 1;
-                    transfer.stats.corrupt_blocks.fetch_add(1, Ordering::Relaxed);
-                    if resends > MAX_RESENDS {
-                        return Err(TransferError::Integrity("too many damaged blocks".into()).into());
+                    ControlFrame::BlockResendRequest { block_index } => {
+                        plan.block(block_index).map_err(TransferError::from)?;
+                        resends += 1;
+                        transfer.stats.corrupt_blocks.fetch_add(1, Ordering::Relaxed);
+                        if resends > MAX_RESENDS {
+                            return Err(TransferError::Integrity("too many damaged blocks".into()).into());
+                        }
+                        transfer.stats.resent_blocks.fetch_add(1, Ordering::Relaxed);
+                        lock(&pipeline.scheduler).confirmed(block_index, Instant::now());
+                        pipeline.queue.push_front(Job::Send { index: block_index, retransmit: true });
                     }
-                    transfer.stats.resent_blocks.fetch_add(1, Ordering::Relaxed);
-                    pipeline.queue.push_front(Job::Send { index: block_index, retransmit: true });
-                }
-                ControlFrame::BitSetSync { received } => {
-                    received
-                        .validate(plan.total_blocks())
-                        .map_err(TransferError::from)?;
-                    for index in received.iter_set() {
-                        acked.insert(index);
+                    ControlFrame::BitSetSync { received } => {
+                        received
+                            .validate(plan.total_blocks())
+                            .map_err(TransferError::from)?;
+                        let now = Instant::now();
+                        let mut scheduler = lock(&pipeline.scheduler);
+                        for index in received.iter_set() {
+                            scheduler.confirmed(index, now);
+                            acked.insert(index);
+                        }
+                        drop(scheduler);
+                        set_progress(transfer, &plan, &acked);
                     }
-                    set_progress(transfer, &plan, &acked);
-                }
-                ControlFrame::Pause => {
-                    peer_knows_paused = true;
-                    apply_remote_pause(transfer, true)?;
-                }
-                ControlFrame::Resume => {
-                    peer_knows_paused = false;
-                    apply_remote_pause(transfer, false)?;
-                }
-                ControlFrame::Complete { root } => {
-                    return if Some(root) == offered_root {
-                        transfer.finish(root, Vec::new());
-                        Ok(SessionEnd::Completed)
-                    } else {
-                        Err(TransferError::Integrity("root hash mismatch".into()).into())
-                    };
-                }
-                ControlFrame::Cancel => return Ok(SessionEnd::PeerCancelled),
-                ControlFrame::Error { message } => {
-                    return Err(TransferError::Remote(message).into());
-                }
-                ControlFrame::Gauges(gauges) => transfer.set_peer_gauges(gauges),
-                other => return Err(unexpected(&other)),
+                    ControlFrame::SetPaused { paused, change } => {
+                        pausing.heard(transfer, paused, change)?;
+                    }
+                    ControlFrame::Complete { root } => {
+                        return if Some(root) == offered_root {
+                            transfer.finish(root, Vec::new());
+                            Ok(SessionEnd::Completed)
+                        } else {
+                            Err(TransferError::Integrity("root hash mismatch".into()).into())
+                        };
+                    }
+                    ControlFrame::Cancel => return Ok(SessionEnd::PeerCancelled),
+                    ControlFrame::Error { message } => {
+                        return Err(TransferError::Remote(message).into());
+                    }
+                    ControlFrame::Gauges(gauges) => transfer.set_peer_gauges(gauges),
+                    ControlFrame::Networks { networks } => transfer.set_peer_networks(networks),
+                    other => return Err(unexpected(&other)),
+                },
             },
-            Some(assist) = assists.recv() => {
-                if let Some(ramp) = &mut ramp {
-                    let sent = transfer.stats.wire_bytes.load(Ordering::Relaxed);
+            Some(Joining { link, bond }) = joins.recv() => {
+                let sent = carriers.first().map_or(0, Carrier::sent);
+                if !bond && let Some(ramp) = carriers.first_mut().and_then(|main| main.ramp.as_mut()) {
                     ramp.assisted(Instant::now(), sent);
                 }
-                assist_lanes.send_replace(MAX_QUIC_LANES);
-                tasks.spawn(run_lanes(
-                    pipeline.clone(),
-                    assist.session.clone(),
-                    assist_lanes.subscribe(),
-                    MAX_QUIC_LANES,
-                    true,
-                ));
-                assist_links.push(assist);
+                let session = link.session.clone();
+                let id = bundle.add(link);
+                let Some(link) = bundle.get(id) else { continue };
+                tracing::info!(id, remote = %session.path().remote, bond, "one more connection");
+                carriers.push(Carrier::start(&pipeline, id, link, !bond, false));
             }
-            _ = ramp_ticks.tick(), if ramp.is_some() => {
-                let Some(ramp) = &mut ramp else { continue };
-                let sent = transfer.stats.wire_bytes.load(Ordering::Relaxed);
-                if *transfer.paused.borrow() {
-                    ramp.restart(Instant::now(), sent);
-                    continue;
-                }
-                match ramp.observe(Instant::now(), pipeline.view(sent)) {
-                    Some(Step::Lanes(count)) => {
-                        tracing::debug!(count, "TCP lanes");
-                        lanes.send_replace(count);
-                    }
-                    Some(Step::RequestAssist) => {
-                        tracing::debug!("lossy network: asking for QUIC lanes as well");
-                        if matches!(transfer.route, Route::Dial { .. }) {
-                            node.dial_assist(transfer);
-                        } else {
-                            link.send(ControlFrame::WantAssist).await?;
+            _ = ramp_ticks.tick() => {
+                bundle.check();
+                let now = Instant::now();
+                {
+                    let mut scheduler = lock(&pipeline.scheduler);
+                    scheduler.measure(now);
+                    if bundle.is_bonded() && !*transfer.paused.borrow() {
+                        let mut again = scheduler.overdue(now);
+                        if pipeline.all_under_way() {
+                            again.extend(scheduler.stragglers());
                         }
+                        drop(scheduler);
+                        pipeline.send_again(again, &acked);
                     }
-                    Some(Step::DropAssist) => {
-                        assist_lanes.send_replace(0);
+                }
+                let mut dropped_assist = false;
+                let bonded = bundle.is_bonded();
+                for carrier in &mut carriers {
+                    let sent = carrier.sent() + if carrier.path.id == 0 { assisting } else { 0 };
+                    let Some(ramp) = &mut carrier.ramp else { continue };
+                    if *transfer.paused.borrow() {
+                        ramp.restart(now, sent);
+                        continue;
                     }
-                    None => {}
+                    match ramp.observe(now, view(transfer, &carrier.path, sent)) {
+                        Some(Step::Lanes(count)) => {
+                            tracing::debug!(path = carrier.path.id, count, "TCP lanes");
+                            carrier.allowed.send_replace(count);
+                        }
+                        // A second network helps more than a second protocol.
+                        Some(Step::RequestAssist) if bonded => {}
+                        Some(Step::RequestAssist) => {
+                            tracing::debug!("lossy network: asking for QUIC lanes as well");
+                            if matches!(transfer.route, Route::Dial { .. }) {
+                                node.dial_assist(transfer);
+                            } else {
+                                bundle.send(ControlFrame::WantAssist).await?;
+                            }
+                        }
+                        Some(Step::DropAssist) => dropped_assist = true,
+                        None => {}
+                    }
+                }
+                if dropped_assist {
+                    for carrier in carriers.iter().filter(|carrier| carrier.path.assist) {
+                        carrier.allowed.send_replace(0);
+                    }
                 }
             }
             Some(event) = events.recv() => match event {
                 Event::Hashed => last_progress = Instant::now(),
-                Event::Lost(reason) => return Err(SessionEnd::Lost(reason)),
+                Event::Lost(path, reason) => {
+                    bundle.retire(path, reason).await?;
+                    release(&pipeline, &mut carriers, path, &acked);
+                }
                 Event::Failed(error) => return Err(error.into()),
             },
             _ = paused.changed() => {
                 let now_paused = *paused.borrow_and_update();
-                if now_paused != peer_knows_paused {
-                    peer_knows_paused = now_paused;
-                    link.send(if now_paused { ControlFrame::Pause } else { ControlFrame::Resume })
-                        .await?;
+                if let Some(frame) = pausing.say(now_paused) {
+                    bundle.send(frame).await?;
                 }
                 last_progress = Instant::now();
+            }
+            _ = networks.changed() => {
+                let networks = networks.borrow_and_update().clone();
+                bundle.send(ControlFrame::Networks { networks }).await?;
             }
             _ = stall_check.tick() => {
                 let gauges = transfer.gauges();
                 if gauges != sent_gauges {
                     sent_gauges = gauges;
-                    link.send(ControlFrame::Gauges(gauges)).await?;
+                    bundle.send(ControlFrame::Gauges(gauges)).await?;
                 }
                 let idle_ok = *transfer.paused.borrow() || offered_root.is_some();
                 if !idle_ok && last_progress.elapsed() > STALL_TIMEOUT {
@@ -398,6 +498,93 @@ async fn session(
                 }
             }
         }
+    }
+}
+
+/// Takes the lanes and blocks of a broken connection away from it.
+fn release(
+    pipeline: &Arc<Pipeline>,
+    carriers: &mut Vec<Carrier>,
+    path: PathId,
+    acked: &BlockBitSet,
+) {
+    let was_assist = carriers
+        .iter()
+        .any(|carrier| carrier.path.id == path && carrier.path.assist);
+    carriers.retain(|carrier| carrier.path.id != path);
+    if was_assist {
+        for carrier in carriers.iter_mut() {
+            let sent = carrier.sent();
+            if let Some(ramp) = &mut carrier.ramp {
+                carrier
+                    .allowed
+                    .send_replace(ramp.alone(Instant::now(), sent));
+            }
+        }
+    }
+    let blocks = lock(&pipeline.scheduler).remove(path);
+    tracing::debug!(path, blocks = blocks.len(), "taking blocks back");
+    pipeline.send_again(blocks, acked);
+}
+
+/// Both sides may pause. Each tells the other, and neither repeats what it was
+/// told.
+pub(crate) struct Pausing {
+    peer_knows: bool,
+    changes: u32,
+    heard: u32,
+}
+
+impl Pausing {
+    pub async fn start(transfer: &Transfer, link: &Link) -> Result<Self, SessionEnd> {
+        let paused = *transfer.paused.borrow();
+        let mut pausing = Self {
+            peer_knows: false,
+            changes: 0,
+            heard: 0,
+        };
+        transfer.advance(if paused {
+            TransferState::Paused
+        } else {
+            TransferState::Transferring
+        })?;
+        if let Some(frame) = pausing.say(paused) {
+            link.send(frame).await?;
+        }
+        Ok(pausing)
+    }
+
+    /// The message about a new state of this side, if the peer needs one.
+    pub fn say(&mut self, paused: bool) -> Option<ControlFrame> {
+        if self.peer_knows == paused {
+            return None;
+        }
+        self.peer_knows = paused;
+        self.changes += 1;
+        Some(self.repeat())
+    }
+
+    pub fn repeat(&self) -> ControlFrame {
+        ControlFrame::SetPaused {
+            paused: self.peer_knows,
+            change: self.changes,
+        }
+    }
+
+    /// Returns whether this was news.
+    pub fn heard(
+        &mut self,
+        transfer: &Transfer,
+        paused: bool,
+        change: u32,
+    ) -> Result<bool, SessionEnd> {
+        if change <= self.heard {
+            return Ok(false);
+        }
+        self.heard = change;
+        self.peer_knows = paused;
+        apply_remote_pause(transfer, paused)?;
+        Ok(true)
     }
 }
 
@@ -556,20 +743,40 @@ impl Pipeline {
             }
     }
 
-    /// What the lane controller needs to know.
-    fn view(&self, bytes: u64) -> View {
-        let health = lock(&self.health);
-        let sent: u64 = health.values().map(|lane| lane.sent_bytes).sum();
-        let resent: u64 = health.values().map(|lane| lane.resent_bytes).sum();
-        let stats = &self.transfer.stats;
+    /// Whether no block is left that a lane could take.
+    fn all_under_way(&self) -> bool {
+        lock(&self.queue.jobs).is_empty()
+            && self.ready.try_lock().is_ok_and(|ready| ready.is_empty())
+    }
+
+    /// Lets other lanes send blocks that are stuck or lost.
+    fn send_again(&self, blocks: Vec<u32>, acked: &BlockBitSet) {
+        for index in blocks.into_iter().rev() {
+            if !acked.contains(index) {
+                self.queue.push_front(Job::Send {
+                    index,
+                    retransmit: false,
+                });
+            }
+        }
+    }
+}
+
+/// What the lane controller needs to know.
+fn view(transfer: &Transfer, path: &Path, bytes: u64) -> View {
+    let health = lock(&path.health);
+    let sent: u64 = health.values().map(|lane| lane.sent_bytes).sum();
+    let resent: u64 = health.values().map(|lane| lane.resent_bytes).sum();
+    if path.id == 0 {
+        let stats = &transfer.stats;
         stats.tcp_sent.store(sent, Ordering::Relaxed);
         stats.tcp_resent.store(resent, Ordering::Relaxed);
-        View {
-            bytes,
-            rtt: health.values().map(|lane| lane.rtt).min(),
-            sent,
-            resent,
-        }
+    }
+    View {
+        bytes,
+        rtt: health.values().map(|lane| lane.rtt).min(),
+        sent,
+        resent,
     }
 }
 
@@ -577,10 +784,10 @@ impl Pipeline {
 /// takes the workers with it, when the session of the transfer ends.
 async fn run_lanes(
     pipeline: Arc<Pipeline>,
+    path: Arc<Path>,
     session: Arc<dyn TransportSession>,
     allowed: watch::Receiver<usize>,
     max: usize,
-    assist: bool,
 ) {
     let mut workers = JoinSet::new();
     while workers.len() < max {
@@ -589,57 +796,91 @@ async fn run_lanes(
                 let position = workers.len();
                 workers.spawn(drive_lane(
                     pipeline.clone(),
+                    path.clone(),
                     lane,
                     position,
                     allowed.clone(),
-                    assist,
                 ));
             }
             Ok(None) => break,
             Err(error) => {
-                let _ = pipeline.events.send(Event::Lost(error.to_string())).await;
+                let lost = Event::Lost(path.id, error.to_string());
+                let _ = pipeline.events.send(lost).await;
                 return;
             }
         }
     }
     if workers.is_empty() {
-        let reason = Event::Lost("no data lane could be opened".into());
-        let _ = pipeline.events.send(reason).await;
+        let lost = Event::Lost(path.id, "no data lane could be opened".into());
+        let _ = pipeline.events.send(lost).await;
     }
     while workers.join_next().await.is_some() {}
+}
+
+/// Counts a working lane until it is dropped.
+struct Working<'a>(&'a AtomicU32);
+
+impl<'a> Working<'a> {
+    fn on(counter: &'a AtomicU32) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        // The end of the session has set it to zero already.
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count.checked_sub(1)
+            });
+    }
 }
 
 /// Pulls whichever block is ready next, so a slow lane never holds up others.
 /// Works only while `position` is among the allowed lanes.
 async fn drive_lane(
     pipeline: Arc<Pipeline>,
+    path: Arc<Path>,
     mut lane: LaneTx,
     position: usize,
     mut allowed: watch::Receiver<usize>,
-    assist: bool,
 ) {
     let paused = pipeline.transfer.paused.subscribe();
     let stats = &pipeline.transfer.stats;
-    let counter = if assist {
-        &stats.assist_lanes
-    } else {
-        &stats.lanes
-    };
+    let block_size = u64::from(pipeline.plan.block_size());
     loop {
         if allowed.wait_for(|count| position < *count).await.is_err() {
             return;
         }
-        counter.fetch_add(1, Ordering::Relaxed);
+        let _working = Working::on(if path.assist {
+            &stats.assist_lanes
+        } else {
+            &stats.lanes
+        });
         while position < *allowed.borrow() {
+            if !lock(&pipeline.scheduler).is_worth(path.id, block_size) {
+                tokio::time::sleep(UNWANTED).await;
+                continue;
+            }
             let waiting = Instant::now();
-            let Some(block) = pipeline.ready.lock().await.recv().await else {
-                return;
+            let block = {
+                let mut ready = pipeline.ready.lock().await;
+                let Some(block) = ready.recv().await else {
+                    return;
+                };
+                // Before anything else can interrupt this lane.
+                let bytes = pipeline.plan.content_len(block.index);
+                lock(&pipeline.scheduler).assign(path.id, block.index, bytes, Instant::now());
+                block
             };
             stats
                 .starved_us
                 .fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             if *paused.borrow() {
                 // Give the slab back while paused; the block is read again later.
+                lock(&pipeline.scheduler).give_back(path.id, block.index);
                 pipeline.queue.push_front(Job::Send {
                     index: block.index,
                     retransmit: block.retransmit,
@@ -656,18 +897,18 @@ async fn drive_lane(
             let on_wire = block.payload.len() as u64;
             let payload = Bytes::from_owner(block.payload);
             if let Err(error) = lane.send_block(&header, payload, &block.digest).await {
-                let _ = pipeline.events.send(Event::Lost(error.to_string())).await;
+                let lost = Event::Lost(path.id, error.to_string());
+                let _ = pipeline.events.send(lost).await;
                 return;
             }
-            stats
-                .wire_bytes
-                .fetch_add(u64::from(desc.payload_len), Ordering::Relaxed);
+            let bytes = u64::from(desc.payload_len);
+            path.sent.fetch_add(bytes, Ordering::Relaxed);
+            stats.wire_bytes.fetch_add(bytes, Ordering::Relaxed);
             stats.socket_bytes.fetch_add(on_wire, Ordering::Relaxed);
             if let Some(health) = lane.tcp_health() {
-                lock(&pipeline.health).insert(position, health);
+                lock(&path.health).insert(position, health);
             }
         }
-        counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

@@ -131,6 +131,7 @@ impl TransportSession for QuicSession {
                         TransportAddr::Relay(url) => url.to_string(),
                         _ => "custom".to_owned(),
                     },
+                    local: None,
                     rtt: Some(path.rtt()),
                 };
                 info.clone_into(
@@ -433,6 +434,7 @@ async fn establish(
             last_path: Mutex::new(PathInfo {
                 kind: TransportKind::QuicRelay,
                 remote: "connecting".to_owned(),
+                local: None,
                 rtt: None,
             }),
         }),

@@ -132,6 +132,17 @@ impl Ramp {
         }
     }
 
+    /// The QUIC lanes are gone. Returns how many TCP lanes go on alone.
+    pub fn alone(&mut self, now: Instant, bytes: u64) -> usize {
+        if !matches!(self.phase, Phase::Steady | Phase::MoreLanes(_)) {
+            self.phase = Phase::Steady;
+        }
+        self.may_assist = false;
+        self.lanes = self.lanes.max(FIRST_LANES.min(self.max_lanes));
+        self.restart(now, bytes);
+        self.lanes
+    }
+
     /// Called often; answers when something should change.
     pub fn observe(&mut self, now: Instant, view: View) -> Option<Step> {
         if self.phase == Phase::Steady

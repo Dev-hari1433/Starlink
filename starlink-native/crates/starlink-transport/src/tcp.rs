@@ -1,13 +1,13 @@
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use rustls::pki_types::{CertificateDer, ServerName};
-use starlink_discovery::nic::Medium;
+use starlink_discovery::nic::{self, Medium};
 use starlink_protocol::{
     DeviceId, DeviceIdentity, Digest, HandshakeRole, ProtocolError, identity::random_bytes,
 };
@@ -128,13 +128,24 @@ fn kernel_cap(path: &str) -> bool {
         .is_some_and(|cap| cap >= MIN_USEFUL_CAP)
 }
 
-fn new_socket(addr: SocketAddr) -> Result<TcpSocket, TransportError> {
+/// Connects through the adapter that has the address `from`, if given.
+fn new_socket(addr: SocketAddr, from: Option<IpAddr>) -> Result<TcpSocket, TransportError> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
     tune(&socket2::SockRef::from(&socket));
+    if let Some(from) = from {
+        socket.bind(SocketAddr::new(from, 0))?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(name) = nic::adapter_name(from)
+            && let Err(error) = socket.bind_device(Some(name.as_bytes()))
+        {
+            // The address alone decides where the system routes by it.
+            tracing::debug!(%error, "cannot bind to the adapter");
+        }
+    }
     Ok(socket)
 }
 
@@ -167,6 +178,7 @@ fn peer_certificate(stream: &Lane) -> Option<CertificateDer<'static>> {
 #[derive(Debug)]
 pub struct TcpSession {
     remote: SocketAddr,
+    local: Option<SocketAddr>,
     lanes: AsyncMutex<mpsc::Receiver<Lane>>,
     /// Ends the tasks that still open or accept lanes.
     closed: CancellationToken,
@@ -194,6 +206,7 @@ impl TransportSession for TcpSession {
         PathInfo {
             kind: TransportKind::LanTcp,
             remote: self.remote.to_string(),
+            local: self.local,
             rtt: None,
         }
     }
@@ -300,7 +313,7 @@ impl LanTcpTransport {
             let identity = self.identity.clone();
             let name = self.device_name.clone();
             attempts.spawn(async move {
-                let dialed = dial(addr, &identity, &name, expected_peer, lanes).await;
+                let dialed = dial(addr, None, &identity, &name, expected_peer, lanes).await;
                 (medium, dialed)
             });
         }
@@ -344,6 +357,25 @@ impl LanTcpTransport {
             }
         }
         best.map(|(_, session)| session).ok_or(last_error)
+    }
+
+    /// Dials one address through the adapter that has the address `from`.
+    pub async fn connect_from(
+        &self,
+        from: IpAddr,
+        addr: SocketAddr,
+        expected_peer: DeviceId,
+        lanes: usize,
+    ) -> Result<AuthenticatedSession, TransportError> {
+        dial(
+            addr,
+            Some(from),
+            &self.identity,
+            &self.device_name,
+            Some(expected_peer),
+            lanes,
+        )
+        .await
     }
 }
 
@@ -481,6 +513,7 @@ impl Acceptor {
         remote: SocketAddr,
     ) -> Result<(), TransportError> {
         let expected = usize::from(preface.lanes);
+        let local = stream.get_ref().0.local_addr().ok();
         let (lane_tx, lane_rx) = mpsc::channel(expected);
         let all_joined = Arc::new(Semaphore::new(0));
         {
@@ -544,6 +577,7 @@ impl Acceptor {
             .send(AuthenticatedSession {
                 session: Arc::new(TcpSession {
                     remote,
+                    local,
                     lanes: AsyncMutex::new(lane_rx),
                     closed,
                 }),
@@ -559,11 +593,12 @@ impl Acceptor {
 
 async fn open_tls(
     addr: SocketAddr,
+    from: Option<IpAddr>,
     connector: &TlsConnector,
     preface: Preface,
 ) -> Result<Lane, TransportError> {
     let opening = async {
-        let stream = new_socket(addr)?.connect(addr).await?;
+        let stream = new_socket(addr, from)?.connect(addr).await?;
         let name = ServerName::try_from("starlink.local").map_err(TransportError::tls)?;
         let mut stream = TlsStream::Client(connector.connect(name, stream).await?);
         stream.write_all(&preface.encode()).await?;
@@ -577,6 +612,7 @@ async fn open_tls(
 
 async fn dial(
     addr: SocketAddr,
+    from: Option<IpAddr>,
     identity: &DeviceIdentity,
     device_name: &str,
     expected_peer: Option<DeviceId>,
@@ -590,7 +626,8 @@ async fn dial(
         lane,
         lanes: count,
     };
-    let control = open_tls(addr, &connector, preface(0)).await?;
+    let control = open_tls(addr, from, &connector, preface(0)).await?;
+    let local = control.get_ref().0.local_addr().ok();
     let certificate = peer_certificate(&control);
     let binding = exporter(&control)?;
     let (reader, writer) = tokio::io::split(control);
@@ -615,7 +652,7 @@ async fn dial(
         tokio::spawn(async move {
             let opened = tokio::select! {
                 () = closed.cancelled() => return,
-                opened = open_tls(addr, &connector, preface) => opened,
+                opened = open_tls(addr, from, &connector, preface) => opened,
             };
             match opened {
                 Ok(lane) if peer_certificate(&lane) == certificate => {
@@ -629,6 +666,7 @@ async fn dial(
     Ok(AuthenticatedSession {
         session: Arc::new(TcpSession {
             remote: addr,
+            local,
             lanes: AsyncMutex::new(lane_rx),
             closed,
         }),

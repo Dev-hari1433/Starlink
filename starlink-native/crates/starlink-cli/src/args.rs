@@ -30,6 +30,9 @@ pub struct DeviceArgs {
     /// How much memory and how many threads to use
     #[arg(long, global = true, value_enum, default_value = "desktop")]
     pub profile: Profile,
+    /// Use one network only, even if several join the two devices
+    #[arg(long, global = true)]
+    pub no_bond: bool,
     /// Also put 127.0.0.1 into tickets, for tests on one machine
     #[arg(long, global = true, hide = true)]
     pub loopback: bool,

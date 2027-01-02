@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, atomic::Ordering},
@@ -24,7 +24,7 @@ use starlink_transport::{
     AuthenticatedSession, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RouterConfig,
     TransportError, TransportKind, TransportMode, TransportRouter,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -38,7 +38,7 @@ use crate::{
     receive,
     send::{self, SendState},
     telemetry,
-    transfer::{Question, Route, SessionEnd, Transfer, Work, lock},
+    transfer::{Joining, Question, Route, SessionEnd, Transfer, Work, lock},
 };
 
 /// Size of [`StarlinkNode::speed_test`].
@@ -56,6 +56,13 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Pause between attempts to move a running transfer to a faster route.
 const FASTER_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_FASTER_RETRY_DELAY: Duration = Duration::from_secs(20);
+/// How soon, and then how often, to look for a second network.
+const BOND_FIRST_LOOK: Duration = Duration::from_millis(50);
+const BOND_LOOK: Duration = Duration::from_secs(1);
+/// How long the side that was dialed waits before it tries a second network.
+const HEAD_START: Duration = Duration::from_millis(2500);
+/// How often to check whether a cable or a network came or went.
+const NETWORK_CHECK: Duration = Duration::from_secs(2);
 /// Strangers waiting for a decision at the same time.
 const MAX_UNCONFIRMED: usize = 8;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -78,6 +85,8 @@ pub(crate) struct Inner {
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
     pub shares: Mutex<Shares>,
     pub tasks: TaskTracker,
+    /// LAN addresses of this device, by adapter.
+    pub networks: watch::Sender<Vec<Vec<SocketAddr>>>,
     #[cfg(feature = "fault-injection")]
     corrupted: std::sync::atomic::AtomicBool,
 }
@@ -180,11 +189,14 @@ impl StarlinkNode {
             transfers: Mutex::default(),
             shares: Mutex::default(),
             tasks: TaskTracker::new(),
+            networks: watch::Sender::default(),
             #[cfg(feature = "fault-injection")]
             corrupted: std::sync::atomic::AtomicBool::new(false),
             config,
         });
         inner.advertise();
+        inner.networks.send_replace(inner.own_networks());
+        inner.tasks.spawn(watch_networks(inner.clone()));
         inner.tasks.spawn(telemetry::run(inner.clone()));
         inner.tasks.spawn(accept_loop(inner.clone(), incoming));
         if let Some(discovery) = &inner.discovery {
@@ -1031,12 +1043,79 @@ impl Inner {
         }
     }
 
-    /// Keeps looking for a faster way while a transfer runs: for the local
-    /// network when it runs over QUIC, and for a cable when it runs over Wi-Fi.
-    /// A sleeping phone, a late announcement or a cable plugged in later must
-    /// not cost the whole transfer its speed. Only the side that dials does
-    /// this; the other one takes what comes.
+    pub fn own_networks(&self) -> Vec<Vec<SocketAddr>> {
+        let mut networks = self.router.lan_networks();
+        networks.truncate(MAX_DIAL_ADDRS);
+        networks
+    }
+
+    /// Adds every other network that joins both devices to a running transfer,
+    /// also those that appear later, such as a cable. Never returns.
+    async fn bond_networks(&self, transfer: &Transfer, device: DeviceId) {
+        let dials = matches!(transfer.route, Route::Dial { .. });
+        // Both sides may try, because a firewall can block one direction. The
+        // one that dialed first has a head start.
+        let patience = if dials { Duration::ZERO } else { HEAD_START };
+        let mut seen: HashMap<SocketAddr, (Instant, Duration)> = HashMap::new();
+        let mut pause = BOND_FIRST_LOOK;
+        loop {
+            tokio::time::sleep(pause).await;
+            let networks = transfer.peer_networks();
+            if networks.is_empty() || transfer.state() != TransferState::Transferring {
+                continue;
+            }
+            pause = BOND_LOOK;
+            let Some(transfer_id) = *lock(&transfer.wire_id) else {
+                continue;
+            };
+            let paths = transfer.paths();
+            let used: Vec<(IpAddr, IpAddr)> = paths
+                .iter()
+                .filter_map(|path| {
+                    let remote: SocketAddr = path.info.remote.parse().ok()?;
+                    Some((path.info.local?.ip(), remote.ip()))
+                })
+                .collect();
+            let routes = self.router.spare_routes(&used, &networks);
+            seen.retain(|addr, _| routes.iter().any(|(_, other)| other == addr));
+            for (from, addr) in routes {
+                let now = Instant::now();
+                let (due, delay) = seen
+                    .entry(addr)
+                    .or_insert((now + patience, FASTER_RETRY_DELAY));
+                if now < *due {
+                    continue;
+                }
+                // Also after success: until it shows up among the paths.
+                *due = now + *delay;
+                *delay = (*delay * 2).min(MAX_FASTER_RETRY_DELAY);
+                let dialed = self.router.connect_from(from, addr, device, self.lanes());
+                let link = match dialed.await {
+                    Ok(session) => Link::new(session),
+                    Err(error) => {
+                        tracing::debug!(%error, %addr, "a second network does not work");
+                        continue;
+                    }
+                };
+                let open = ControlFrame::Open(Intent::Bond { transfer_id });
+                if link.send(open).await.is_ok() {
+                    let _ = transfer.joins.0.try_send(Joining { link, bond: true });
+                }
+            }
+        }
+    }
+
+    /// Keeps looking for the local network while a transfer runs over QUIC. A
+    /// sleeping phone, a late announcement or a hotspot that was joined later
+    /// must not cost the whole transfer its speed. Only the side that dials
+    /// does this; the other one takes what comes.
     async fn find_faster(&self, transfer: &Transfer, device: DeviceId, path: PathInfo) -> Link {
+        if path.kind == TransportKind::LanTcp {
+            if self.config.bonding && self.mode() != TransportMode::QuicOnly {
+                self.bond_networks(transfer, device).await;
+            }
+            return std::future::pending().await;
+        }
         let Route::Dial {
             peer,
             mode: TransportMode::Auto,
@@ -1047,8 +1126,6 @@ impl Inner {
         else {
             return std::future::pending().await;
         };
-        let on_lan = path.kind == TransportKind::LanTcp;
-        let current = path.remote.parse::<SocketAddr>().ok();
         let mut delay = FASTER_RETRY_DELAY;
         loop {
             tokio::time::sleep(delay).await;
@@ -1059,11 +1136,9 @@ impl Inner {
             let mut known = peer.clone();
             known.device_id = Some(device);
             let mut addrs = self.refresh(&known).lan_addrs;
-            if on_lan {
-                let Some(current) = current else { continue };
-                addrs = self.router.faster_than(current, &addrs);
-                if addrs.is_empty() {
-                    continue;
+            for addr in transfer.peer_networks().into_iter().flatten() {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
                 }
             }
             let session = match self.router.connect_back(device, &addrs, *lanes).await {
@@ -1114,7 +1189,7 @@ impl Inner {
     }
 
     /// Opens a QUIC connection next to the TCP one, within the local network.
-    /// Both sides get it through the transfer's `assists`.
+    /// Both sides get it through the transfer's `joins`.
     pub fn dial_assist(self: &Arc<Self>, transfer: &Arc<Transfer>) {
         let Route::Dial { peer, .. } = &transfer.route else {
             return;
@@ -1129,7 +1204,7 @@ impl Inner {
                 let link = Link::new(session);
                 let open = ControlFrame::Open(Intent::Assist { transfer_id });
                 let _ = link.send(open).await;
-                let _ = transfer.assists.0.try_send(link);
+                let _ = transfer.joins.0.try_send(Joining { link, bond: false });
                 Ok::<_, TransportError>(())
             };
             tokio::select! {
@@ -1280,6 +1355,27 @@ async fn drive(node: Arc<Inner>, transfer: Arc<Transfer>, first: Option<Link>) {
     node.wrap_up(&transfer, &end).await;
 }
 
+async fn watch_networks(node: Arc<Inner>) {
+    loop {
+        tokio::select! {
+            () = node.shutdown.cancelled() => return,
+            () = tokio::time::sleep(NETWORK_CHECK) => {}
+        }
+        if lock(&node.transfers).is_empty() {
+            continue;
+        }
+        let inner = node.clone();
+        let Ok(now) = tokio::task::spawn_blocking(move || inner.own_networks()).await else {
+            return;
+        };
+        node.networks.send_if_modified(|known| {
+            let changed = *known != now;
+            *known = now;
+            changed
+        });
+    }
+}
+
 async fn accept_loop(node: Arc<Inner>, mut incoming: mpsc::Receiver<AuthenticatedSession>) {
     loop {
         let session = tokio::select! {
@@ -1404,14 +1500,15 @@ async fn admit(node: &Arc<Inner>, mut link: Link, intent: Intent) {
             }
             return;
         }
-        Intent::Assist { transfer_id } => {
+        Intent::Assist { transfer_id } | Intent::Bond { transfer_id } => {
+            let bond = matches!(intent, Intent::Bond { .. });
             let running = node.all_transfers().into_iter().find(|transfer| {
                 *lock(&transfer.wire_id) == Some(transfer_id)
                     && transfer.peer_id() == Some(peer)
-                    && transfer.state() == TransferState::Transferring
+                    && !transfer.state().is_terminal()
             });
             if let Some(transfer) = running {
-                let _ = transfer.assists.0.try_send(link);
+                let _ = transfer.joins.0.try_send(Joining { link, bond });
             }
             return;
         }

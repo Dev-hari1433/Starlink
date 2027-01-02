@@ -77,6 +77,9 @@ pub struct NodeConfig {
     /// Use plain UDP packets on this port for that, as many networks block
     /// mDNS. `None` turns it off.
     pub beacon_port: Option<u16>,
+    /// Use every network between two devices at once, such as Wi-Fi and a USB
+    /// cable.
+    pub bonding: bool,
     /// Also reachable from the same machine.
     pub advertise_loopback: bool,
     pub accept: AcceptPolicy,
@@ -112,6 +115,7 @@ impl NodeConfig {
             discovery: true,
             mdns: true,
             beacon_port: Some(BEACON_PORT),
+            bonding: true,
             advertise_loopback: false,
             accept: AcceptPolicy::Ask,
             auto_confirm_sas: false,
@@ -255,6 +259,8 @@ pub struct TransferSnapshot {
     pub peer_id: Option<String>,
     pub peer_name: Option<String>,
     pub transport: Option<TransportKind>,
+    /// The networks that carried it so far, such as `Wi-Fi` and `USB`.
+    pub networks: Vec<String>,
     /// Measures the connection; nothing is read from or written to a disk.
     pub speed_test: bool,
     pub file_count: u32,

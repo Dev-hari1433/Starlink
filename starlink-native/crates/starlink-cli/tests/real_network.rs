@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use link::{HOME, Hiccup, Link, LinkProfile, MOBILE_WAN, USB, WIFI};
+use link::{BOND_USB, BOND_WIFI, HOME, Hiccup, Link, LinkProfile, MOBILE_WAN, USB, WIFI};
 use starlink_cli::bench::random_file;
 
 const MIB: u64 = 1024 * 1024;
@@ -65,6 +65,18 @@ struct Trouble {
     hiccup_after: Option<Duration>,
     /// When a USB cable joins the devices as well, as with USB tethering.
     cable_after: Option<Duration>,
+    /// What the cable can do, if not [`USB`].
+    cable: Option<LinkProfile>,
+    /// When the cable stops working again, and how.
+    cable_ends: Option<(Duration, End)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Nothing gets through any more, and nobody is told.
+    Silence,
+    /// The adapters disappear from both devices.
+    Unplugged,
 }
 
 /// One link per direction of every network.
@@ -97,7 +109,8 @@ impl Network {
         }
         if let Some(after) = trouble.cable_after {
             let links = network.links.clone();
-            let plug = move || join(tag, "usb0", 42, USB, Trouble::default(), &links);
+            let cable = trouble.cable.unwrap_or(USB);
+            let plug = move || join(tag, "usb0", 42, cable, Trouble::default(), &links);
             if after.is_zero() {
                 plug();
             } else {
@@ -106,6 +119,19 @@ impl Network {
                     plug();
                 });
             }
+        }
+        if let Some((after, end)) = trouble.cable_ends {
+            let links = network.links.clone();
+            thread::spawn(move || {
+                thread::sleep(after);
+                eprintln!("{end:?} of the cable");
+                match end {
+                    End::Silence => links.lock().unwrap().iter().skip(2).for_each(|l| l.close()),
+                    End::Unplugged => sh(&format!(
+                        "ip -n sl{tag}a link del usb0; ip -n sl{tag}b link del usb0"
+                    )),
+                }
+            });
         }
         network
     }
@@ -190,6 +216,12 @@ fn join(
     }
 }
 
+fn digest(path: &Path) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut File::open(path).unwrap(), &mut hasher).unwrap();
+    hasher.finalize()
+}
+
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
@@ -256,6 +288,10 @@ fn measure(
         .unwrap()
         .unwrap();
     assert_eq!(arrived.metadata().unwrap().len(), size);
+    assert!(
+        digest(&arrived.path()) == digest(source),
+        "the file must arrive unchanged"
+    );
     // Includes connecting, the final sync and the confirmation.
     let megabits = size as f64 * 8.0 / elapsed / 1e6;
     eprintln!(
@@ -357,6 +393,59 @@ fn prefers_a_usb_cable() {
         let (megabits, printed) = measure(HOME, trouble, "auto", size, &source);
         assert!(printed.contains("over LAN Kernel TCP"), "{when}: {printed}");
         assert!(megabits > at_least, "{when}: {megabits:.0} Mbit/s");
+    }
+}
+
+/// Wi-Fi with 200 Mbit/s and a cable with 300 Mbit/s carry one transfer
+/// together, and nearly reach their sum.
+#[test]
+#[ignore = "needs root"]
+fn bonds_wifi_and_usb() {
+    let size = 768 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 25, size).unwrap();
+    let trouble = Trouble {
+        cable_after: Some(Duration::ZERO),
+        cable: Some(BOND_USB),
+        ..Trouble::default()
+    };
+    let (megabits, printed) = measure(BOND_WIFI, trouble, "auto", size, &source);
+    assert!(printed.contains("Wi-Fi"), "{printed}");
+    assert!(printed.contains("USB"), "{printed}");
+    assert!(megabits >= 430.0, "{megabits:.0} Mbit/s");
+    assert!(megabits > BOND_USB.megabits.max(BOND_WIFI.megabits));
+}
+
+/// The cable is gone in the middle of a transfer. Wi-Fi takes over its blocks
+/// at once: no reconnecting, and no damage.
+#[test]
+#[ignore = "needs root"]
+fn survives_losing_one_of_two_networks() {
+    let size = 512 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("video.bin");
+    random_file(&source, 26, size).unwrap();
+    for end in [End::Silence, End::Unplugged] {
+        let lasts = Duration::from_secs(5);
+        let trouble = Trouble {
+            cable_after: Some(Duration::ZERO),
+            cable: Some(BOND_USB),
+            cable_ends: Some((lasts, end)),
+            ..Trouble::default()
+        };
+        let (megabits, printed) = measure(BOND_WIFI, trouble, "auto", size, &source);
+        assert!(printed.contains("USB"), "{end:?}: {printed}");
+        assert!(!printed.contains("econnect"), "{end:?}: {printed}");
+        // What both carried until then, and the rest over Wi-Fi alone.
+        let together = (BOND_WIFI.megabits + BOND_USB.megabits) * 0.8 * (lasts.as_secs_f64() - 0.5);
+        let rest = (size as f64 * 8.0 / 1e6 - together) / (BOND_WIFI.megabits * 0.85);
+        let allowed = lasts.as_secs_f64() + rest + 2.0;
+        let took = size as f64 * 8.0 / 1e6 / megabits;
+        assert!(
+            took < allowed,
+            "{end:?}: {took:.1} s, allowed {allowed:.1} s"
+        );
     }
 }
 

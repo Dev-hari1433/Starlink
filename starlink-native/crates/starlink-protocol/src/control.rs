@@ -60,8 +60,10 @@ pub enum Intent {
     Pull { token: AccessToken },
     /// Answers [`ControlFrame::DialMe`]: this connection is the one you asked for.
     Reverse { nonce: [u8; 16] },
-    /// Adds lanes to a transfer that already runs over another connection.
+    /// Adds QUIC lanes to a transfer, on the network it already uses.
     Assist { transfer_id: TransferId },
+    /// Adds another network to a running transfer.
+    Bond { transfer_id: TransferId },
 }
 
 /// What the dialing device was given: the secret of a ticket, or a code.
@@ -125,8 +127,11 @@ pub enum ControlFrame {
     BitSetSync {
         received: BlockBitSet,
     },
-    Pause,
-    Resume,
+    /// `change` counts up, because two connections may swap the order.
+    SetPaused {
+        paused: bool,
+        change: u32,
+    },
     Cancel,
     BlockAck {
         indices: Vec<u32>,
@@ -158,6 +163,12 @@ pub enum ControlFrame {
     /// The sender would like extra lanes, but only the other side knows an
     /// address to dial.
     WantAssist,
+    /// The LAN addresses of the sending device, one list for each adapter. Sent
+    /// when a transfer starts and whenever they change.
+    Networks {
+        #[serde(deserialize_with = "bounded::vec::<_, _, MAX_DIAL_ADDRS>")]
+        networks: Vec<Vec<SocketAddr>>,
+    },
     /// What one side measured, so that both can explain the speed.
     Gauges(Gauges),
 }
@@ -198,7 +209,10 @@ mod tests {
         let mut received = BlockBitSet::new(9);
         received.insert(3);
         for frame in [
-            ControlFrame::Pause,
+            ControlFrame::SetPaused {
+                paused: true,
+                change: 1,
+            },
             ControlFrame::BlockAck {
                 indices: vec![1, 2, 300],
             },

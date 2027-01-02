@@ -73,6 +73,8 @@ pub struct PeerAddr {
 pub struct PathInfo {
     pub kind: TransportKind,
     pub remote: String,
+    /// Address of this device that the connection uses, where it has just one.
+    pub local: Option<SocketAddr>,
     /// Known for QUIC; TCP sessions measure it on the control stream.
     pub rtt: Option<Duration>,
 }
