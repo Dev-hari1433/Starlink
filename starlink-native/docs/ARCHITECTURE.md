@@ -303,6 +303,12 @@ version with protocol 1.
 | Home Wi-Fi | 250 Mbit/s, 4 ms, small router queue | not measured | 230 to 237 Mbit/s |
 | The same, then a USB cable | 900 Mbit/s, 1 ms | stayed on Wi-Fi | up to the cable's limit from the start, moves within seconds |
 | Slow phone disk | 100 MB/s, flushes up to 80 ms | 59 MB/s | 94 MB/s |
+| Wi-Fi and USB tethering together | 200 + 300 Mbit/s | one of the two | 466 Mbit/s |
+| The same, USB unplugged or silent after 5 s | 200 Mbit/s afterwards | reconnected | 272 to 279 Mbit/s, no reconnect, same file |
+| Wi-Fi and mobile data, across the internet | 200 + 150 Mbit/s | Wi-Fi only | 282 to 289 Mbit/s |
+
+Writing to shared storage on an Android 15 emulator, 256 MiB with the final flush:
+136 MB/s through the path, 541 MB/s as the app writes now. A phone will differ.
 
 ### Top speed
 
@@ -326,6 +332,10 @@ version, taking turns.
 * Speed is counted from the first payload byte to the last verified, written block.
   "Incl. sync" also waits for the device flush and the renames.
 * Source files are read through the operating system's cache.
+
+Protocol 3 was compared with protocol 2 on a day when this machine was slower
+(8 runs each, taking turns): LAN TCP 14.69 against 14.41 Gbps and QUIC 4.14 against
+4.00 Gbps, disk to disk. The processor time per byte is the same.
 
 Loopback has no cable, Wi-Fi, packet loss or distance. A real network is limited by
 its slowest link: about 0.94 Gbps on gigabit Ethernet, usually less on Wi-Fi.

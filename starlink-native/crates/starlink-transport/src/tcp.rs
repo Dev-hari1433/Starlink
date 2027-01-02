@@ -7,7 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use rustls::pki_types::{CertificateDer, ServerName};
-use starlink_discovery::nic::{self, Medium};
+use starlink_discovery::nic::Medium;
 use starlink_protocol::{
     DeviceId, DeviceIdentity, Digest, HandshakeRole, ProtocolError, identity::random_bytes,
 };
@@ -139,7 +139,7 @@ fn new_socket(addr: SocketAddr, from: Option<IpAddr>) -> Result<TcpSocket, Trans
     if let Some(from) = from {
         socket.bind(SocketAddr::new(from, 0))?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(name) = nic::adapter_name(from)
+        if let Some(name) = starlink_discovery::nic::adapter_name(from)
             && let Err(error) = socket.bind_device(Some(name.as_bytes()))
         {
             // The address alone decides where the system routes by it.

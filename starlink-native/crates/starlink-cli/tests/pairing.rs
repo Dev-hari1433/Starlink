@@ -138,7 +138,13 @@ async fn files_before_code(pair: Pair) {
         .await
         .unwrap();
     finish(&pair, events, &share.transfer_id, &path).await;
-    assert_eq!(pair.sender.code_reach(&code), None, "used up");
+    // The sender still writes down the result when the transfer completes.
+    let used_up = async {
+        while pair.sender.code_reach(&code).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, used_up).await.expect("used up");
     pair.stop().await;
 }
 
@@ -169,8 +175,17 @@ async fn code_before_files(pair: Pair) {
     assert_eq!(again.code.as_ref(), Some(&code));
     pair.receiver.close_inbox();
     let (_, sources) = files(&pair, 4);
-    let closed = pair.sender.send(sources, PeerTarget::Code(code)).await;
-    assert!(closed.is_err(), "the code is gone");
+    // It takes the other device a moment to hear of it. Until then it can ask
+    // to connect, and is refused.
+    let gone = async {
+        let target = PeerTarget::Code(code);
+        while let Ok(sent) = pair.sender.send(sources.clone(), target.clone()).await {
+            assert!(completed(&pair.sender, &sent).await.is_err());
+        }
+    };
+    tokio::time::timeout(WAIT, gone)
+        .await
+        .expect("the code is gone");
     pair.stop().await;
 }
 
