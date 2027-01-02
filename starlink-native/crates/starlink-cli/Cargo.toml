@@ -31,4 +31,8 @@ tracing-subscriber.workspace = true
 iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
 starlink-core = { workspace = true, features = ["fault-injection"] }
 starlink-discovery.workspace = true
+starlink-rendezvous.workspace = true
 starlink-storage.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true

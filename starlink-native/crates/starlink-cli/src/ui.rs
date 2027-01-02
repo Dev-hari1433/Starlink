@@ -53,13 +53,17 @@ pub fn progress(event: &TelemetryEvent) -> String {
     let rtt = event
         .rtt_ms
         .map_or_else(String::new, |rtt| format!(" · {rtt:.1} ms"));
+    let hint = match event.bottleneck_hint.as_str() {
+        "" => String::new(),
+        hint => format!(" · {hint}"),
+    };
     format!(
-        "{percent:5.1}% · {} of {} · {} · ETA {} · {}{rtt}",
+        "{percent:5.1}% · {} of {} · {} · ETA {} · {}{rtt}{hint}",
         bytes(event.verified_bytes),
         bytes(event.total_bytes),
         speed(event.bytes_per_sec),
         eta(event.eta_ms),
-        event.path,
+        event.active_path,
     )
 }
 

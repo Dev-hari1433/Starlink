@@ -17,5 +17,5 @@ pub use error::StorageError;
 pub use io_pool::IoPool;
 pub use paths::{PART_SUFFIX, sanitize_relative};
 pub use pool::{MemoryProfile, Slab, SlabPool, SlabPoolStats};
-pub use sink::{BlockSink, DiskSink, SinkLayout};
+pub use sink::{Allocation, BlockSink, DiskSink, SinkLayout};
 pub use source::{PayloadSource, SourceSet};

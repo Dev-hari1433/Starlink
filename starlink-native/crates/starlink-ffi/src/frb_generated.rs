@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1762878446;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -994060469;
 
 // Section: executor
 
@@ -989,6 +989,64 @@ fn wire__crate__api__engine__Engine_shutdown_impl(
         },
     )
 }
+fn wire__crate__api__engine__Engine_speed_test_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "Engine_speed_test",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Engine>,
+            >>::sse_decode(&mut deserializer);
+            let api_target = <crate::api::types::Target>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok =
+                            crate::api::engine::Engine::speed_test(&*api_that_guard, api_target)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__engine__Engine_start_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1425,6 +1483,102 @@ fn wire__crate__api__engine__Engine_watch_transfers_impl(
         },
     )
 }
+fn wire__crate__api__engine__check_relay_url_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "check_relay_url",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_text = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                (move || {
+                    let output_ok = crate::api::engine::check_relay_url(api_text)?;
+                    std::result::Result::Ok(output_ok)
+                })(),
+            )
+        },
+    )
+}
+fn wire__crate__api__engine__default_relay_url_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "default_relay_url",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::engine::default_relay_url())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__engine__wifi_link_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "wifi_link",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let output_ok = Ok::<_, ()>(crate::api::engine::wifi_link().await)?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 
 // Section: related_funcs
 
@@ -1604,6 +1758,7 @@ impl SseDecode for crate::api::types::EngineConfig {
         let mut var_downloadDir = <String>::sse_decode(deserializer);
         let mut var_mode = <crate::api::types::Mode>::sse_decode(deserializer);
         let mut var_internet = <bool>::sse_decode(deserializer);
+        let mut var_relayUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_discovery = <bool>::sse_decode(deserializer);
         return crate::api::types::EngineConfig {
             device_name: var_deviceName,
@@ -1611,6 +1766,7 @@ impl SseDecode for crate::api::types::EngineConfig {
             download_dir: var_downloadDir,
             mode: var_mode,
             internet: var_internet,
+            relay_url: var_relayUrl,
             discovery: var_discovery,
         };
     }
@@ -1841,6 +1997,28 @@ impl SseDecode for Option<u16> {
     }
 }
 
+impl SseDecode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::WifiView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::WifiView>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for crate::api::types::Payload {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1910,10 +2088,12 @@ impl SseDecode for crate::api::types::ShareOffer {
         let mut var_transferId = <String>::sse_decode(deserializer);
         let mut var_ticket = <String>::sse_decode(deserializer);
         let mut var_code = <Option<String>>::sse_decode(deserializer);
+        let mut var_codeWorksOnline = <bool>::sse_decode(deserializer);
         return crate::api::types::ShareOffer {
             transfer_id: var_transferId,
             ticket: var_ticket,
             code: var_code,
+            code_works_online: var_codeWorksOnline,
         };
     }
 }
@@ -1967,6 +2147,17 @@ impl SseDecode for crate::api::types::TransferView {
         let mut var_rttMs = <Option<f64>>::sse_decode(deserializer);
         let mut var_lanes = <u32>::sse_decode(deserializer);
         let mut var_verifyMs = <f64>::sse_decode(deserializer);
+        let mut var_speedTest = <bool>::sse_decode(deserializer);
+        let mut var_diskReadMbps = <f64>::sse_decode(deserializer);
+        let mut var_wireMbps = <f64>::sse_decode(deserializer);
+        let mut var_diskWriteMbps = <f64>::sse_decode(deserializer);
+        let mut var_fsyncMs = <u32>::sse_decode(deserializer);
+        let mut var_poolWaitPct = <u32>::sse_decode(deserializer);
+        let mut var_congestionEvents = <i64>::sse_decode(deserializer);
+        let mut var_lossPct = <Option<f64>>::sse_decode(deserializer);
+        let mut var_retransmittedBlocks = <u32>::sse_decode(deserializer);
+        let mut var_lanBlocked = <bool>::sse_decode(deserializer);
+        let mut var_bottleneckHint = <String>::sse_decode(deserializer);
         let mut var_sasCode = <Option<String>>::sse_decode(deserializer);
         let mut var_awaitingSas = <bool>::sse_decode(deserializer);
         let mut var_awaitingAccept = <bool>::sse_decode(deserializer);
@@ -1992,6 +2183,17 @@ impl SseDecode for crate::api::types::TransferView {
             rtt_ms: var_rttMs,
             lanes: var_lanes,
             verify_ms: var_verifyMs,
+            speed_test: var_speedTest,
+            disk_read_mbps: var_diskReadMbps,
+            wire_mbps: var_wireMbps,
+            disk_write_mbps: var_diskWriteMbps,
+            fsync_ms: var_fsyncMs,
+            pool_wait_pct: var_poolWaitPct,
+            congestion_events: var_congestionEvents,
+            loss_pct: var_lossPct,
+            retransmitted_blocks: var_retransmittedBlocks,
+            lan_blocked: var_lanBlocked,
+            bottleneck_hint: var_bottleneckHint,
             sas_code: var_sasCode,
             awaiting_sas: var_awaitingSas,
             awaiting_accept: var_awaitingAccept,
@@ -2032,6 +2234,18 @@ impl SseDecode for usize {
     }
 }
 
+impl SseDecode for crate::api::types::WifiView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_frequencyMhz = <Option<u32>>::sse_decode(deserializer);
+        let mut var_megabits = <Option<u32>>::sse_decode(deserializer);
+        return crate::api::types::WifiView {
+            frequency_mhz: var_frequencyMhz,
+            megabits: var_megabits,
+        };
+    }
+}
+
 fn pde_ffi_dispatcher_primary_impl(
     func_id: i32,
     port: flutter_rust_bridge::for_generated::MessagePort,
@@ -2049,17 +2263,19 @@ fn pde_ffi_dispatcher_primary_impl(
         14 => wire__crate__api__engine__Engine_send_impl(port, ptr, rust_vec_len, data_len),
         17 => wire__crate__api__engine__Engine_share_impl(port, ptr, rust_vec_len, data_len),
         18 => wire__crate__api__engine__Engine_shutdown_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__engine__Engine_start_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__engine__Engine_trust_peer_impl(port, ptr, rust_vec_len, data_len),
-        22 => {
+        19 => wire__crate__api__engine__Engine_speed_test_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__engine__Engine_start_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__engine__Engine_trust_peer_impl(port, ptr, rust_vec_len, data_len),
+        23 => {
             wire__crate__api__engine__Engine_trusted_devices_impl(port, ptr, rust_vec_len, data_len)
         }
-        23 => wire__crate__api__engine__Engine_untrust_peer_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__engine__Engine_watch_nearby_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__engine__Engine_watch_routes_impl(port, ptr, rust_vec_len, data_len),
-        26 => {
+        24 => wire__crate__api__engine__Engine_untrust_peer_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__engine__Engine_watch_nearby_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__engine__Engine_watch_routes_impl(port, ptr, rust_vec_len, data_len),
+        27 => {
             wire__crate__api__engine__Engine_watch_transfers_impl(port, ptr, rust_vec_len, data_len)
         }
+        30 => wire__crate__api__engine__wifi_link_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2084,7 +2300,9 @@ fn pde_ffi_dispatcher_sync_impl(
         13 => wire__crate__api__engine__Engine_retry_impl(ptr, rust_vec_len, data_len),
         15 => wire__crate__api__engine__Engine_set_download_dir_impl(ptr, rust_vec_len, data_len),
         16 => wire__crate__api__engine__Engine_set_mode_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__engine__Engine_transfer_files_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__engine__Engine_transfer_files_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__engine__check_relay_url_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__engine__default_relay_url_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2213,6 +2431,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::EngineConfig {
             self.download_dir.into_into_dart().into_dart(),
             self.mode.into_into_dart().into_dart(),
             self.internet.into_into_dart().into_dart(),
+            self.relay_url.into_into_dart().into_dart(),
             self.discovery.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -2393,6 +2612,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::ShareOffer {
             self.transfer_id.into_into_dart().into_dart(),
             self.ticket.into_into_dart().into_dart(),
             self.code.into_into_dart().into_dart(),
+            self.code_works_online.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2465,6 +2685,17 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::TransferView {
             self.rtt_ms.into_into_dart().into_dart(),
             self.lanes.into_into_dart().into_dart(),
             self.verify_ms.into_into_dart().into_dart(),
+            self.speed_test.into_into_dart().into_dart(),
+            self.disk_read_mbps.into_into_dart().into_dart(),
+            self.wire_mbps.into_into_dart().into_dart(),
+            self.disk_write_mbps.into_into_dart().into_dart(),
+            self.fsync_ms.into_into_dart().into_dart(),
+            self.pool_wait_pct.into_into_dart().into_dart(),
+            self.congestion_events.into_into_dart().into_dart(),
+            self.loss_pct.into_into_dart().into_dart(),
+            self.retransmitted_blocks.into_into_dart().into_dart(),
+            self.lan_blocked.into_into_dart().into_dart(),
+            self.bottleneck_hint.into_into_dart().into_dart(),
             self.sas_code.into_into_dart().into_dart(),
             self.awaiting_sas.into_into_dart().into_dart(),
             self.awaiting_accept.into_into_dart().into_dart(),
@@ -2480,6 +2711,24 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::TransferView>
     for crate::api::types::TransferView
 {
     fn into_into_dart(self) -> crate::api::types::TransferView {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::WifiView {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.frequency_mhz.into_into_dart().into_dart(),
+            self.megabits.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::types::WifiView {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::WifiView>
+    for crate::api::types::WifiView
+{
+    fn into_into_dart(self) -> crate::api::types::WifiView {
         self
     }
 }
@@ -2621,6 +2870,7 @@ impl SseEncode for crate::api::types::EngineConfig {
         <String>::sse_encode(self.download_dir, serializer);
         <crate::api::types::Mode>::sse_encode(self.mode, serializer);
         <bool>::sse_encode(self.internet, serializer);
+        <Option<String>>::sse_encode(self.relay_url, serializer);
         <bool>::sse_encode(self.discovery, serializer);
     }
 }
@@ -2829,6 +3079,26 @@ impl SseEncode for Option<u16> {
     }
 }
 
+impl SseEncode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::WifiView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::WifiView>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for crate::api::types::Payload {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2896,6 +3166,7 @@ impl SseEncode for crate::api::types::ShareOffer {
         <String>::sse_encode(self.transfer_id, serializer);
         <String>::sse_encode(self.ticket, serializer);
         <Option<String>>::sse_encode(self.code, serializer);
+        <bool>::sse_encode(self.code_works_online, serializer);
     }
 }
 
@@ -2948,6 +3219,17 @@ impl SseEncode for crate::api::types::TransferView {
         <Option<f64>>::sse_encode(self.rtt_ms, serializer);
         <u32>::sse_encode(self.lanes, serializer);
         <f64>::sse_encode(self.verify_ms, serializer);
+        <bool>::sse_encode(self.speed_test, serializer);
+        <f64>::sse_encode(self.disk_read_mbps, serializer);
+        <f64>::sse_encode(self.wire_mbps, serializer);
+        <f64>::sse_encode(self.disk_write_mbps, serializer);
+        <u32>::sse_encode(self.fsync_ms, serializer);
+        <u32>::sse_encode(self.pool_wait_pct, serializer);
+        <i64>::sse_encode(self.congestion_events, serializer);
+        <Option<f64>>::sse_encode(self.loss_pct, serializer);
+        <u32>::sse_encode(self.retransmitted_blocks, serializer);
+        <bool>::sse_encode(self.lan_blocked, serializer);
+        <String>::sse_encode(self.bottleneck_hint, serializer);
         <Option<String>>::sse_encode(self.sas_code, serializer);
         <bool>::sse_encode(self.awaiting_sas, serializer);
         <bool>::sse_encode(self.awaiting_accept, serializer);
@@ -2987,6 +3269,14 @@ impl SseEncode for usize {
             .cursor
             .write_u64::<NativeEndian>(self as _)
             .unwrap();
+    }
+}
+
+impl SseEncode for crate::api::types::WifiView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<u32>>::sse_encode(self.frequency_mhz, serializer);
+        <Option<u32>>::sse_encode(self.megabits, serializer);
     }
 }
 

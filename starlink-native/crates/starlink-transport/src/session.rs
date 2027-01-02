@@ -53,6 +53,11 @@ pub enum RelayPolicy {
     Disabled,
 }
 
+/// Whether `url` can name a relay.
+pub fn is_relay_url(url: &str) -> bool {
+    url.parse::<iroh::RelayUrl>().is_ok()
+}
+
 /// Everything known about how to reach a device.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeerAddr {
@@ -72,17 +77,28 @@ pub struct PathInfo {
     pub rtt: Option<Duration>,
 }
 
+/// Counters of one connection, from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Losses {
+    /// Times the sender slowed down because of the network.
+    pub congestion_events: u64,
+    pub lost_packets: u64,
+}
+
 /// One authenticated connection to a peer, whichever engine carries it.
 #[async_trait]
 pub trait TransportSession: Send + Sync + fmt::Debug {
     /// The active route right now. QUIC may migrate between routes.
     fn path(&self) -> PathInfo;
 
-    /// Data lanes for sending. Called once, by the sending side.
-    async fn open_send_lanes(&self, lanes: usize) -> Result<Vec<LaneTx>, TransportError>;
+    /// Next data lane for sending, or `None` when there will be no more.
+    async fn next_send_lane(&self) -> Result<Option<LaneTx>, TransportError>;
 
     /// Next incoming data lane, or `None` when there will be no more.
     async fn next_recv_lane(&self) -> Result<Option<LaneRx>, TransportError>;
+
+    /// What the network did to our packets so far, where the engine knows.
+    fn losses(&self) -> Option<Losses>;
 
     /// Drops the connection without waiting for the peer.
     fn close(&self);

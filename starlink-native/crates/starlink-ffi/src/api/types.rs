@@ -57,8 +57,10 @@ pub struct EngineConfig {
     pub state_dir: String,
     pub download_dir: String,
     pub mode: Mode,
-    /// Use the public relays, so that devices find each other over the internet.
+    /// Use a relay, so that devices find each other over the internet.
     pub internet: bool,
+    /// Your own relay. `None` uses the default of this build.
+    pub relay_url: Option<String>,
     /// Announce this device and look for others on the local network.
     pub discovery: bool,
 }
@@ -77,7 +79,8 @@ pub struct Payload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Ticket,
-    /// 6 characters, same network only.
+    /// 6 characters. Works on the same network, and from anywhere when both
+    /// devices use the same relay of their own.
     Code,
     /// Device id from the nearby list.
     Nearby,
@@ -94,12 +97,21 @@ pub struct ShareOffer {
     pub transfer_id: String,
     pub ticket: String,
     pub code: Option<String>,
+    /// The code works from anywhere, not just on the same local network.
+    pub code_works_online: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub id: String,
     pub name: String,
+}
+
+/// What a Wi-Fi radio agreed on with the router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WifiView {
+    pub frequency_mhz: Option<u32>,
+    pub megabits: Option<u32>,
 }
 
 /// One transfer with its latest measurements.
@@ -114,7 +126,7 @@ pub struct TransferView {
     pub peer_id: Option<String>,
     pub peer_name: Option<String>,
     pub route: Option<RouteKind>,
-    /// For example `LAN Kernel TCP (4 lanes)`.
+    /// For example `LAN Kernel TCP · 4 lanes`.
     pub path: String,
     pub from_clipboard: bool,
     pub file_count: u32,
@@ -129,6 +141,25 @@ pub struct TransferView {
     pub rtt_ms: Option<f64>,
     pub lanes: u32,
     pub verify_ms: f64,
+    /// Measures the connection without reading or writing any file.
+    pub speed_test: bool,
+    /// The sender's disk, in Mbit/s like the next two. Zero when not measured.
+    pub disk_read_mbps: f64,
+    pub wire_mbps: f64,
+    /// The receiver's disk.
+    pub disk_write_mbps: f64,
+    /// Time spent flushing files to the device, in the last second.
+    pub fsync_ms: u32,
+    /// Share of time that incoming data waited for a free buffer.
+    pub pool_wait_pct: u32,
+    pub congestion_events: i64,
+    /// Share of the data that the network lost, where it is known.
+    pub loss_pct: Option<f64>,
+    pub retransmitted_blocks: u32,
+    /// Both devices share a network, but a firewall blocks the direct way.
+    pub lan_blocked: bool,
+    /// What limits the speed right now, in plain words. May be empty.
+    pub bottleneck_hint: String,
     pub sas_code: Option<String>,
     pub awaiting_sas: bool,
     pub awaiting_accept: bool,
@@ -282,7 +313,9 @@ impl TransferView {
             peer_id: snapshot.peer_id,
             peer_name: snapshot.peer_name,
             route: snapshot.transport.map(RouteKind::from),
-            path: live.map(|live| live.path.clone()).unwrap_or_default(),
+            path: live
+                .map(|live| live.active_path.clone())
+                .unwrap_or_default(),
             from_clipboard: snapshot.content == core::ContentKind::Clipboard,
             file_count: snapshot.file_count,
             preview: snapshot.preview,
@@ -295,6 +328,19 @@ impl TransferView {
             rtt_ms: live.and_then(|live| live.rtt_ms),
             lanes: live.map_or(0, |live| live.lanes),
             verify_ms: snapshot.verify_ms,
+            speed_test: snapshot.content == core::ContentKind::SpeedTest,
+            disk_read_mbps: live.map_or(0.0, |live| live.disk_read_mbps),
+            wire_mbps: live.map_or(0.0, |live| live.wire_send_mbps.max(live.wire_recv_mbps)),
+            disk_write_mbps: live.map_or(0.0, |live| live.disk_write_mbps),
+            fsync_ms: live.map_or(0, |live| live.fsync_ms),
+            pool_wait_pct: live.map_or(0, |live| live.slab_pool_wait_pct.into()),
+            congestion_events: live.map_or(0, |live| signed(live.congestion_events)),
+            loss_pct: current.and_then(|live| live.loss_pct),
+            retransmitted_blocks: live.map_or(0, |live| live.retransmitted_blocks),
+            lan_blocked: live.is_some_and(|live| live.lan_blocked),
+            bottleneck_hint: live
+                .map(|live| live.bottleneck_hint.clone())
+                .unwrap_or_default(),
             sas_code: snapshot.sas_code,
             awaiting_sas: snapshot.awaiting_sas,
             awaiting_accept: snapshot.awaiting_accept,

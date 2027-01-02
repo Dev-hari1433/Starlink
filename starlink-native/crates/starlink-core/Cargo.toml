@@ -19,6 +19,7 @@ starlink-storage.workspace = true
 starlink-transport.workspace = true
 starlink-discovery.workspace = true
 bytes.workspace = true
+lz4_flex.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

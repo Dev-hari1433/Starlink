@@ -22,12 +22,25 @@ pub enum AdapterKind {
 pub struct NetworkAdapter {
     pub name: String,
     pub address: IpAddr,
+    /// Leading bits of `address` that all devices on this network share.
+    pub prefix_len: u8,
     pub kind: AdapterKind,
 }
 
 impl NetworkAdapter {
     pub fn is_usable(&self) -> bool {
         self.kind == AdapterKind::Physical
+    }
+
+    /// Whether `ip` is on the network of this adapter, without a router between.
+    pub fn is_neighbor(&self, ip: IpAddr) -> bool {
+        let differ = |a: u128, b: u128, width: u32| (a ^ b).leading_zeros() + width - 128;
+        let shared = match (self.address, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => differ(a.to_bits().into(), b.to_bits().into(), 32),
+            (IpAddr::V6(a), IpAddr::V6(b)) => differ(a.to_bits(), b.to_bits(), 128),
+            _ => return false,
+        };
+        self.prefix_len > 0 && shared >= u32::from(self.prefix_len)
     }
 }
 
@@ -136,6 +149,10 @@ pub fn adapters() -> Vec<NetworkAdapter> {
         .into_iter()
         .map(|interface| {
             let address = interface.ip();
+            let prefix_len = match &interface.addr {
+                if_addrs::IfAddr::V4(v4) => v4.prefixlen,
+                if_addrs::IfAddr::V6(v6) => v6.prefixlen,
+            };
             let mac = interface.mac_addr.map(|mac| mac.octets());
             NetworkAdapter {
                 kind: classify(
@@ -147,6 +164,7 @@ pub fn adapters() -> Vec<NetworkAdapter> {
                 ),
                 name: interface.name,
                 address,
+                prefix_len,
             }
         })
         .collect();
@@ -163,8 +181,9 @@ pub fn is_private_address(ip: &IpAddr) -> bool {
     }
 }
 
-/// Private addresses worth putting into a ticket. Loopback only on request, for
-/// peers on this same machine.
+/// Addresses worth putting into a ticket: private ones, and IPv6 ones that
+/// devices on the same network reach without a router. Loopback only on
+/// request, for peers on this same machine.
 pub fn lan_ips(include_loopback: bool) -> Vec<IpAddr> {
     adapters()
         .into_iter()
@@ -172,7 +191,85 @@ pub fn lan_ips(include_loopback: bool) -> Vec<IpAddr> {
             adapter.is_usable() || (include_loopback && adapter.kind == AdapterKind::Loopback)
         })
         .map(|adapter| adapter.address)
-        .filter(is_private_address)
+        .filter(|ip| ip.is_ipv6() || is_private_address(ip))
+        .collect()
+}
+
+/// Largest packet, in bytes, that an adapter worth using can send.
+pub fn largest_mtu(include_loopback: bool) -> Option<u32> {
+    let usable = adapters().into_iter().filter(|adapter| {
+        adapter.is_usable() || (include_loopback && adapter.kind == AdapterKind::Loopback)
+    });
+    let addresses: Vec<IpAddr> = usable.map(|adapter| adapter.address).collect();
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| interface.ip_addrs().iter().any(|ip| addresses.contains(ip)))
+        .filter_map(|interface| interface.mtu)
+        .max()
+}
+
+/// Whether any network that this device is on also contains `ip`.
+pub fn is_neighbor(adapters: &[NetworkAdapter], ip: IpAddr) -> bool {
+    adapters
+        .iter()
+        .any(|adapter| adapter.is_usable() && adapter.is_neighbor(ip))
+}
+
+/// How a network carries its data, from the slowest kind to the fastest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Medium {
+    Bluetooth,
+    /// Wi-Fi through a router, or the hotspot of one of the two devices.
+    Wireless,
+    /// Ethernet, and the network that a phone offers over USB.
+    Cable,
+}
+
+/// The name decides, and on Windows, where people choose the names and every
+/// language has its own, the type of the adapter.
+fn medium(adapter: &NetworkAdapter, wireless_type: bool) -> Medium {
+    const WIRELESS: [&str; 7] = ["wl", "wi-fi", "wifi", "ap", "swlan", "softap", "p2p"];
+    let name = adapter.name.to_ascii_lowercase();
+    if name.starts_with("bt-") || name.starts_with("bnep") || name.contains("bluetooth") {
+        Medium::Bluetooth
+    } else if wireless_type
+        || WIRELESS.iter().any(|prefix| name.starts_with(prefix))
+        // The virtual Wi-Fi adapters of Windows, such as its hotspot.
+        || name.starts_with("local area connection*")
+    {
+        Medium::Wireless
+    } else {
+        Medium::Cable
+    }
+}
+
+/// Addresses of this device's Wi-Fi adapters, where the system knows better
+/// than the name.
+fn wireless_addresses() -> Vec<IpAddr> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| {
+            interface.if_type == netdev::interface::types::InterfaceType::Wireless80211
+        })
+        .flat_map(|interface| interface.ip_addrs())
+        .collect()
+}
+
+/// Sorts out which of several addresses of one device is reached over the
+/// fastest medium. `None` for those that are not on a network of this device.
+pub fn media(adapters: &[NetworkAdapter], ips: &[IpAddr]) -> Vec<Option<Medium>> {
+    let wireless = wireless_addresses();
+    ips.iter()
+        .map(|ip| {
+            adapters
+                .iter()
+                .filter(|adapter| adapter.is_usable() && adapter.is_neighbor(*ip))
+                .map(|adapter| medium(adapter, wireless.contains(&adapter.address)))
+                .max()
+        })
         .collect()
 }
 
@@ -197,6 +294,27 @@ mod tests {
     }
 
     #[test]
+    fn neighbors_share_the_network_prefix() {
+        let near = |own: &str, prefix_len, other: &str| {
+            let parse = |text: &str| text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            let adapter = NetworkAdapter {
+                name: "Wi-Fi".into(),
+                address: parse(own),
+                prefix_len,
+                kind: AdapterKind::Physical,
+            };
+            is_neighbor(&[adapter], parse(other))
+        };
+        assert!(near("192.168.1.20", 24, "192.168.1.7"));
+        assert!(!near("192.168.1.20", 24, "192.168.2.7"));
+        assert!(near("10.0.4.1", 22, "10.0.7.9"));
+        assert!(near("2401:4900:1::5", 64, "2401:4900:1::abcd"));
+        assert!(!near("2401:4900:1::5", 64, "2401:4900:2::5"));
+        assert!(!near("192.168.1.20", 24, "2401:4900:1::5"));
+        assert!(!near("192.168.1.20", 0, "8.8.8.8"));
+    }
+
+    #[test]
     fn real_networks_are_kept() {
         for name in [
             "Wi-Fi",
@@ -211,9 +329,45 @@ mod tests {
             "bridge0",
             "ap0",
             "swlan0",
+            // Android's USB tethering, as the phone and Linux call it.
+            "rndis0",
+            "ncm0",
+            "usb0",
+            "enx0a1b2c3d4e5f",
         ] {
             assert_eq!(kind(name, "192.168.1.20"), AdapterKind::Physical, "{name}");
         }
+    }
+
+    #[test]
+    fn a_cable_comes_before_wifi() {
+        let adapter = |name: &str, last: u8, net: u8| NetworkAdapter {
+            name: name.into(),
+            address: IpAddr::V4(Ipv4Addr::new(192, 168, net, last)),
+            prefix_len: 24,
+            kind: AdapterKind::Physical,
+        };
+        let own = [
+            adapter("bt-pan", 1, 44),
+            adapter("wlan0", 20, 1),
+            adapter("rndis0", 129, 42),
+        ];
+        let ips = [7, 42, 44, 99].map(|net| {
+            let net = if net == 7 { 1 } else { net };
+            IpAddr::V4(Ipv4Addr::new(192, 168, net, 7))
+        });
+        assert_eq!(
+            media(&own, &ips),
+            [
+                Some(Medium::Wireless),
+                Some(Medium::Cable),
+                Some(Medium::Bluetooth),
+                None
+            ]
+        );
+        assert_eq!(medium(&adapter("WLAN 2", 1, 1), false), Medium::Wireless);
+        assert_eq!(medium(&adapter("Ethernet 4", 1, 1), false), Medium::Cable);
+        assert_eq!(medium(&adapter("Drahtlos", 1, 1), true), Medium::Wireless);
     }
 
     #[test]

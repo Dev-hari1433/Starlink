@@ -8,7 +8,7 @@ import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `signed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum AdapterClass { physical, loopback, linkLocal, virtual, vpn, cellular }
 
@@ -151,8 +151,11 @@ class EngineConfig {
   final String downloadDir;
   final Mode mode;
 
-  /// Use the public relays, so that devices find each other over the internet.
+  /// Use a relay, so that devices find each other over the internet.
   final bool internet;
+
+  /// Your own relay. `None` uses the default of this build.
+  final String? relayUrl;
 
   /// Announce this device and look for others on the local network.
   final bool discovery;
@@ -163,6 +166,7 @@ class EngineConfig {
     required this.downloadDir,
     required this.mode,
     required this.internet,
+    this.relayUrl,
     required this.discovery,
   });
 
@@ -173,6 +177,7 @@ class EngineConfig {
       downloadDir.hashCode ^
       mode.hashCode ^
       internet.hashCode ^
+      relayUrl.hashCode ^
       discovery.hashCode;
 
   @override
@@ -185,6 +190,7 @@ class EngineConfig {
           downloadDir == other.downloadDir &&
           mode == other.mode &&
           internet == other.internet &&
+          relayUrl == other.relayUrl &&
           discovery == other.discovery;
 }
 
@@ -315,10 +321,22 @@ class ShareOffer {
   final String ticket;
   final String? code;
 
-  const ShareOffer({required this.transferId, required this.ticket, this.code});
+  /// The code works from anywhere, not just on the same local network.
+  final bool codeWorksOnline;
+
+  const ShareOffer({
+    required this.transferId,
+    required this.ticket,
+    this.code,
+    required this.codeWorksOnline,
+  });
 
   @override
-  int get hashCode => transferId.hashCode ^ ticket.hashCode ^ code.hashCode;
+  int get hashCode =>
+      transferId.hashCode ^
+      ticket.hashCode ^
+      code.hashCode ^
+      codeWorksOnline.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -327,7 +345,8 @@ class ShareOffer {
           runtimeType == other.runtimeType &&
           transferId == other.transferId &&
           ticket == other.ticket &&
-          code == other.code;
+          code == other.code &&
+          codeWorksOnline == other.codeWorksOnline;
 }
 
 class Target {
@@ -351,7 +370,8 @@ class Target {
 enum TargetKind {
   ticket,
 
-  /// 6 characters, same network only.
+  /// 6 characters. Works on the same network, and from anywhere when both
+  /// devices use the same relay of their own.
   code,
 
   /// Device id from the nearby list.
@@ -371,7 +391,7 @@ class TransferView {
   final String? peerName;
   final RouteKind? route;
 
-  /// For example `LAN Kernel TCP (4 lanes)`.
+  /// For example `LAN Kernel TCP · 4 lanes`.
   final String path;
   final bool fromClipboard;
   final int fileCount;
@@ -387,6 +407,33 @@ class TransferView {
   final double? rttMs;
   final int lanes;
   final double verifyMs;
+
+  /// Measures the connection without reading or writing any file.
+  final bool speedTest;
+
+  /// The sender's disk, in Mbit/s like the next two. Zero when not measured.
+  final double diskReadMbps;
+  final double wireMbps;
+
+  /// The receiver's disk.
+  final double diskWriteMbps;
+
+  /// Time spent flushing files to the device, in the last second.
+  final int fsyncMs;
+
+  /// Share of time that incoming data waited for a free buffer.
+  final int poolWaitPct;
+  final PlatformInt64 congestionEvents;
+
+  /// Share of the data that the network lost, where it is known.
+  final double? lossPct;
+  final int retransmittedBlocks;
+
+  /// Both devices share a network, but a firewall blocks the direct way.
+  final bool lanBlocked;
+
+  /// What limits the speed right now, in plain words. May be empty.
+  final String bottleneckHint;
   final String? sasCode;
   final bool awaitingSas;
   final bool awaitingAccept;
@@ -413,6 +460,17 @@ class TransferView {
     this.rttMs,
     required this.lanes,
     required this.verifyMs,
+    required this.speedTest,
+    required this.diskReadMbps,
+    required this.wireMbps,
+    required this.diskWriteMbps,
+    required this.fsyncMs,
+    required this.poolWaitPct,
+    required this.congestionEvents,
+    this.lossPct,
+    required this.retransmittedBlocks,
+    required this.lanBlocked,
+    required this.bottleneckHint,
     this.sasCode,
     required this.awaitingSas,
     required this.awaitingAccept,
@@ -441,6 +499,17 @@ class TransferView {
       rttMs.hashCode ^
       lanes.hashCode ^
       verifyMs.hashCode ^
+      speedTest.hashCode ^
+      diskReadMbps.hashCode ^
+      wireMbps.hashCode ^
+      diskWriteMbps.hashCode ^
+      fsyncMs.hashCode ^
+      poolWaitPct.hashCode ^
+      congestionEvents.hashCode ^
+      lossPct.hashCode ^
+      retransmittedBlocks.hashCode ^
+      lanBlocked.hashCode ^
+      bottleneckHint.hashCode ^
       sasCode.hashCode ^
       awaitingSas.hashCode ^
       awaitingAccept.hashCode;
@@ -471,7 +540,37 @@ class TransferView {
           rttMs == other.rttMs &&
           lanes == other.lanes &&
           verifyMs == other.verifyMs &&
+          speedTest == other.speedTest &&
+          diskReadMbps == other.diskReadMbps &&
+          wireMbps == other.wireMbps &&
+          diskWriteMbps == other.diskWriteMbps &&
+          fsyncMs == other.fsyncMs &&
+          poolWaitPct == other.poolWaitPct &&
+          congestionEvents == other.congestionEvents &&
+          lossPct == other.lossPct &&
+          retransmittedBlocks == other.retransmittedBlocks &&
+          lanBlocked == other.lanBlocked &&
+          bottleneckHint == other.bottleneckHint &&
           sasCode == other.sasCode &&
           awaitingSas == other.awaitingSas &&
           awaitingAccept == other.awaitingAccept;
+}
+
+/// What a Wi-Fi radio agreed on with the router.
+class WifiView {
+  final int? frequencyMhz;
+  final int? megabits;
+
+  const WifiView({this.frequencyMhz, this.megabits});
+
+  @override
+  int get hashCode => frequencyMhz.hashCode ^ megabits.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WifiView &&
+          runtimeType == other.runtimeType &&
+          frequencyMhz == other.frequencyMhz &&
+          megabits == other.megabits;
 }

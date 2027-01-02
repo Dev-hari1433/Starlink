@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, net::SocketAddr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +58,10 @@ pub enum Intent {
     },
     /// The dialing device wants to receive what the ticket or code refers to.
     Pull { token: PullToken },
+    /// Answers [`ControlFrame::DialMe`]: this connection is the one you asked for.
+    Reverse { nonce: [u8; 16] },
+    /// Adds lanes to a transfer that already runs over another connection.
+    Assist { transfer_id: TransferId },
 }
 
 /// How a pulling device names the share it wants.
@@ -65,6 +69,23 @@ pub enum Intent {
 pub enum PullToken {
     Ticket([u8; 16]),
     Code(String),
+}
+
+/// Largest number of addresses in one [`ControlFrame::DialMe`].
+pub const MAX_DIAL_ADDRS: usize = 8;
+
+/// Live measurements of one device, about one transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Gauges {
+    /// Speed of the disk while it was busy, in Mbit/s. Zero when unknown.
+    pub disk_mbps: u32,
+    /// Share of the time the disk was busy, in percent.
+    pub disk_busy_pct: u8,
+    /// Share of the time network lanes waited for a free slab, in percent.
+    pub pool_wait_pct: u8,
+    /// Time spent in `fsync` during the last second, in milliseconds.
+    pub fsync_ms: u32,
+    pub is_phone: bool,
 }
 
 /// `postcard`-encoded messages on the control stream.
@@ -89,9 +110,13 @@ pub enum ControlFrame {
     TransferOffer {
         transfer_id: TransferId,
         manifest: Manifest,
+        /// Largest block the sender can hold, in bytes.
+        max_block_size: u32,
     },
     TransferAccept {
         transfer_id: TransferId,
+        /// What both sides use from here on; never above `max_block_size`.
+        block_size: u32,
     },
     TransferReject {
         transfer_id: TransferId,
@@ -121,6 +146,20 @@ pub enum ControlFrame {
     Pong {
         seq: u64,
     },
+    /// Our connection attempts to you were blocked; please try ours. Sent
+    /// before `Open`.
+    DialMe {
+        #[serde(deserialize_with = "bounded::vec::<_, _, MAX_DIAL_ADDRS>")]
+        addrs: Vec<SocketAddr>,
+        nonce: [u8; 16],
+    },
+    /// None of the addresses in `DialMe` could be reached either.
+    DialFailed,
+    /// The sender would like extra lanes, but only the other side knows an
+    /// address to dial.
+    WantAssist,
+    /// What one side measured, so that both can explain the speed.
+    Gauges(Gauges),
 }
 
 impl ControlFrame {
@@ -167,6 +206,7 @@ mod tests {
             ControlFrame::TransferOffer {
                 transfer_id: id,
                 manifest: Manifest::default(),
+                max_block_size: 1024 * 1024,
             },
         ] {
             let bytes = frame.encode()?;

@@ -5,18 +5,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use starlink_transport::TransportKind;
+use starlink_discovery::nic::is_private_address;
+use starlink_protocol::control::Gauges;
+use starlink_transport::{RelayPolicy, TransportKind};
 
-use crate::{Direction, NodeEvent, TransferState, node::Inner};
+use crate::{
+    Direction, NodeEvent, RuntimeProfile, TransferState,
+    node::Inner,
+    profiler::{Profile, Profiler, Signals, hint},
+};
 
 /// Interval between telemetry events.
-pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Shortest span that a speed is measured over.
-const WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const WINDOW: Duration = Duration::from_secs(1);
 /// Silence this many times longer than usual means that nothing moves.
 const STALLED_AFTER: u32 = 3;
 
-/// Live measurements of one transfer, sent every 200 ms while it is active and
+/// Live measurements of one transfer, sent every 250 ms while it is active and
 /// once more when it ends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetryEvent {
@@ -33,8 +39,8 @@ pub struct TelemetryEvent {
     pub average_bytes_per_sec: u64,
     pub eta_ms: Option<u64>,
     pub transport: Option<TransportKind>,
-    /// The route in words, such as `LAN Kernel TCP (4 lanes)`.
-    pub path: String,
+    /// The route in words, such as `LAN Kernel TCP · 4 lanes`.
+    pub active_path: String,
     pub remote_address: Option<String>,
     pub lanes: u32,
     pub rtt_ms: Option<f64>,
@@ -44,6 +50,30 @@ pub struct TelemetryEvent {
     pub pool_in_use_bytes: u64,
     pub pool_peak_bytes: u64,
     pub pool_capacity_bytes: u64,
+    /// Speed of the sender's disk while it was read, in Mbit/s like all the
+    /// following. Zero until the sender has reported it.
+    pub disk_read_mbps: f64,
+    /// What this device put on, or took from, the network. Less than the
+    /// payload when files were compressed on the way.
+    pub wire_send_mbps: f64,
+    pub wire_recv_mbps: f64,
+    /// Speed of the receiver's disk while it was written.
+    pub disk_write_mbps: f64,
+    /// Time the receiver spent flushing files to its device, in the last second.
+    pub fsync_ms: u32,
+    /// Share of time that incoming data waited for a free buffer.
+    pub slab_pool_wait_pct: u8,
+    /// Times that QUIC slowed down because of losses.
+    pub congestion_events: u64,
+    /// Share of the data that the network lost, in percent. Only the sender of
+    /// a transfer over TCP knows it.
+    pub loss_pct: Option<f64>,
+    /// Blocks sent again because they arrived damaged.
+    pub retransmitted_blocks: u32,
+    /// The devices share a network, but a firewall keeps them from using it.
+    pub lan_blocked: bool,
+    /// What limits the speed right now, in plain words.
+    pub bottleneck_hint: String,
 }
 
 /// Human name of the region in a relay URL; the host itself if it is not known.
@@ -65,27 +95,43 @@ pub(crate) fn relay_region(url: &str) -> String {
     region.to_owned()
 }
 
+/// Whether `remote` is an address inside a local network.
+fn is_private(remote: &str) -> bool {
+    remote
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| is_private_address(&addr.ip().to_canonical()))
+}
+
 /// Describes the active route for people.
 pub(crate) fn describe_path(
     kind: Option<TransportKind>,
     remote: Option<&str>,
     lanes: u32,
+    assist_lanes: u32,
 ) -> String {
     let Some(kind) = kind else {
         return "Connecting".to_owned();
     };
     let remote = remote.unwrap_or_default();
     match kind {
-        TransportKind::LanTcp if lanes > 0 => format!("{kind} ({lanes} lanes)"),
-        TransportKind::QuicDirect => match remote.parse::<SocketAddr>() {
-            Ok(addr) if addr.is_ipv4() => format!("{kind} (IPv4)"),
-            Ok(_) => format!("{kind} (IPv6)"),
-            Err(_) => kind.to_string(),
-        },
-        TransportKind::QuicRelay if remote.contains("://") => {
-            format!("QUIC Encrypted Relay ({})", relay_region(remote))
+        // QUIC took over on a network that loses too much for TCP.
+        TransportKind::LanTcp if lanes == 0 && assist_lanes > 0 => {
+            TransportKind::QuicDirect.to_string()
         }
-        TransportKind::LanTcp | TransportKind::QuicRelay => kind.to_string(),
+        TransportKind::LanTcp if lanes > 0 => {
+            let plural = if lanes == 1 { "" } else { "s" };
+            let assist = match assist_lanes {
+                0 => String::new(),
+                lanes => format!(" + {lanes} QUIC"),
+            };
+            format!("{kind} · {lanes} lane{plural}{assist}")
+        }
+        TransportKind::QuicRelay if remote.contains("://") => {
+            format!("QUIC Relay ({})", relay_region(remote))
+        }
+        TransportKind::LanTcp | TransportKind::QuicDirect | TransportKind::QuicRelay => {
+            kind.to_string()
+        }
     }
 }
 
@@ -134,6 +180,7 @@ impl SlidingRate {
 /// Publishes telemetry until the node shuts down.
 pub(crate) async fn run(node: Arc<Inner>) {
     let mut rates: HashMap<String, SlidingRate> = HashMap::new();
+    let mut profilers: HashMap<String, Profiler> = HashMap::new();
     let mut reported: HashSet<String> = HashSet::new();
     let mut kinds: HashMap<String, TransportKind> = HashMap::new();
     let mut ticks = tokio::time::interval(TELEMETRY_INTERVAL);
@@ -153,6 +200,7 @@ pub(crate) async fn run(node: Arc<Inner>) {
                     continue;
                 }
                 rates.remove(&transfer.id);
+                profilers.remove(&transfer.id);
                 kinds.remove(&transfer.id);
             } else if transfer.active_lanes() > 0
                 && let Some(current) = snapshot.transport
@@ -178,6 +226,29 @@ pub(crate) async fn run(node: Arc<Inner>) {
                     .or_default()
                     .update(now, moved)
             };
+            let profile = if snapshot.state == TransferState::Transferring {
+                let profiler = profilers.entry(transfer.id.clone()).or_default();
+                profiler.update(now, &transfer)
+            } else {
+                profilers.remove(&transfer.id);
+                Profile::default()
+            };
+            let gauges = Gauges {
+                disk_mbps: profile.disk_mbps as u32,
+                disk_busy_pct: profile.disk_busy_pct,
+                pool_wait_pct: profile.pool_wait_pct,
+                fsync_ms: profile.fsync_ms,
+                is_phone: node.config.profile == RuntimeProfile::Mobile,
+            };
+            transfer.set_gauges(gauges);
+            let sending = snapshot.direction == Direction::Send;
+            let peer = transfer.peer_gauges().unwrap_or_default();
+            let (sender, receiver) = if sending {
+                (gauges, peer)
+            } else {
+                (peer, gauges)
+            };
+            let wire = |ours: bool| if ours { profile.wire_mbps } else { 0.0 };
             let remaining = snapshot.total_bytes.saturating_sub(snapshot.verified_bytes);
             let average = if snapshot.transfer_ms > 0.0 {
                 (moved as f64 * 1000.0 / snapshot.transfer_ms) as u64
@@ -185,9 +256,29 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 0
             };
             let route = transfer.route_info();
+            let rtt_ms = route.as_ref().and_then(|route| route.rtt_ms);
+            let lan_blocked = transfer.lan_blocked();
+            let bottleneck_hint = if snapshot.state == TransferState::Transferring {
+                hint(&Signals {
+                    direction: Some(snapshot.direction),
+                    transport: snapshot.transport,
+                    nearby: snapshot.transport == Some(TransportKind::LanTcp)
+                        || route
+                            .as_ref()
+                            .is_some_and(|route| is_private(&route.remote)),
+                    lan_blocked,
+                    speed_test: snapshot.speed_test,
+                    public_relay: node.config.relays == RelayPolicy::Public,
+                    rtt_ms,
+                    local: profile,
+                    gauges,
+                    peer_gauges: transfer.peer_gauges(),
+                })
+            } else {
+                String::new()
+            };
             let pool = node.pool.stats();
-            // Nobody listening is not an error.
-            let _ = node.telemetry.send(TelemetryEvent {
+            let event = TelemetryEvent {
                 transfer_id: snapshot.transfer_id,
                 direction: snapshot.direction,
                 state: snapshot.state,
@@ -197,21 +288,52 @@ pub(crate) async fn run(node: Arc<Inner>) {
                 average_bytes_per_sec: average,
                 eta_ms: (rate > 0).then_some((remaining as f64 * 1000.0 / rate as f64) as u64),
                 transport: snapshot.transport,
-                path: describe_path(
+                active_path: describe_path(
                     snapshot.transport,
                     route.as_ref().map(|route| route.remote.as_str()),
                     transfer.active_lanes(),
+                    transfer.assist_lanes(),
                 ),
                 remote_address: route.as_ref().map(|route| route.remote.clone()),
                 lanes: transfer.active_lanes(),
-                rtt_ms: route.and_then(|route| route.rtt_ms),
+                rtt_ms,
                 total_blocks: snapshot.total_blocks,
                 verified_blocks: snapshot.verified_blocks,
                 finalize_ms: snapshot.finalize_ms,
                 pool_in_use_bytes: pool.in_use_bytes,
                 pool_peak_bytes: pool.peak_bytes,
                 pool_capacity_bytes: pool.capacity_bytes,
-            });
+                disk_read_mbps: f64::from(sender.disk_mbps),
+                wire_send_mbps: wire(sending),
+                wire_recv_mbps: wire(!sending),
+                disk_write_mbps: f64::from(receiver.disk_mbps),
+                fsync_ms: receiver.fsync_ms,
+                slab_pool_wait_pct: receiver.pool_wait_pct,
+                congestion_events: transfer
+                    .losses()
+                    .map_or(0, |losses| losses.congestion_events),
+                loss_pct: (sending
+                    && profile.settled
+                    && snapshot.transport == Some(TransportKind::LanTcp)
+                    && transfer.active_lanes() > 0)
+                    .then_some(profile.tcp_loss_pct),
+                retransmitted_blocks: snapshot.resent_blocks,
+                lan_blocked,
+                bottleneck_hint,
+            };
+            tracing::trace!(
+                path = %event.active_path,
+                mbit = event.bytes_per_sec * 8 / 1_000_000,
+                rtt_ms = ?event.rtt_ms,
+                congestion = event.congestion_events,
+                starved = profile.starved_pct,
+                pool_wait = event.slab_pool_wait_pct,
+                disk_busy = receiver.disk_busy_pct,
+                fsync_ms = event.fsync_ms,
+                "{}", event.bottleneck_hint
+            );
+            // Nobody listening is not an error.
+            let _ = node.telemetry.send(event);
         }
     }
 }
@@ -244,22 +366,22 @@ mod tests {
     #[test]
     fn paths_are_described_for_people() {
         use TransportKind as K;
-        let text = |kind, remote| describe_path(Some(kind), Some(remote), 4);
-        assert_eq!(text(K::LanTcp, "10.0.0.2:1"), "LAN Kernel TCP (4 lanes)");
-        assert_eq!(text(K::QuicDirect, "1.2.3.4:5"), "QUIC Direct P2P (IPv4)");
+        let text = |kind, remote| describe_path(Some(kind), Some(remote), 4, 0);
+        assert_eq!(text(K::LanTcp, "10.0.0.2:1"), "LAN Kernel TCP · 4 lanes");
+        assert_eq!(text(K::QuicDirect, "1.2.3.4:5"), "QUIC Direct P2P");
         assert_eq!(
-            text(K::QuicDirect, "[2001:db8::1]:5"),
-            "QUIC Direct P2P (IPv6)"
+            describe_path(Some(K::LanTcp), Some("10.0.0.2:1"), 2, 4),
+            "LAN Kernel TCP · 2 lanes + 4 QUIC"
         );
         assert_eq!(
             text(K::QuicRelay, "https://aps1-1.relay.n0.iroh.link./"),
-            "QUIC Encrypted Relay (Asia Pacific)"
+            "QUIC Relay (Asia Pacific)"
         );
         assert_eq!(
             text(K::QuicRelay, "https://relay.example.in/"),
-            "QUIC Encrypted Relay (relay.example.in)"
+            "QUIC Relay (relay.example.in)"
         );
-        assert_eq!(describe_path(None, None, 0), "Connecting");
+        assert_eq!(describe_path(None, None, 0, 0), "Connecting");
     }
 
     #[test]
@@ -269,12 +391,12 @@ mod tests {
         assert_eq!(rate.update(start, 0), 0);
         for step in 1..=10u32 {
             let now = start + TELEMETRY_INTERVAL * step;
-            let value = rate.update(now, u64::from(step) * 200);
+            let value = rate.update(now, u64::from(step) * 250);
             assert!((990..=1010).contains(&value), "{value}");
         }
         let mut value = 0;
         for step in 11..=16u32 {
-            value = rate.update(start + TELEMETRY_INTERVAL * step, 2000);
+            value = rate.update(start + TELEMETRY_INTERVAL * step, 2500);
         }
         assert_eq!(value, 0, "a stalled transfer reports zero");
     }

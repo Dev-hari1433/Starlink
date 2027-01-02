@@ -95,6 +95,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  WifiView dco_decode_box_autoadd_wifi_view(dynamic raw);
+
+  @protected
   Device dco_decode_device(dynamic raw);
 
   @protected
@@ -164,6 +170,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  WifiView? dco_decode_opt_box_autoadd_wifi_view(dynamic raw);
+
+  @protected
   Payload dco_decode_payload(dynamic raw);
 
   @protected
@@ -201,6 +213,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt dco_decode_usize(dynamic raw);
+
+  @protected
+  WifiView dco_decode_wifi_view(dynamic raw);
 
   @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
@@ -271,6 +286,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  WifiView sse_decode_box_autoadd_wifi_view(SseDeserializer deserializer);
 
   @protected
   Device sse_decode_device(SseDeserializer deserializer);
@@ -346,6 +367,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  WifiView? sse_decode_opt_box_autoadd_wifi_view(SseDeserializer deserializer);
+
+  @protected
   Payload sse_decode_payload(SseDeserializer deserializer);
 
   @protected
@@ -383,6 +410,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
+
+  @protected
+  WifiView sse_decode_wifi_view(SseDeserializer deserializer);
 
   @protected
   void sse_encode_AnyhowException(
@@ -472,6 +502,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_wifi_view(
+    WifiView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_device(Device self, SseSerializer serializer);
 
   @protected
@@ -556,6 +595,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_wifi_view(
+    WifiView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_payload(Payload self, SseSerializer serializer);
 
   @protected
@@ -593,6 +641,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_wifi_view(WifiView self, SseSerializer serializer);
 }
 
 // Section: wire_class

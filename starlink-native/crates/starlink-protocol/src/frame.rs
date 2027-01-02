@@ -10,6 +10,9 @@ pub const BUNDLE_FILE_ID: u32 = u32::MAX;
 pub const FLAG_DIGEST_TRAILER: u8 = 0b0000_0001;
 /// Flag bit: this block answers a `BlockResendRequest`.
 pub const FLAG_RETRANSMIT: u8 = 0b0000_0010;
+/// Flag bit: the payload is `[wire_len u32][LZ4 block]`. Header and digest
+/// still describe the original bytes.
+pub const FLAG_COMPRESSED: u8 = 0b0000_0100;
 
 /// What the payload of a data frame contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,16 @@ impl DataHeader {
             offset,
             payload_len: block.payload_len,
         }
+    }
+
+    /// Marks the payload as compressed on the wire.
+    pub fn compressed(mut self) -> Self {
+        self.flags |= FLAG_COMPRESSED;
+        self
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.flags & FLAG_COMPRESSED != 0
     }
 
     pub fn encode(&self) -> [u8; DATA_HEADER_LEN] {
@@ -117,7 +130,8 @@ impl DataHeader {
         if header.flags & FLAG_DIGEST_TRAILER == 0 {
             return Err(ProtocolError::HeaderMismatch("missing digest trailer"));
         }
-        if [r0, r1] != [0, 0] {
+        let known = FLAG_DIGEST_TRAILER | FLAG_RETRANSMIT | FLAG_COMPRESSED;
+        if [r0, r1] != [0, 0] || header.flags & !known != 0 {
             return Err(ProtocolError::HeaderMismatch("reserved bits are set"));
         }
         Ok(header)
@@ -126,7 +140,8 @@ impl DataHeader {
     /// Verifies every addressing field against the plan both peers derived from
     /// the manifest, so a peer can never steer a write outside its block.
     pub fn check(&self, block: &BlockDesc) -> Result<(), ProtocolError> {
-        let expected = Self::for_block(block, self.flags & FLAG_RETRANSMIT != 0);
+        let mut expected = Self::for_block(block, false);
+        expected.flags = self.flags;
         if *self == expected {
             Ok(())
         } else {
@@ -176,6 +191,9 @@ mod tests {
         let mut reserved = good;
         reserved[23] = 1;
         assert!(DataHeader::decode(&reserved).is_err());
+        let mut unknown_flag = good;
+        unknown_flag[1] |= 0b1000_0000;
+        assert!(DataHeader::decode(&unknown_flag).is_err());
         let mut no_digest = good;
         no_digest[1] = 0;
         assert!(DataHeader::decode(&no_digest).is_err());

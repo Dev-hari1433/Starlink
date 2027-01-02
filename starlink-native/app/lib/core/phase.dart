@@ -45,10 +45,12 @@ extension PhaseView on TransferView {
     Phase.ready => 'Connected',
     Phase.offering when awaitingAccept => 'Waiting for your answer',
     Phase.offering => sending ? 'Waiting for approval' : 'Reading file list',
+    Phase.transferring when speedTest => 'Testing',
     Phase.transferring => sending ? 'Sending' : 'Receiving',
     Phase.paused => 'Paused',
     Phase.reconnecting => 'Reconnecting',
     Phase.verifying => 'Verifying',
+    Phase.completed when speedTest => 'Tested',
     Phase.completed => sending ? 'Sent' : 'Received',
     Phase.cancelled => 'Cancelled',
     Phase.failed => 'Failed',
@@ -92,7 +94,7 @@ extension PhaseView on TransferView {
         if (!canRetry) TransferAction.remove,
       ],
       Phase.completed => [
-        if (!sending) ...[
+        if (!sending && !speedTest) ...[
           if (fromClipboard) TransferAction.copy,
           TransferAction.openFolder,
           TransferAction.share,
@@ -106,6 +108,7 @@ extension PhaseView on TransferView {
 
   /// A short name for everything in the transfer.
   String get title {
+    if (speedTest) return 'Link speed test';
     if (preview.isEmpty) return sending ? 'Outgoing files' : 'Incoming files';
     final roots = {for (final path in preview) path.split('/').first};
     if (roots.length == 1) {

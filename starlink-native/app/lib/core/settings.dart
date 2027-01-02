@@ -18,8 +18,10 @@ class AppSettings {
   static Future<AppSettings> load({
     required String defaultName,
     required String defaultDir,
+    SharedPreferencesOptions storage = const SharedPreferencesOptions(),
   }) async => AppSettings(
     await SharedPreferencesWithCache.create(
+      sharedPreferencesOptions: storage,
       cacheOptions: const SharedPreferencesWithCacheOptions(),
     ),
     defaultName: defaultName,
@@ -29,6 +31,9 @@ class AppSettings {
   String get deviceName => _store.getString('deviceName') ?? defaultName;
   String get downloadDir => _store.getString('downloadDir') ?? defaultDir;
   bool get explorerMenu => _store.getBool('explorerMenu') ?? false;
+
+  /// Address of the person's own relay. Without one, the default is used.
+  String? get relayUrl => _store.getString('relayUrl');
   Mode get mode => _named(Mode.values, 'mode') ?? Mode.auto;
   ThemeMode get themeMode =>
       _named(ThemeMode.values, 'themeMode') ?? ThemeMode.system;
@@ -39,6 +44,9 @@ class AppSettings {
       _store.setString('downloadDir', value);
   Future<void> setExplorerMenu(bool value) =>
       _store.setBool('explorerMenu', value);
+  Future<void> setRelayUrl(String? value) => value == null
+      ? _store.remove('relayUrl')
+      : _store.setString('relayUrl', value);
   Future<void> setMode(Mode value) => _store.setString('mode', value.name);
   Future<void> setThemeMode(ThemeMode value) =>
       _store.setString('themeMode', value.name);

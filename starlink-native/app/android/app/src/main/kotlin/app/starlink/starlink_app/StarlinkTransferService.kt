@@ -9,12 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.PowerManager
 
 /** What the notification shows. */
 data class TransferStatus(
@@ -46,6 +44,9 @@ class StarlinkTransferService : Service() {
 
         fun update(context: Context, next: TransferStatus) {
             status = if (next.active) next else idle
+            // At once, not when Android gets round to starting the service: the
+            // radio must be awake before the first byte.
+            if (next.active) TransferLocks.hold(context) else TransferLocks.release()
             val service = running
             when {
                 service != null && next.active -> service.show()
@@ -65,8 +66,6 @@ class StarlinkTransferService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -100,7 +99,7 @@ class StarlinkTransferService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        holdLocks()
+        TransferLocks.hold(this)
         return START_STICKY
     }
 
@@ -113,9 +112,8 @@ class StarlinkTransferService : Service() {
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
         running = null
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
-        NetworkLocks.releaseDiscovery("service")
+        // The transfer may outlive a service that Android ended.
+        if (!status.active) TransferLocks.release()
         super.onDestroy()
     }
 
@@ -132,26 +130,6 @@ class StarlinkTransferService : Service() {
         true
     } catch (error: IllegalStateException) {
         false
-    }
-
-    @Suppress("DEPRECATION", "WakelockTimeout")
-    private fun holdLocks() {
-        if (wakeLock == null) {
-            wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "starlink:transfer")
-                .apply { acquire() }
-        }
-        if (wifiLock == null) {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = applicationContext.getSystemService(WifiManager::class.java)
-                ?.createWifiLock(mode, "starlink:transfer")
-                ?.apply { acquire() }
-        }
-        NetworkLocks.holdDiscovery(this, "service")
     }
 
     private fun show() {

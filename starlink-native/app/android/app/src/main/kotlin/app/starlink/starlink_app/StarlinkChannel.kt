@@ -5,11 +5,13 @@ import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.WindowManager
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -33,6 +35,30 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
 
     /** Needed to open the system's file picker. */
     var activity: Activity? = null
+        set(value) {
+            field = value
+            applyScreen()
+        }
+
+    private var screenOn = false
+
+    /**
+     * While a transfer is on the screen, it stays lit: Android keeps the Wi-Fi
+     * radio at full speed only until the screen turns off.
+     */
+    fun keepScreenOn(on: Boolean) {
+        screenOn = on
+        applyScreen()
+    }
+
+    private fun applyScreen() {
+        val window = activity?.window ?: return
+        if (screenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     fun attach(context: Context, messenger: BinaryMessenger) {
         this.context = context
@@ -51,6 +77,7 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "deviceInfo" -> result.success(deviceInfo())
+            "wifiLink" -> result.success(wifiLink())
             "takeShared" -> {
                 result.success(shared.toList())
                 shared.clear()
@@ -86,6 +113,21 @@ object StarlinkChannel : MethodChannel.MethodCallHandler {
             }
             else -> result.notImplemented()
         }
+    }
+
+    /** Band and link rate. The name of the network would need the location. */
+    private fun wifiLink(): Map<String, Int>? {
+        @Suppress("DEPRECATION")
+        val link = context.applicationContext
+            .getSystemService(WifiManager::class.java)?.connectionInfo ?: return null
+        // Without a connection, Android answers -1.
+        if (link.frequency <= 0) return null
+        val receiving = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            link.rxLinkSpeedMbps
+        } else {
+            0
+        }
+        return mapOf("frequency" to link.frequency, "megabits" to maxOf(link.linkSpeed, receiving))
     }
 
     private fun deviceInfo(): Map<String, String> {

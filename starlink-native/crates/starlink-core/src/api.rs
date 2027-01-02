@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use starlink_protocol::ContentKind;
 use starlink_transport::{RelayPolicy, TransportKind, TransportMode};
 
-use crate::{RuntimeProfile, TelemetryEvent, TransferState};
+use crate::{CoreError, RuntimeProfile, TelemetryEvent, TransferState};
 
 /// What to do with offers from other devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,6 +14,40 @@ pub enum AcceptPolicy {
     /// Accept offers from trusted devices, ask about all others.
     AcceptTrusted,
     AcceptAll,
+}
+
+/// Relay of this build: `STARLINK_DEFAULT_RELAY_URL` at compile time, or the
+/// public relays.
+pub fn default_relays() -> RelayPolicy {
+    match option_env!("STARLINK_DEFAULT_RELAY_URL") {
+        Some(url) if !url.trim().is_empty() => RelayPolicy::Custom(vec![url.trim().to_owned()]),
+        _ => RelayPolicy::Public,
+    }
+}
+
+/// Completes what people type for their own relay, such as `relay.example.com`.
+/// Plain HTTP is for test relays at a numeric address only.
+pub fn parse_relay_url(text: &str) -> Result<String, CoreError> {
+    let text = text.trim();
+    let url = if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("https://{text}")
+    };
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| {
+            url.strip_prefix("http://").filter(|rest| {
+                rest.starts_with(|first: char| first.is_ascii_digit() || first == '[')
+            })
+        })
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .unwrap_or_default();
+    let complete = host.contains('.') || host.starts_with('[') || host == "localhost";
+    let plain = !url.contains(['?', '#', '@']) && !url.contains(char::is_whitespace);
+    (complete && plain && starlink_transport::is_relay_url(&url))
+        .then_some(url)
+        .ok_or_else(|| CoreError::InvalidRelay(text.to_owned()))
 }
 
 /// Start-up settings of a node.
@@ -31,6 +65,9 @@ pub struct NodeConfig {
     pub lan_port: u16,
     pub profile: RuntimeProfile,
     pub relays: RelayPolicy,
+    /// Address of the service that finds codes over the internet. `None` uses
+    /// the one beside your own relay; the public relays have none.
+    pub rendezvous: Option<String>,
     /// Announce this device and browse for others on the local network.
     pub discovery: bool,
     /// Also reachable from the same machine.
@@ -63,7 +100,8 @@ impl NodeConfig {
             lanes: 4,
             lan_port: 0,
             profile: RuntimeProfile::Desktop,
-            relays: RelayPolicy::Public,
+            relays: default_relays(),
+            rendezvous: None,
             discovery: true,
             advertise_loopback: false,
             accept: AcceptPolicy::Ask,
@@ -82,7 +120,8 @@ impl NodeConfig {
 pub enum PeerTarget {
     /// A `starlink1:` ticket. Needs no code comparison.
     Ticket(String),
-    /// A 6-character code shown by a device on the same network.
+    /// A 6-character code shown by a device on the same network, or by one
+    /// anywhere that uses the same relay of your own.
     Code(String),
     /// The id of a device from the nearby list.
     Nearby(String),
@@ -93,8 +132,9 @@ pub enum PeerTarget {
 pub struct ShareInfo {
     pub transfer_id: String,
     pub ticket: String,
-    /// Works on the same local network only.
     pub code: Option<String>,
+    /// The code works from anywhere, not just on the same local network.
+    pub code_works_online: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +202,8 @@ pub struct TransferSnapshot {
     pub peer_id: Option<String>,
     pub peer_name: Option<String>,
     pub transport: Option<TransportKind>,
+    /// Measures the connection; nothing is read from or written to a disk.
+    pub speed_test: bool,
     pub file_count: u32,
     pub total_bytes: u64,
     /// Bytes verified by the receiver, including resumed ones.
@@ -228,5 +270,33 @@ impl TelemetryEvent {
     /// Speed over the last second in MB/s.
     pub fn megabytes_per_sec(&self) -> f64 {
         self.bytes_per_sec as f64 / 1e6
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_addresses_are_completed_and_checked() {
+        for (typed, expected) in [
+            (" relay.example.com ", "https://relay.example.com"),
+            ("https://relay.example.com/", "https://relay.example.com/"),
+            ("http://127.0.0.1:3340", "http://127.0.0.1:3340"),
+        ] {
+            assert_eq!(parse_relay_url(typed).ok().as_deref(), Some(expected));
+        }
+        for bad in [
+            "",
+            "relay",
+            "https://",
+            "http://relay.example.com",
+            "ftp://relay.example.com",
+            "https://user@relay.example.com",
+            "https://relay.example.com/?token=a",
+            "my relay.example.com",
+        ] {
+            assert!(parse_relay_url(bad).is_err(), "{bad}");
+        }
     }
 }

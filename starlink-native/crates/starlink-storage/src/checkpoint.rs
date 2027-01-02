@@ -3,7 +3,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use starlink_protocol::{
     BlockBitSet, DeviceId, DeviceIdentity, Digest, DigestLedger, Manifest, TransferId, TransferPlan,
@@ -11,9 +13,14 @@ use starlink_protocol::{
 
 use crate::{SinkLayout, StorageError};
 
-const INCOMING: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("incoming_v1");
-const PROGRESS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("incoming_progress_v1");
+const INCOMING: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("incoming_v2");
+const PROGRESS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("incoming_progress_v2");
 const DIGESTS: TableDefinition<([u8; 16], u32), [u8; 32]> =
+    TableDefinition::new("incoming_digests_v2");
+/// Checkpoints of protocol 1, which no current peer can continue.
+const INCOMING_V1: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("incoming_v1");
+const PROGRESS_V1: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("incoming_progress_v1");
+const DIGESTS_V1: TableDefinition<([u8; 16], u32), [u8; 32]> =
     TableDefinition::new("incoming_digests_v1");
 const OUTGOING: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("outgoing_v1");
 const TRUSTED: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("trusted_peers_v1");
@@ -30,6 +37,8 @@ pub struct IncomingRecord {
     pub peer_name: String,
     pub manifest: Manifest,
     pub layout: SinkLayout,
+    /// Agreed with the sender; the bitmap counts blocks of this size.
+    pub block_size: u32,
     /// Set when the user cancelled but cleanup had not finished.
     pub cancelled: bool,
 }
@@ -105,6 +114,7 @@ impl CheckpointStore {
             .create(state_dir.join("starlink.redb"))
             .map_err(db)?;
         let tx = database.begin_write().map_err(db)?;
+        drop_old_checkpoints(&tx)?;
         tx.open_table(INCOMING).map_err(db)?;
         tx.open_table(PROGRESS).map_err(db)?;
         tx.open_table(DIGESTS).map_err(db)?;
@@ -212,7 +222,7 @@ impl CheckpointStore {
         if record.cancelled {
             return Ok(None);
         }
-        let total = TransferPlan::new(&record.manifest)?.total_blocks();
+        let total = TransferPlan::new(&record.manifest, record.block_size)?.total_blocks();
         let mut received = match tx.open_table(PROGRESS).map_err(db)?.get(id.0).map_err(db)? {
             Some(raw) => decode::<Progress>(raw.value())?.received,
             None => BlockBitSet::new(total),
@@ -420,6 +430,31 @@ impl CheckpointStore {
     }
 }
 
+/// Removes the part files and tables that a version 1 app left unfinished.
+fn drop_old_checkpoints(tx: &WriteTransaction) -> Result<(), StorageError> {
+    let exists = tx
+        .list_tables()
+        .map_err(db)?
+        .any(|table| table.name() == INCOMING_V1.name());
+    if !exists {
+        return Ok(());
+    }
+    {
+        let table = tx.open_table(INCOMING_V1).map_err(db)?;
+        for row in table.iter().map_err(db)? {
+            let (_, raw) = row.map_err(db)?;
+            type RecordV1 = (DeviceId, String, Manifest, SinkLayout, bool);
+            if let Ok((_, _, _, layout, _)) = decode::<RecordV1>(raw.value()) {
+                layout.remove_parts();
+            }
+        }
+    }
+    tx.delete_table(INCOMING_V1).map_err(db)?;
+    tx.delete_table(PROGRESS_V1).map_err(db)?;
+    tx.delete_table(DIGESTS_V1).map_err(db)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn restrict_permissions(dir: &Path) -> Result<(), StorageError> {
     use std::os::unix::fs::PermissionsExt;
@@ -455,6 +490,7 @@ mod tests {
                 files: vec!["f".into()],
                 ..SinkLayout::default()
             },
+            block_size: 4 * 1024 * 1024,
             cancelled: false,
         }
     }
@@ -480,6 +516,30 @@ mod tests {
         assert_eq!(state.digests.get(1), Some(hash_block(b"x")));
         store.remove_incoming(id)?;
         assert!(store.load_incoming(id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoints_of_version_1_are_cleaned_up() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::io("t", ""))?;
+        let part = dir.path().join("f.starlink.part");
+        std::fs::write(&part, b"x").map_err(StorageError::io("t", ""))?;
+        {
+            let old = record(dir.path());
+            let raw = encode(&(old.peer_id, old.peer_name, old.manifest, old.layout, false))?;
+            let database = Database::create(dir.path().join("starlink.redb")).map_err(db)?;
+            let tx = database.begin_write().map_err(db)?;
+            tx.open_table(INCOMING_V1)
+                .map_err(db)?
+                .insert([7; 16], raw.as_slice())
+                .map_err(db)?;
+            tx.commit().map_err(db)?;
+        }
+        let store = CheckpointStore::open(dir.path())?;
+        assert!(!part.exists());
+        assert!(store.incoming_ids()?.is_empty());
+        drop(store);
+        CheckpointStore::open(dir.path())?;
         Ok(())
     }
 
