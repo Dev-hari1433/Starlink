@@ -7,15 +7,15 @@ use std::{
 use anyhow::Result;
 use flutter_rust_bridge::frb;
 use starlink_core::{
-    AcceptPolicy, NodeConfig, NodeEvent, PeerTarget, RelayPolicy, RuntimeProfile, StarlinkNode,
-    TelemetryEvent, TransportMode, default_relays, parse_relay_url,
+    AcceptPolicy, ExtraNetwork, NodeConfig, NodeEvent, PeerTarget, RelayPolicy, RuntimeProfile,
+    StarlinkNode, TelemetryEvent, TransportMode, default_relays, parse_relay_url,
 };
 use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
 use tracing_subscriber::EnvFilter;
 
 use super::types::{
-    CodeNotice, CodeOwner, CodeReach, Device, DoctorView, EngineConfig, FileView, InboxOffer,
-    MemoryView, Mode, Payload, RouteChange, ShareOffer, Target, TransferView, WifiView,
+    CodeNotice, CodeOwner, CodeReach, Device, DiskSpeed, DoctorView, EngineConfig, FileView,
+    InboxOffer, MemoryView, Mode, Payload, RouteChange, ShareOffer, Target, TransferView, WifiView,
 };
 use crate::frb_generated::StreamSink;
 
@@ -121,6 +121,27 @@ impl Engine {
     #[frb(sync)]
     pub fn set_download_dir(&self, dir: String) {
         self.node.set_download_dir(dir);
+    }
+
+    /// A network to use next to Wi-Fi for transfers across the internet:
+    /// `Network.getNetworkHandle()` of mobile data on Android. `None` ends it.
+    #[frb(sync)]
+    pub fn set_mobile_network(&self, handle: Option<i64>) {
+        // Android passes an unsigned number in a signed one.
+        let network = handle.map(|handle| ExtraNetwork::Android(handle.cast_unsigned()));
+        self.node.set_extra_network(network);
+    }
+
+    /// Writes `mebibytes` into the save folder and removes them again.
+    pub async fn measure_disk(&self, mebibytes: u32) -> Result<DiskSpeed> {
+        self.with(move |node| async move {
+            let speed = node.measure_disk(mebibytes).await?;
+            Ok(DiskSpeed {
+                usual: speed.usual,
+                direct: speed.direct,
+            })
+        })
+        .await
     }
 
     /// Sends all transfers whenever one changes state, and every 250 ms while

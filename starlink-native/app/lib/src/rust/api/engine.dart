@@ -49,6 +49,9 @@ abstract class Engine implements RustOpaqueInterface {
   /// Removes an ended transfer from the list.
   void forget({required String transferId});
 
+  /// Writes `mebibytes` into the save folder and removes them again.
+  Future<DiskSpeed> measureDisk({required int mebibytes});
+
   MemoryView memory();
 
   /// Shows a code under which others can send files to this device. Calling
@@ -83,6 +86,10 @@ abstract class Engine implements RustOpaqueInterface {
   });
 
   void setDownloadDir({required String dir});
+
+  /// A network to use next to Wi-Fi for transfers across the internet:
+  /// `Network.getNetworkHandle()` of mobile data on Android. `None` ends it.
+  void setMobileNetwork({PlatformInt64? handle});
 
   void setMode({required Mode mode});
 

@@ -465,6 +465,45 @@ void main() {
     expect(find.text('Allow Starlink.'), findsNWidgets(2));
   });
 
+  testWidgets('a phone offers a direct network', (tester) async {
+    final app = await Harness.start(tester, size: phone);
+    app.platform.boostProblem = 'Turn on Location.';
+    await app.tap(find.byKey(const Key('boost')));
+    expect(find.text('Turn on Location.'), findsOneWidget);
+
+    app.platform.boostProblem = null;
+    await app.tap(find.byKey(const Key('boost')));
+    expect(find.text('Turn on Location.'), findsNothing);
+    expect(find.text('DIRECT-k7-Starlink'), findsOneWidget);
+    expect(find.text('mq7x2abcde'), findsOneWidget);
+    expect(find.textContaining('Waiting for the computer'), findsOneWidget);
+    app.engine.emitNearby(const [Device(id: 'peer-1', name: 'Laptop')]);
+    await app.settle();
+    expect(find.textContaining('Laptop is here'), findsOneWidget);
+
+    await app.tap(find.byKey(const Key('boost-stop')));
+    expect(app.platform.calls, contains('stopBoost'));
+    expect(find.text('mq7x2abcde'), findsNothing);
+  });
+
+  testWidgets('mobile data helps only when allowed, and only while needed', (
+    tester,
+  ) async {
+    final app = await Harness.start(tester, size: phone);
+    await app.show([transfer()]);
+    expect(app.platform.calls, isNot(contains('useMobileData true')));
+
+    await app.openTab('More');
+    await app.tap(find.byKey(const Key('bond-mobile-data')));
+    expect(app.platform.calls, contains('useMobileData true'));
+    app.platform.sink.add(const MobileNetworkChanged(432902426637));
+    await app.settle();
+    expect(app.engine.calls, contains('setMobileNetwork 432902426637'));
+
+    await app.show([transfer(phase: Phase.completed)]);
+    expect(app.platform.calls, contains('useMobileData false'));
+  });
+
   testWidgets('a relay of your own can be set and removed', (tester) async {
     final app = await Harness.start(tester);
     await app.tap(find.byTooltip('Settings'));

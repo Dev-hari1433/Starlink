@@ -1,7 +1,7 @@
 # Starlink native engine: architecture
 
 Encrypted, resumable, multi-gigabit file transfer. Everything below describes
-protocol version 2 as implemented in this workspace. Devices with different
+protocol version 3 as implemented in this workspace. Devices with different
 versions refuse each other and ask for an update.
 
 ## Crates
@@ -11,7 +11,7 @@ versions refuse each other and ask for an update.
 | `starlink-protocol` | Wire format, block plan, BLAKE3 integrity, resume bitmap, identity handshake, 4-digit code. No I/O. |
 | `starlink-storage` | Slab pool, blocking I/O workers, source reading, part files, `redb` checkpoints, path safety. |
 | `starlink-transport` | `TransportSession` with two engines (parallel TCP + TLS 1.3, `iroh` QUIC) and the router that picks one. |
-| `starlink-discovery` | mDNS, tickets, 6-character codes, client of the code service. |
+| `starlink-discovery` | mDNS, UDP search, tickets, 6-character codes, and finding them over the internet. |
 | `starlink-core` | `StarlinkNode`: transfer state machine, controls, events, telemetry. The only crate an app needs. |
 | `starlink-cli` | The `starlink` program, the benchmark and the end-to-end tests. |
 | `starlink-ffi` | `flutter_rust_bridge` 2.13 bindings of `starlink-core` for the app in `app/`. |
@@ -70,6 +70,12 @@ source file ─ read_exact_at ─▶ slab ─ BLAKE3 ─▶ ready queue ─▶ l
   lanes (`Assist`), and carry the transfer if they are at least twice as fast. What
   is lost in the first moment does not count: TCP finds the speed of a network by
   overflowing its queues.
+* **All networks at once** (`starlink-core/src/bonding.rs`): see below.
+* **Android's shared storage**: writing through a path passes an extra process (FUSE).
+  The part file is created in `Download/Starlink` as usual and then opened once more
+  through Android's media store, which skips that process
+  (`starlink-storage/src/direct.rs`). Nothing is copied at the end, and no second
+  copy has to fit on the phone. Where Android refuses, the usual way is used.
 * **Faster routes while a transfer runs**: the side that dialed keeps looking. From
   QUIC, direct or relayed, the transfer moves to LAN TCP once that connects; from
   Wi-Fi it moves to Ethernet or USB tethering once a cable is plugged in. Blocks that
@@ -85,6 +91,44 @@ source file ─ read_exact_at ─▶ slab ─ BLAKE3 ─▶ ready queue ─▶ l
 * **Profiler** (`starlink-core/src/profiler.rs`): both sides measure disk, buffers,
   losses and compression once a second (`Gauges`), and the app says in one sentence
   what the transfer is waiting for.
+
+## All networks at once
+
+A transfer starts on the first network that connects. The side that dialed then
+compares the adapters of both devices (`Networks`) and opens another session
+(`Intent::Bond`) on every further network they share:
+
+| Network | How |
+|---|---|
+| Wi-Fi, Ethernet, USB tethering | LAN TCP, one session for each pair of adapters |
+| USB cable without tethering | A port forwarded by the `adb` server, if one runs already and the phone allows USB debugging |
+| Mobile data, if allowed on the phone | A second QUIC endpoint tied to that network, next to QUIC over Wi-Fi. Direct paths only, never for a LAN transfer |
+
+All sessions authenticate separately and take blocks from one queue, so a fast
+network takes more of them without any setting. The receiver keeps one list of
+blocks. If a network falls silent or fails, its unacknowledged blocks go back to the
+queue and the others send them; a block that arrives twice is written once. The
+transfer reconnects only when the last network is gone. `--no-bond` turns this off.
+
+**Direct 5 GHz Boost** makes the phone the access point, so that data crosses the air
+once and not twice through a router. Android 16 and later open a local-only hotspot on
+5 GHz; Android 10 to 15 cannot choose its band, so a Wi-Fi Direct group is used there.
+The computer joins with the shown name and password and is then found as usual.
+
+## Finding a device by its code
+
+The receiver of a code asks in this order, and the first answer wins:
+
+1. mDNS, and at the same time a UDP broadcast and single packets to the addresses of
+   the same subnet, for networks that filter multicast.
+2. From the start as well, but shown second: the internet. A code derives a name, a
+   key and a signing key with Argon2id. The entry is encrypted, lives for five minutes
+   and is renewed while the code is shown. It goes to the code service of your own
+   server, or with the public relays to the public board run by the same operator
+   (`starlink-discovery/src/board.rs`).
+
+Codes name a device and what it offers (files to send, or a place to receive), so
+files can be chosen before or after the code is entered, on either side.
 
 ## Wire format
 
@@ -106,7 +150,7 @@ authenticated and 64 MiB afterwards.
 | `Hello { version, device_id, device_name, commitment }` | Identity claim and nonce commitment |
 | `AuthChallenge { nonce }` | Reveals the committed nonce |
 | `AuthVerify { signature }` | Ed25519 signature over the transcript |
-| `Open(Push { transfer_id, token } \| Pull { token } \| Reverse { nonce } \| Assist { transfer_id })` | Why the dialing side connected |
+| `Open(Push { transfer_id, token } \| Pull { token } \| Reverse { nonce } \| Assist { transfer_id } \| Bond { transfer_id, network })` | Why the dialing side connected |
 | `TransferOffer { transfer_id, manifest, .. }` | Block size, names, sizes, modification times, empty folders |
 | `TransferAccept` / `TransferReject` | The receiver's decision |
 | `BitSetSync { received }` | Blocks the receiver already has |
@@ -117,6 +161,7 @@ authenticated and 64 MiB afterwards.
 | `Error { message }` | The transfer cannot continue |
 | `DialMe { addrs, nonce }` / `DialFailed` | Our attempts were blocked; please dial one of these addresses |
 | `WantAssist` | More lanes would help, and only the other side knows an address |
+| `Networks` | The addresses at which further networks can be reached |
 | `Gauges` | What one side measured: disk, buffers, sync |
 | `Ping { seq }` / `Pong { seq }` | Every second: round-trip time and liveness (10 s limit) |
 
@@ -213,11 +258,11 @@ state except `Completed` can move to `Cancelled` or (unless already cancelled)
   4-digit code before file names are revealed. Nonces are committed before they are
   revealed, which leaves an attacker one guess in 10,000. Trusted devices skip this.
   `--accept-all` skips it too and should only be used on networks you trust.
-* **Codes across the internet** need a code service, which is part of the server kit.
-  It stores an encrypted ticket for five minutes, renewed while the code is shown. Tag and key both come from the code
-  through Argon2id, so the service can read neither, and the ticket has no secret in
-  it: the 4-digit code still has to be compared. Without such a service, codes work on
-  the same network and tickets everywhere.
+* **Codes across the internet**: what is stored is encrypted with a key derived from
+  the code through Argon2id, and has no secret in it: the 4-digit code still has to be
+  compared. The operator of the board or service sees network addresses and when they
+  ask, but neither codes nor names. Somebody who guesses a code learns the addresses
+  of the device and can ask to connect, nothing more.
 * **Received names** are sanitized: no `..`, absolute paths, drive prefixes, reserved
   Windows names or control characters.
 * **Not hidden**: mDNS shows the device name and a tag derived from an active code to
@@ -299,6 +344,11 @@ no direct path. The bit-flip test uses the
   300 Mbit/s). TCP runs with CUBIC there, as on most devices. It needs root. Further
   cases: a Wi-Fi that is silent for 2 s and then loses 15 % for 2 s, which must neither
   reconnect nor leave LAN TCP; a LAN that opens late; and a USB cable.
+* Also there: two networks at once (200 and 300 Mbit/s must give 430), one of them
+  unplugged or silent in the middle with the file compared afterwards, Wi-Fi with
+  mobile data, and a cable without tethering.
+* `tests/pairing.rs` pairs by code in every order, without mDNS, and between separate
+  networks.
 * `tests/slow_storage.rs` slows the disk to 100 MB/s with 80 ms per sync, requires 90 %
   of that, and kills and resumes a receiver on it.
 * `relay/iroh-relay/test.sh` starts the whole server kit and checks every part.
@@ -306,7 +356,7 @@ no direct path. The bit-flip test uses the
 `.github/workflows/ci.yml` runs all of it on Linux and Windows, sends a file from a
 Windows machine to a Linux machine over the internet, and builds and tests the app
 for Windows, Android and Linux. It also installs, updates and removes the Windows
-packages, and runs the Android app in an emulator. Started by hand, it builds for macOS
-and iOS as well.
+packages, and runs the Android app in an emulator. The code for
+macOS and iOS is kept, but not built there.
 
 Not covered: phones and computers on real Wi-Fi, mobile networks, and a real iPhone.

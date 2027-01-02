@@ -26,6 +26,10 @@ class MobilePlatform extends SharedPlatform {
   @override
   bool get hasExplorerMenu => false;
   @override
+  bool get canBoost => Platform.isAndroid;
+  @override
+  bool get hasMobileData => Platform.isAndroid;
+  @override
   bool get isInForeground =>
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
@@ -51,6 +55,10 @@ class MobilePlatform extends SharedPlatform {
         eventSink.add(const ResumeRequested());
       case 'cancel':
         eventSink.add(const CancelRequested());
+      case 'boostEnded':
+        eventSink.add(const BoostEnded());
+      case 'mobileNetwork':
+        eventSink.add(MobileNetworkChanged(call.arguments as int?));
     }
     return null;
   }
@@ -96,6 +104,31 @@ class MobilePlatform extends SharedPlatform {
 
   @override
   Future<void> setExplorerMenu(bool enabled) async {}
+
+  @override
+  Future<BoostNetwork> startBoost() async {
+    try {
+      final network = await _channel.invokeMapMethod<String, Object>(
+        'startBoost',
+      );
+      return BoostNetwork(
+        name: network!['name']! as String,
+        password: network['password']! as String,
+        frequencyMhz: network['frequency']! as int,
+      );
+    } on PlatformException catch (error) {
+      throw Exception(error.message ?? 'Android gave no reason.');
+    }
+  }
+
+  @override
+  Future<void> stopBoost() => _channel.invokeMethod<void>('stopBoost');
+
+  @override
+  Future<void> useMobileData(bool wanted) async {
+    if (!Platform.isAndroid) return;
+    await _channel.invokeMethod<void>('useMobileData', wanted);
+  }
 
   @override
   Future<WifiView?> wifiLink() async {

@@ -156,6 +156,22 @@ class _SettingsPanelState extends State<SettingsPanel> {
               ),
             ),
           ],
+          if (model.platform.hasMobileData) ...[
+            const SizedBox(height: 16),
+            Text('Performance', style: text.titleSmall),
+            SwitchListTile(
+              key: const Key('bond-mobile-data'),
+              contentPadding: EdgeInsets.zero,
+              value: settings.bondMobileData,
+              onChanged: model.setBondMobileData,
+              title: const Text('Bond Wi-Fi + Mobile Data'),
+              subtitle: const Text(
+                'Uses both at once to send across the internet. Counts '
+                'towards your data plan. Not used between devices on the '
+                'same Wi-Fi.',
+              ),
+            ),
+          ],
           if (model.platform.hasExplorerMenu) ...[
             const SizedBox(height: 8),
             SwitchListTile(

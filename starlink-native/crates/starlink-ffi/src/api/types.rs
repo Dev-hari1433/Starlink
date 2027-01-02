@@ -233,6 +233,14 @@ pub struct AdapterView {
     pub usable: bool,
 }
 
+/// Speed of writing to the save folder, in MB/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskSpeed {
+    pub usual: f64,
+    /// Below the slow layer of Android's shared storage, where that works.
+    pub direct: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DoctorView {
     pub version: String,

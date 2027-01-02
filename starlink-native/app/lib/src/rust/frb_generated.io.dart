@@ -125,6 +125,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Device dco_decode_device(dynamic raw);
 
   @protected
+  DiskSpeed dco_decode_disk_speed(dynamic raw);
+
+  @protected
   DoctorView dco_decode_doctor_view(dynamic raw);
 
   @protected
@@ -348,6 +351,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Device sse_decode_device(SseDeserializer deserializer);
+
+  @protected
+  DiskSpeed sse_decode_disk_speed(SseDeserializer deserializer);
 
   @protected
   DoctorView sse_decode_doctor_view(SseDeserializer deserializer);
@@ -608,6 +614,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_device(Device self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_disk_speed(DiskSpeed self, SseSerializer serializer);
 
   @protected
   void sse_encode_doctor_view(DoctorView self, SseSerializer serializer);

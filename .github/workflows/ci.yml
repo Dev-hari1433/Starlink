@@ -7,11 +7,6 @@ on:
   pull_request:
     paths: ["starlink-native/**", ".github/workflows/ci.yml"]
   workflow_dispatch:
-    inputs:
-      all_platforms:
-        description: Build for macOS and iOS as well
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -68,7 +63,7 @@ jobs:
         with:
           workspaces: starlink-native
       - run: cargo test --release -p starlink-cli --no-run
-      - name: Wi-Fi at 85% and 5G at 80% of the link
+      - name: Wi-Fi, 5G, home internet, and two networks at once
         shell: bash
         run: |
           sudo modprobe tun || true
@@ -123,6 +118,8 @@ jobs:
       - run: cargo build --release -p starlink-cli
       - run: target/release/starlink doctor
       - run: cargo test --release -p starlink-cli --test e2e -- --ignored --nocapture
+      - name: A 6-character code over the public board
+        run: cargo test --release -p starlink-discovery board -- --ignored --nocapture
       - name: Start the receiver
         shell: bash
         run: |
@@ -183,20 +180,18 @@ jobs:
           done
           target/release/starlink send random.bin --to "$(cat ticket/ticket.txt)"
 
-  # Builds the app for every platform and runs its tests on the desktop ones.
+  # Builds the app for Windows and Android and tests it on both, and on Linux.
   app:
     name: App (${{ matrix.target }})
-    runs-on: ${{ matrix.os || 'macos-15-intel' }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      # Every change is checked on Windows and Android, and on Linux, where the
-      # tests run fastest. macOS and iOS are built when someone starts this
-      # workflow by hand.
+      # Windows and Android are what Starlink ships. Linux runs the tests, which
+      # is fastest there; its app is not kept.
       matrix:
-        target: ${{ fromJSON(inputs.all_platforms && '["linux", "windows", "apk", "macos", "ios"]' || '["linux", "windows", "apk"]') }}
         include:
-          - { target: linux, os: ubuntu-latest, output: "build/linux/x64/release/bundle" }
+          - { target: linux, os: ubuntu-latest }
           - { target: windows, os: windows-latest, output: "build/windows/x64/runner/Release", packages: "build/windows/packages/*.*" }
           - { target: apk, os: ubuntu-latest, output: "build/app/outputs/flutter-apk/app-release.apk", packages: build/packages }
     defaults:
@@ -230,7 +225,7 @@ jobs:
       - if: matrix.target == 'linux'
         run: flutter analyze
       - name: App tests, then the bindings with the real engine
-        if: contains(fromJSON('["linux", "windows", "macos"]'), matrix.target)
+        if: contains(fromJSON('["linux", "windows"]'), matrix.target)
         run: |
           cargo build --release -p starlink-ffi
           flutter test
@@ -242,9 +237,10 @@ jobs:
         if: matrix.target == 'linux'
         run: xvfb-run -a dbus-run-session -- flutter test integration_test -d linux
       - name: The whole app
-        if: matrix.target == 'windows' || matrix.target == 'macos'
-        run: flutter test integration_test -d ${{ matrix.target }}
-      - run: flutter build ${{ matrix.target }} --release ${{ matrix.target == 'ios' && '--no-codesign' || '' }}
+        if: matrix.target == 'windows'
+        run: flutter test integration_test -d windows
+      - run: flutter build ${{ matrix.target }} --release
+        if: matrix.target != 'linux'
         env: &android_key
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}

@@ -32,6 +32,9 @@ class AppSettings {
   String get downloadDir => _store.getString('downloadDir') ?? defaultDir;
   bool get explorerMenu => _store.getBool('explorerMenu') ?? false;
 
+  /// Costs mobile data, so nobody gets it without asking.
+  bool get bondMobileData => _store.getBool('bondMobileData') ?? false;
+
   /// Address of the person's own relay. Without one, the default is used.
   String? get relayUrl => _store.getString('relayUrl');
   Mode get mode => _named(Mode.values, 'mode') ?? Mode.auto;
@@ -44,6 +47,8 @@ class AppSettings {
       _store.setString('downloadDir', value);
   Future<void> setExplorerMenu(bool value) =>
       _store.setBool('explorerMenu', value);
+  Future<void> setBondMobileData(bool value) =>
+      _store.setBool('bondMobileData', value);
   Future<void> setRelayUrl(String? value) => value == null
       ? _store.remove('relayUrl')
       : _store.setString('relayUrl', value);

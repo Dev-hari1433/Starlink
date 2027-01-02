@@ -19,7 +19,7 @@ use starlink_protocol::{
 };
 use starlink_storage::{
     CheckpointStore, IoPool, PayloadSource, SlabPool, SlabPoolStats, SourceSet, StorageError,
-    TrustedPeer,
+    TrustedPeer, WriteSpeed,
 };
 use starlink_transport::{
     AuthenticatedSession, ExtraNetwork, MAX_LANES, PathInfo, PeerAddr, PreciseTimers, RouterConfig,
@@ -261,6 +261,17 @@ impl StarlinkNode {
 
     pub fn download_dir(&self) -> PathBuf {
         self.inner.download_dir()
+    }
+
+    /// Writes `mebibytes` into the save folder and removes them again.
+    pub async fn measure_disk(&self, mebibytes: u32) -> Result<WriteSpeed, CoreError> {
+        let dir = self.inner.download_dir();
+        let speed = self
+            .inner
+            .io
+            .run(move || starlink_storage::direct::measure(&dir, mebibytes))
+            .await;
+        speed.map_err(CoreError::from)
     }
 
     /// Checks network, relay and disk. Takes up to about ten seconds.

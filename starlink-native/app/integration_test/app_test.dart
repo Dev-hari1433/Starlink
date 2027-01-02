@@ -96,4 +96,29 @@ void main() {
     expect(paths.single.verifiedBytes, content.length);
     await peer.shutdown();
   });
+
+  // Writing through a path in Android's shared storage is slow. The engine must
+  // really get around that on a real system.
+  testWidgets('files are written directly to shared storage', (tester) async {
+    final temporary = await getTemporaryDirectory();
+    final state = await temporary.createTemp('disk');
+    addTearDown(() => state.delete(recursive: true));
+    final engine = await Engine.start(
+      config: EngineConfig(
+        deviceName: 'Disk test',
+        stateDir: state.path,
+        downloadDir: '/storage/emulated/0/Download/Starlink',
+        mode: Mode.auto,
+        internet: false,
+        discovery: false,
+      ),
+    );
+    final speed = await engine.measureDisk(mebibytes: 256);
+    debugPrint(
+      'Shared storage: ${speed.usual.round()} MB/s through the path, '
+      '${speed.direct?.round()} MB/s directly',
+    );
+    expect(speed.direct, isNotNull);
+    await engine.shutdown();
+  }, skip: !Platform.isAndroid);
 }

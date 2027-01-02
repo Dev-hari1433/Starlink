@@ -249,6 +249,12 @@ class FakeEngine implements Engine {
   void setDownloadDir({required String dir}) =>
       calls.add('setDownloadDir $dir');
   @override
+  void setMobileNetwork({PlatformInt64? handle}) =>
+      calls.add('setMobileNetwork $handle');
+  @override
+  Future<DiskSpeed> measureDisk({required int mebibytes}) async =>
+      const DiskSpeed(usual: 300, direct: 900);
+  @override
   void setMode({required Mode mode}) => calls.add('setMode ${mode.name}');
   @override
   List<FileView> transferFiles({
@@ -340,6 +346,31 @@ class FakePlatform implements PlatformServices {
   @override
   Future<void> setExplorerMenu(bool enabled) async =>
       calls.add('setExplorerMenu $enabled');
+
+  @override
+  bool get canBoost => !isDesktop;
+  @override
+  bool get hasMobileData => !isDesktop;
+
+  /// What goes wrong when a direct network is asked for.
+  String? boostProblem;
+  @override
+  Future<BoostNetwork> startBoost() async {
+    calls.add('startBoost');
+    final problem = boostProblem;
+    if (problem != null) throw Exception(problem);
+    return const BoostNetwork(
+      name: 'DIRECT-k7-Starlink',
+      password: 'mq7x2abcde',
+      frequencyMhz: 5180,
+    );
+  }
+
+  @override
+  Future<void> stopBoost() async => calls.add('stopBoost');
+  @override
+  Future<void> useMobileData(bool wanted) async =>
+      calls.add('useMobileData $wanted');
 
   WifiView? wifi = const WifiView(frequencyMhz: 5180, megabits: 433);
   @override

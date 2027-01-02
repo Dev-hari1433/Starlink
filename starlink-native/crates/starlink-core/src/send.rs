@@ -469,6 +469,11 @@ async fn session(
             }
             Some(event) = events.recv() => match event {
                 Event::Hashed => last_progress = Instant::now(),
+                // The receiver has everything and closes its lanes, perhaps in the
+                // middle of a block that was sent twice. Its last word still comes.
+                Event::Lost(path, reason) if offered_root.is_some() => {
+                    tracing::debug!(path, %reason, "lanes closed at the end");
+                }
                 Event::Lost(path, reason) => {
                     bundle.retire(path, reason).await?;
                     release(&pipeline, &mut carriers, path, &acked);

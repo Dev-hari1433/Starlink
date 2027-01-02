@@ -11,6 +11,7 @@ import '../diagnostics/diagnostics_panel.dart';
 import '../pairing/connect_panel.dart';
 import '../pairing/prompts.dart';
 import '../transfer/transfer_list.dart';
+import 'boost_card.dart';
 import 'mode_switcher.dart';
 import 'send_panel.dart';
 import 'settings_panel.dart';
@@ -211,6 +212,7 @@ class _Narrow extends StatelessWidget {
           gap,
           const ConnectPanel(),
           gap,
+          if (model.platform.canBoost) ...[const BoostCard(), gap],
           const ModeSwitcher(wide: false),
         ],
       ),
@@ -224,6 +226,7 @@ class _Narrow extends StatelessWidget {
           const ReceivePanel(openAtOnce: true),
           gap,
           const ConnectPanel(),
+          if (model.platform.canBoost) ...[gap, const BoostCard()],
         ],
       ),
       2 => ('Transfers', const [TransferList()]),

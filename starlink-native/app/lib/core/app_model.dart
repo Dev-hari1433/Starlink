@@ -137,6 +137,12 @@ class AppModel extends ChangeNotifier {
   bool openingInbox = false;
   CodeSearch? search;
   bool preparing = false;
+
+  /// The network this phone offers to a computer.
+  BoostNetwork? boost;
+  bool boosting = false;
+  String? boostProblem;
+  bool _mobileDataWanted = false;
   DoctorView? doctor;
   bool doctorRunning = false;
 
@@ -182,6 +188,7 @@ class AppModel extends ChangeNotifier {
       }
       _announce(previous, transfer);
     }
+    _updateMobileData();
     _updateActivity();
     notifyListeners();
   }
@@ -319,9 +326,25 @@ class AppModel extends ChangeNotifier {
     }
   }
 
+  /// Mobile data is kept awake only while files move.
+  void _updateMobileData() {
+    final wanted =
+        settings.bondMobileData &&
+        transfers.any((each) => each.isAuthorized && !each.isEnded);
+    if (wanted == _mobileDataWanted) return;
+    _mobileDataWanted = wanted;
+    unawaited(platform.useMobileData(wanted));
+  }
+
   void _onPlatformEvent(PlatformEvent event) {
     final running = transfers.where((transfer) => !transfer.isEnded);
     switch (event) {
+      case BoostEnded():
+        boost = null;
+        boostProblem = 'Android has ended the direct network.';
+        notifyListeners();
+      case MobileNetworkChanged(:final handle):
+        engine.setMobileNetwork(handle: handle);
       case FilesArrived(:final items):
         stage(items);
       case PauseRequested():
@@ -671,6 +694,32 @@ class AppModel extends ChangeNotifier {
     engine.setMode(mode: mode);
     await settings.setMode(mode);
     notifyListeners();
+  }
+
+  Future<void> setBondMobileData(bool enabled) async {
+    await settings.setBondMobileData(enabled);
+    _updateMobileData();
+    notifyListeners();
+  }
+
+  Future<void> startBoost() async {
+    if (boosting) return;
+    boosting = true;
+    boostProblem = null;
+    notifyListeners();
+    try {
+      boost = await platform.startBoost();
+    } on Object catch (error) {
+      boostProblem = readableError(error);
+    }
+    boosting = false;
+    notifyListeners();
+  }
+
+  Future<void> stopBoost() async {
+    boost = null;
+    notifyListeners();
+    await platform.stopBoost();
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
